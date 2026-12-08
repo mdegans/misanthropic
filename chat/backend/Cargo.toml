@@ -14,9 +14,10 @@ tokio = { version = "1.28.2", features = [
     "sync",
     "time",
 ] }
-# No `langsan`: it rewrites text on deserialize (emoji and much non-Latin
-# script are dropped), and a loaded transcript must reach the API exactly as
-# it was recorded. `schema-order` keeps JSON maps in file order, so a loaded
+# No `langsan`: it rewrites text on deserialize (scripts outside its
+# allow-list, such as Arabic, Devanagari, Hebrew and Thai, are dropped), and
+# a loaded transcript must reach the API exactly as it was recorded. A build
+# beside the workspace can still turn it on; `main` then refuses to start. `schema-order` keeps JSON maps in file order, so a loaded
 # prompt re-serializes to the bytes it was read from.
 misanthropic = { path = "../../misanthropic", default-features = false, features = [
     "client",

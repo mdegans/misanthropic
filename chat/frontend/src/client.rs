@@ -76,6 +76,9 @@ impl Client {
             .client
             .post(format!("{BACKEND}/load"))
             .query(&[("name", name)])
+            // The backend takes JSON bodies only (so any cross-origin post
+            // must preflight); a saved prompt is JSON.
+            .header("content-type", "application/json")
             .body(bytes)
             .send()
             .await?;

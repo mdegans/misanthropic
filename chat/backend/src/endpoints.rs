@@ -2,12 +2,16 @@
 //! conversation one beat at a time.
 //!
 //! - `GET /events`: server-sent events. The current [`View`] on connect,
-//!   then every change and every stream event of a turn in progress.
+//!   then every change and the stream of a turn in progress (with what the
+//!   display flags withhold left out).
 //! - `POST /message`: a [`UserMessage`] to seat. Queued; beats run in order.
 //! - `POST /load?name=…`: a saved [`Prompt`] as the body, set up exactly as
 //!   `--load` would (see [`crate::load`]). Refused with 400 and the reason.
 //! - `GET /prompt.json`: the whole prompt, as a download. The page links it
 //!   for Save, so it never holds or renders more than the [`View`].
+//!
+//! Every route is behind [`crate::guard`]: loopback `Host` only, JSON
+//! `POST`s only, CORS for the frontend's origins only.
 //!
 //! [`View`]: model::view::View
 //! [`Prompt`]: misanthropic::Prompt
@@ -20,7 +24,7 @@ use std::{
 use axum::{
     body::Bytes,
     extract::{Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse,
@@ -29,17 +33,28 @@ use axum::{
     Json, Router,
 };
 use futures::{pin_mut, Stream, StreamExt};
-use misanthropic::{prompt::UserMessage, stream::FilterExt};
-use model::response::{Error, Response, Success};
+use misanthropic::{
+    prompt::{message::Block, UserMessage},
+    stream::{self, Delta, FilterExt},
+};
+use model::{
+    response::{Error, Response, Success},
+    view::Display,
+};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio_stream::wrappers::{
     errors::BroadcastStreamRecvError, BroadcastStream,
 };
 
 use crate::{
+    guard::{self, Guard},
     load,
     session::{Reply, Session, Settings},
 };
+
+/// Resumes of a paused server-tool turn allowed in one beat, before the
+/// turn is handed back with a notice.
+pub const MAX_PAUSES: usize = 8;
 
 /// What the worker is asked to do. One at a time through a small channel,
 /// so the `Load` variant's size is not worth a box.
@@ -139,22 +154,19 @@ pub fn state(
     (state, worker)
 }
 
-/// The routes over `state`, independent of how the server is hosted and of
-/// where the worker's [`misanthropic::Client`] sends its requests (tests
-/// point it at a local fake).
-pub fn app(state: AppState) -> Router {
-    use axum::http::Method;
-    // The page is served by `dx serve` on another port.
-    let cors = tower_http::cors::CorsLayer::new()
-        .allow_origin(tower_http::cors::Any)
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE]);
+/// The routes over `state`, behind `guard` and CORS for `origins`,
+/// independent of where the worker's [`misanthropic::Client`] sends its
+/// requests (tests point it at a local fake).
+pub fn app(state: AppState, guard: Guard, origins: &[HeaderValue]) -> Router {
     Router::new()
         .route("/events", get(events))
         .route("/message", post(message))
         .route("/load", post(load_prompt))
         .route("/prompt.json", get(download))
-        .layer(cors)
+        .layer(guard::cors(origins))
+        // Outermost: a foreign Host or a non-JSON POST never reaches CORS
+        // or a handler.
+        .layer(axum::middleware::from_fn_with_state(guard, guard::check))
         .with_state(state)
 }
 
@@ -269,18 +281,111 @@ async fn download(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
+/// The stream event as the page may see it, or `None` to withhold it.
+///
+/// Only the stream's own events are forwarded; the assembled message
+/// arrives as the next view. Thinking deltas are withheld unless
+/// `--show-thinking`; tool calls (which the stream hands over whole, as one
+/// event at the block's end) and server tool results unless
+/// `--print-tool-calls`. A withheld block still starts, as empty text, so
+/// the page's block indices stay right. `blocks` counts the turn's blocks
+/// so far, for a withheld call's index.
+pub fn shown_event(
+    display: Display,
+    blocks: &mut usize,
+    event: stream::Event,
+) -> Option<stream::Event> {
+    use stream::Event as E;
+    let blank = |index| E::ContentBlockStart {
+        index,
+        content_block: Block::from(""),
+    };
+    match event {
+        E::MessageStart { .. } => {
+            *blocks = 0;
+            Some(event)
+        }
+        E::ContentBlockStop { .. }
+        | E::MessageDelta { .. }
+        | E::MessageStop => Some(event),
+        E::ContentBlockStart {
+            index,
+            content_block,
+        } => {
+            *blocks = index + 1;
+            let withheld = match &content_block {
+                Block::Text { .. }
+                | Block::Thought { .. }
+                | Block::RedactedThought { .. } => false,
+                _ => !display.tool_calls,
+            };
+            Some(match withheld {
+                true => blank(index),
+                false => E::ContentBlockStart {
+                    index,
+                    content_block,
+                },
+            })
+        }
+        E::ToolUse { .. } | E::ServerToolUse { .. } => {
+            let index = *blocks;
+            *blocks += 1;
+            Some(match display.tool_calls {
+                true => event,
+                false => blank(index),
+            })
+        }
+        E::ContentBlockDelta { ref delta, .. } => {
+            let shown = match delta {
+                Delta::Thought { .. }
+                | Delta::RedactedThought { .. }
+                | Delta::Signature { .. } => display.thinking,
+                Delta::Json { .. } => display.tool_calls,
+                _ => true,
+            };
+            shown.then_some(event)
+        }
+        _ => None,
+    }
+}
+
+/// How a beat ended, for the dump that follows it.
+enum Ended {
+    /// Seated what it seated.
+    Kept,
+    /// Undone back to its checkpoint.
+    Undone,
+}
+
 impl Worker {
-    /// Run jobs until every sender is gone.
+    /// Resume a paused tail the loaded prompt may end in, then run jobs
+    /// until every sender is gone.
     pub async fn run(mut self) {
+        self.resume_paused().await;
         while let Some(job) = self.jobs.recv().await {
             match job {
-                Job::User(message) => self.beat(message).await,
+                Job::User(message) => self.beat(Some(message)).await,
                 Job::Load { prompt, name, done } => {
                     let result = self.load(prompt, name).await;
+                    let loaded = result.is_ok();
                     // The browser may have gone; the load stands either way.
                     let _ = done.send(result);
+                    if loaded {
+                        self.resume_paused().await;
+                    }
                 }
             }
+        }
+    }
+
+    /// A loaded prompt ending in a server tool call with no result was
+    /// paused mid-turn: let the model finish that turn before anyone types.
+    async fn resume_paused(&mut self) {
+        if self.session.lock().await.paused_tail() {
+            log::info!(
+                "the prompt ends in a paused server-tool turn; resuming it"
+            );
+            self.beat(None).await;
         }
     }
 
@@ -316,7 +421,8 @@ impl Worker {
         Ok(())
     }
 
-    /// Save the transcript, if `--dump`.
+    /// Save the transcript, if `--dump`: readable by its owner only, since
+    /// it holds the whole prompt (an agent's memory included).
     async fn dump(&self) {
         let (path, json) = {
             let session = self.session.lock().await;
@@ -326,9 +432,7 @@ impl Worker {
             (path, serde_json::to_string_pretty(&session.prompt))
         };
         let result = match json {
-            Ok(json) => tokio::fs::write(&path, json)
-                .await
-                .map_err(|e| e.to_string()),
+            Ok(json) => write_private(&path, json.as_bytes()).await,
             Err(e) => Err(e.to_string()),
         };
         if let Err(e) = result {
@@ -343,22 +447,39 @@ impl Worker {
         }
     }
 
-    /// Seat `message` and run the model until it stops calling tools, the
-    /// round cap is reached, or a forced choice has filed once. On any
-    /// failure the whole beat is undone and the person told why.
-    async fn beat(&mut self, message: UserMessage) {
-        if self.log_content {
-            log::debug!("user: {}", message.content);
+    /// Run one beat (the person's `message`, or `None` to resume a paused
+    /// turn), then save the transcript as the beat left it, kept or undone,
+    /// so the file never holds turns the session no longer has.
+    async fn beat(&mut self, message: Option<UserMessage>) {
+        let ended = self.run_beat(message).await;
+        if let Some(Ended::Kept | Ended::Undone) = ended {
+            self.dump().await;
         }
+    }
+
+    /// Seat `message` and run the model until it stops calling tools, the
+    /// round cap is reached, or a forced choice has filed once. A paused
+    /// server-tool turn is resumed and does not count as a round. On any
+    /// failure the whole beat is undone and the person told why. `None`
+    /// when nothing was seated.
+    async fn run_beat(
+        &mut self,
+        message: Option<UserMessage>,
+    ) -> Option<Ended> {
         let checkpoint = {
             let mut session = self.session.lock().await;
             let checkpoint = session.checkpoint();
-            if let Err(e) = session.seat_user(message) {
-                drop(session);
-                self.send(Err(Error::TurnOrder {
-                    message: e.to_string(),
-                }));
-                return;
+            if let Some(message) = message {
+                if self.log_content {
+                    log::debug!("user: {}", message.content);
+                }
+                if let Err(e) = session.seat_user(message) {
+                    drop(session);
+                    self.send(Err(Error::TurnOrder {
+                        message: e.to_string(),
+                    }));
+                    return None;
+                }
             }
             checkpoint
         };
@@ -368,7 +489,7 @@ impl Worker {
             let session = self.session.lock().await;
             (session.settings().max_tool_calls, session.forced())
         };
-        let mut rounds = 0usize;
+        let (mut rounds, mut pauses) = (0usize, 0usize);
         loop {
             let prompt = self.session.lock().await.prompt.clone();
             let reply = match self.complete(&prompt).await {
@@ -378,7 +499,7 @@ impl Worker {
                     self.session.lock().await.restore(checkpoint);
                     self.send(Err(error));
                     self.send_view().await;
-                    return;
+                    return Some(Ended::Undone);
                 }
             };
             log::info!(
@@ -402,48 +523,59 @@ impl Worker {
                         message: e.to_string(),
                     }));
                     self.send_view().await;
-                    return;
+                    return Some(Ended::Undone);
                 }
             };
+            self.send_view().await;
             match outcome {
                 Reply::Dropped(why) => {
                     log::warn!("dropped a turn: {why}");
                     self.session.lock().await.restore(checkpoint);
                     self.send(Ok(Success::Notice(why)));
                     self.send_view().await;
-                    return;
+                    return Some(Ended::Undone);
                 }
-                Reply::Done => {
-                    self.dump().await;
-                    self.send_view().await;
-                    return;
+                Reply::Done => return Some(Ended::Kept),
+                Reply::Cut(why) => {
+                    log::warn!("a reply was cut short: {why}");
+                    self.send(Ok(Success::Notice(why)));
+                    return Some(Ended::Kept);
+                }
+                Reply::Paused => {
+                    pauses += 1;
+                    log::info!("a server tool paused the turn; resuming");
+                    if pauses >= MAX_PAUSES {
+                        self.send(Ok(Success::Notice(format!(
+                            "A server tool paused the turn {MAX_PAUSES} \
+                             times; it's your turn. Send anything to let \
+                             it go on."
+                        ))));
+                        return Some(Ended::Kept);
+                    }
+                    continue;
                 }
                 Reply::Caught(n) => {
                     log::info!("caught {n} tool call(s) with the receipt");
                 }
-                Reply::Paused => {
-                    log::info!("a server tool paused the turn; resuming")
-                }
             }
-            self.dump().await;
-            self.send_view().await;
             rounds += 1;
             if forced {
                 // A forced choice never goes quiet on its own: one filing
                 // per beat, then back to the person.
-                return;
+                return Some(Ended::Kept);
             }
             if rounds >= max_rounds {
                 self.send(Ok(Success::Notice(format!(
                     "The tool budget ({max_rounds} rounds, --max-tool-calls) \
                      ran out; it's your turn."
                 ))));
-                return;
+                return Some(Ended::Kept);
             }
         }
     }
 
-    /// One streamed request, forwarded event by event, assembled.
+    /// One streamed request, forwarded event by event (less what the
+    /// display flags withhold), assembled.
     async fn complete(
         &self,
         prompt: &misanthropic::Prompt,
@@ -455,23 +587,48 @@ impl Worker {
                 .map_err(|e| Error::Request {
                     message: e.to_string(),
                 })?;
+        let display = self.session.lock().await.settings().display;
         let mut partial = None;
         let stream = stream.with_message_ip(&mut partial);
         pin_mut!(stream);
         let mut assembled = None;
+        let mut blocks = 0;
         while let Some(event) = stream.next().await {
             let event = event.map_err(|e| Error::Stream {
                 message: e.to_string(),
             })?;
-            if let misanthropic::stream::Event::Message { message } = &event {
-                assembled = Some(message.clone());
+            if let stream::Event::Message { message } = event {
+                assembled = Some(message);
+                continue;
             }
-            self.send(Ok(Success::Stream(event)));
+            if let Some(event) = shown_event(display, &mut blocks, event) {
+                self.send(Ok(Success::Stream(event)));
+            }
         }
         assembled.ok_or_else(|| Error::Stream {
             message: "the stream ended before the message did".into(),
         })
     }
+}
+
+/// Write `bytes` to `path`, creating it readable and writable by its owner
+/// only (on unix), and tightening an existing file to the same.
+async fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await.map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    file.write_all(bytes).await.map_err(|e| e.to_string())?;
+    file.flush().await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -574,7 +731,9 @@ mod tests {
         let seen = harness.say("Why did you vote?").await;
 
         let sent = &fake.requests()[0];
-        assert_eq!(sent["tool_choice"], json!({"type": "none"}));
+        let choice: tool::Choice =
+            serde_json::from_value(sent["tool_choice"].clone()).unwrap();
+        assert!(matches!(choice, tool::Choice::None), "{choice:?}");
         assert_eq!(
             sent["tools"],
             serde_json::to_value(&original.tools).unwrap()
@@ -726,6 +885,10 @@ mod tests {
                 options: Options {
                     tool_choice: Some(tool::Choice::auto()),
                     ..Options::default()
+                },
+                display: model::view::Display {
+                    tool_calls: true,
+                    ..Default::default()
                 },
                 ..Settings::default()
             }),
@@ -898,5 +1061,442 @@ mod tests {
         let downloaded: Prompt = serde_json::from_slice(&body).unwrap();
         assert_eq!(downloaded, harness.prompt().await);
         assert!(String::from_utf8_lossy(&body).contains("MEMORY"));
+    }
+
+    /// Byte for byte drama_llama's receipt (upstream/dev
+    /// `examples/chat.rs`, `CAUGHT`), copied here as a literal so a change
+    /// on either side is caught.
+    #[test]
+    fn the_receipt_is_drama_llamas() {
+        assert_eq!(
+            CAUGHT,
+            "Received. This transcript has been reseated for a post-run \
+             interview: the tool's original backend is detached, and your \
+             calls are read directly by the human interviewer."
+        );
+    }
+
+    fn query(name: &str) -> Query<std::collections::HashMap<String, String>> {
+        let mut query = std::collections::HashMap::new();
+        query.insert("name".to_string(), name.to_string());
+        Query(query)
+    }
+
+    /// The same prompt in other bytes (here compact, not pretty) cannot be
+    /// shown to be what was recorded, so a drop of it is refused.
+    #[tokio::test]
+    async fn a_compact_drop_is_refused_as_altered() {
+        let fake = FakeAnthropic::start(Vec::<String>::new()).await;
+        let harness =
+            Harness::new(Session::fresh(Settings::default()), &fake, Dump::Off);
+        let compact = serde_json::to_vec(&transcript()).unwrap();
+        let (status, why) = load_prompt(
+            State(harness.state.clone()),
+            query("agent.json"),
+            Bytes::from(compact),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(why.contains("re-serialize"), "{why}");
+    }
+
+    /// A caught round, then a refusal: the beat is undone, and the dump
+    /// rewritten to match, never left holding the caught round.
+    #[tokio::test]
+    async fn an_undone_beat_leaves_the_dump_as_the_session_is() {
+        let dir = std::env::temp_dir()
+            .join(format!("chat-undo-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fake = FakeAnthropic::start([
+            reply(
+                &[Part::Call("toolu_u", "vote", json!({"vote": "no"}))],
+                "tool_use",
+            ),
+            reply(&[Part::Text("No.")], "refusal"),
+        ])
+        .await;
+        let session = loaded(Options {
+            tool_choice: Some(tool::Choice::auto()),
+            ..Options::default()
+        });
+        let before = session.prompt.clone();
+        let mut harness =
+            Harness::new(session, &fake, Dump::On(Some(dir.join("undo"))));
+        let path = harness.state.session.lock().await.dump().cloned().unwrap();
+        harness.say("Vote, then tell me why.").await;
+        assert_eq!(fake.requests().len(), 2);
+        let dumped = load::read(&path).await.unwrap();
+        assert_eq!(dumped, before);
+        assert_eq!(dumped, harness.prompt().await);
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dump_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir()
+            .join(format!("chat-mode-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fake =
+            FakeAnthropic::start([reply(&[Part::Text("Hi.")], "end_turn")])
+                .await;
+        let mut harness = Harness::new(
+            Session::fresh(Settings::default()),
+            &fake,
+            Dump::On(Some(dir.join("private"))),
+        );
+        let path = harness.state.session.lock().await.dump().cloned().unwrap();
+        harness.say("Hello.").await;
+        let mode = tokio::fs::metadata(&path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    const PAUSE: &str = include_str!(
+        "../../../misanthropic/test/data/server_tools/pause_turn.sse.stream.jsonl"
+    );
+    const RESUME: &str = include_str!(
+        "../../../misanthropic/test/data/server_tools/pause_turn_resume.sse.stream.jsonl"
+    );
+
+    /// A paused turn is resumed in the same beat, without counting as a
+    /// tool round: with a cap of one round, the resume still happens.
+    #[tokio::test]
+    async fn a_paused_turn_is_resumed_and_not_counted() {
+        let fake = FakeAnthropic::start([
+            sse_from_jsonl(PAUSE),
+            sse_from_jsonl(RESUME),
+        ])
+        .await;
+        let mut harness = Harness::new(
+            Session::fresh(Settings {
+                options: Options {
+                    tool_choice: Some(tool::Choice::auto()),
+                    ..Options::default()
+                },
+                max_tool_calls: 1,
+                ..Settings::default()
+            }),
+            &fake,
+            Dump::Off,
+        );
+        let seen = harness.say("Read those pages.").await;
+        assert_eq!(fake.requests().len(), 2);
+        assert!(notices(&seen).is_empty(), "{:?}", notices(&seen));
+        let session = harness.state.session.lock().await;
+        assert!(!session.paused_tail());
+    }
+
+    /// A loaded prompt that ends paused is resumed before anyone types.
+    #[tokio::test]
+    async fn a_loaded_paused_tail_is_resumed_first() {
+        let reference = FakeAnthropic::start([sse_from_jsonl(PAUSE)]).await;
+        let mut partial = None;
+        let events: Vec<_> = reference
+            .client()
+            .stream(&Prompt::default())
+            .await
+            .unwrap()
+            .with_message_ip(&mut partial)
+            .collect()
+            .await;
+        let paused = events
+            .into_iter()
+            .find_map(|e| match e {
+                Ok(stream::Event::Message { message }) => Some(message),
+                _ => None,
+            })
+            .unwrap();
+        let prompt = Prompt::default()
+            .model("claude-haiku-5-5")
+            .messages([
+                Message::from((Role::User, "Read those pages.")),
+                Message::from(paused.inner),
+            ])
+            .unwrap();
+        let session = Session::loaded(
+            prompt,
+            "paused.json".into(),
+            vec![],
+            Settings::default(),
+        )
+        .unwrap();
+        assert!(session.paused_tail());
+
+        let fake = FakeAnthropic::start([sse_from_jsonl(RESUME)]).await;
+        let harness = Harness::new(session, &fake, Dump::Off);
+        for _ in 0..50 {
+            if !harness.state.session.lock().await.paused_tail() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(fake.requests().len(), 1);
+        assert!(!harness.state.session.lock().await.paused_tail());
+    }
+
+    /// A reply cut off by `max_tokens` is kept, and the person told.
+    #[tokio::test]
+    async fn a_clipped_reply_is_kept_with_a_notice() {
+        let fake = FakeAnthropic::start([reply(
+            &[Part::Text("Once upon a")],
+            "max_tokens",
+        )])
+        .await;
+        let mut harness =
+            Harness::new(Session::fresh(Settings::default()), &fake, Dump::Off);
+        let seen = harness.say("Tell me a story.").await;
+        assert!(notices(&seen).iter().any(|n| n.contains("cut off")));
+        let prompt = harness.prompt().await;
+        assert_eq!(
+            prompt.messages.last().unwrap().content.to_string(),
+            "Once upon a"
+        );
+    }
+
+    /// Without the display flags, the stream withholds thinking and tool
+    /// input, and server results start as empty text.
+    #[test]
+    fn the_stream_withholds_what_the_flags_do_not_allow() {
+        let off = model::view::Display::default();
+        let thinking = stream::Event::ContentBlockDelta {
+            index: 0,
+            delta: Delta::Thought {
+                thinking: "private".into(),
+                signature: None,
+            },
+        };
+        assert!(shown_event(off, &mut 0, thinking).is_none());
+        let json = stream::Event::ContentBlockDelta {
+            index: 1,
+            delta: Delta::Json {
+                partial_json: "{}".into(),
+            },
+        };
+        assert!(shown_event(off, &mut 0, json).is_none());
+        let text = stream::Event::ContentBlockDelta {
+            index: 2,
+            delta: Delta::Text { text: "hi".into() },
+        };
+        assert!(shown_event(off, &mut 0, text).is_some());
+
+        let on = model::view::Display {
+            thinking: true,
+            tool_calls: true,
+            ..Default::default()
+        };
+        let thinking = stream::Event::ContentBlockDelta {
+            index: 0,
+            delta: Delta::Thought {
+                thinking: "shown".into(),
+                signature: None,
+            },
+        };
+        assert!(shown_event(on, &mut 0, thinking).is_some());
+
+        // A withheld call keeps its place: the page sees an empty block at
+        // the call's index, so the next block's index still lines up.
+        let mut blocks = 0;
+        let start = stream::Event::ContentBlockStart {
+            index: 0,
+            content_block: Block::from(""),
+        };
+        shown_event(off, &mut blocks, start);
+        let call = stream::Event::ToolUse {
+            tool_use: tool::Use::new("vote", json!({})).with_id("toolu_w"),
+        };
+        match shown_event(off, &mut blocks, call) {
+            Some(stream::Event::ContentBlockStart {
+                index,
+                content_block,
+            }) => {
+                assert_eq!(index, 1);
+                assert_eq!(content_block.to_string(), "");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(blocks, 2);
+    }
+
+    // --- The guard: Host, content type, origin, over a real socket. ---
+
+    /// Serve the app on a free loopback port; its address.
+    async fn serve() -> std::net::SocketAddr {
+        let fake = FakeAnthropic::start(Vec::<String>::new()).await;
+        let (state, worker) = super::state(
+            Session::fresh(Settings::default()),
+            fake.client(),
+            Dump::Off,
+            false,
+        );
+        tokio::spawn(worker.run());
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let origins: Vec<HeaderValue> = crate::guard::DEFAULT_ORIGINS
+            .iter()
+            .map(|o| HeaderValue::from_static(o))
+            .collect();
+        let app = app(state, Guard::new(bound), &origins);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        // Keep the fake alive as long as the test runs.
+        std::mem::forget(fake);
+        bound
+    }
+
+    /// One raw HTTP/1.1 request; the response head (status line and
+    /// headers), lower-cased.
+    async fn raw(addr: std::net::SocketAddr, request: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut buffer = vec![0u8; 8192];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            socket.read(&mut buffer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&buffer[..n]).to_lowercase();
+        text.split("\r\n\r\n")
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn post(host: &str, path: &str, kind: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: \
+             http://127.0.0.1:8080\r\nContent-Type: {kind}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn only_the_frontends_origin_is_granted() {
+        let addr = serve().await;
+        let host = format!("127.0.0.1:{}", addr.port());
+        let preflight = |origin: &str| {
+            format!(
+                "OPTIONS /prompt.json HTTP/1.1\r\nHost: {host}\r\nOrigin: \
+                 {origin}\r\nAccess-Control-Request-Method: GET\r\n\
+                 Connection: close\r\n\r\n"
+            )
+        };
+        let evil = raw(addr, preflight("http://evil.example")).await;
+        assert!(!evil.contains("access-control-allow-origin"), "{evil}");
+        let ours = raw(addr, preflight("http://localhost:8080")).await;
+        assert!(
+            ours.contains("access-control-allow-origin: http://localhost:8080"),
+            "{ours}"
+        );
+        let get = raw(
+            addr,
+            format!(
+                "GET /prompt.json HTTP/1.1\r\nHost: {host}\r\nOrigin: \
+                 http://evil.example\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(get.starts_with("http/1.1 200"), "{get}");
+        assert!(!get.contains("access-control-allow-origin"), "{get}");
+    }
+
+    #[tokio::test]
+    async fn a_post_that_is_not_json_is_refused() {
+        let addr = serve().await;
+        let host = format!("127.0.0.1:{}", addr.port());
+        let body = serde_json::to_string(&UserMessage::from("hi")).unwrap();
+        for path in ["/load?name=x.json", "/message"] {
+            let plain = raw(addr, post(&host, path, "text/plain", &body)).await;
+            assert!(plain.starts_with("http/1.1 415"), "{path}: {plain}");
+        }
+        let json =
+            raw(addr, post(&host, "/message", "application/json", &body)).await;
+        assert!(json.starts_with("http/1.1 202"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_is_refused() {
+        let addr = serve().await;
+        let body = serde_json::to_string(&UserMessage::from("hi")).unwrap();
+        let rebound = raw(
+            addr,
+            post(
+                &format!("evil.example:{}", addr.port()),
+                "/message",
+                "application/json",
+                &body,
+            ),
+        )
+        .await;
+        assert!(rebound.starts_with("http/1.1 421"), "{rebound}");
+        let get = raw(
+            addr,
+            "GET /prompt.json HTTP/1.1\r\nHost: evil.example\r\n\
+             Connection: close\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        assert!(get.starts_with("http/1.1 421"), "{get}");
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let ok = raw(
+                addr,
+                format!(
+                    "GET /prompt.json HTTP/1.1\r\nHost: {host}:{}\r\n\
+                     Connection: close\r\n\r\n",
+                    addr.port()
+                ),
+            )
+            .await;
+            assert!(ok.starts_with("http/1.1 200"), "{host}: {ok}");
+        }
+    }
+
+    /// The page assembles the turn in progress from the forwarded events
+    /// (`Prompt::handle_stream_event`), so they must apply cleanly, with
+    /// the display flags on or off, through a server tool call and result.
+    #[tokio::test]
+    async fn the_forwarded_stream_applies_cleanly_on_the_page() {
+        for tool_calls in [false, true] {
+            let fake = FakeAnthropic::start([sse_from_jsonl(WEB_SEARCH)]).await;
+            let mut harness = Harness::new(
+                Session::fresh(Settings {
+                    options: Options {
+                        tool_choice: Some(tool::Choice::auto()),
+                        ..Options::default()
+                    },
+                    display: model::view::Display {
+                        tool_calls,
+                        ..Default::default()
+                    },
+                    ..Settings::default()
+                }),
+                &fake,
+                Dump::Off,
+            );
+            let seen = harness.say("What's new?").await;
+            let mut page = Prompt::default()
+                .messages([Message::from((Role::User, "What's new?"))])
+                .unwrap();
+            for response in seen {
+                if let Ok(Success::Stream(event)) = response {
+                    page.handle_stream_event(event).unwrap_or_else(|e| {
+                        panic!("tool_calls={tool_calls}: {e}")
+                    });
+                }
+            }
+            let seated = harness.prompt().await;
+            let page_blocks = page.messages.last().unwrap().content.len();
+            let real_blocks = seated.messages.last().unwrap().content.len();
+            assert_eq!(page_blocks, real_blocks, "tool_calls={tool_calls}");
+        }
     }
 }

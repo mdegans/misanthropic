@@ -56,6 +56,12 @@ pub struct Settings {
     pub max_tool_calls: usize,
     /// What the display may show and starts with.
     pub display: Display,
+    /// `--show-opening`: let the recap reach a loaded prompt's opening
+    /// message (where an Agora agent's private memory rides). Off, the
+    /// opening message is never shown, whatever `--recap` says.
+    pub show_opening: bool,
+    /// Where requests go, when not to Anthropic (`--base-url`).
+    pub endpoint: Option<String>,
 }
 
 impl Default for Settings {
@@ -65,6 +71,8 @@ impl Default for Settings {
             recap: 1,
             max_tool_calls: 8,
             display: Display::default(),
+            show_opening: false,
+            endpoint: None,
         }
     }
 }
@@ -81,6 +89,9 @@ pub struct Checkpoint {
 pub enum Reply {
     /// Seated; the beat is over.
     Done,
+    /// Seated, but cut short (by `max_tokens`); the beat is over, and the
+    /// person is told, saying why.
+    Cut(String),
     /// Seated, and its client calls answered with [`CAUGHT`]: send again.
     Caught(usize),
     /// Seated; a server tool is still running: send again to resume.
@@ -192,7 +203,13 @@ impl Session {
             prompt.seat((Role::User, Content(dangling)), &mut pending)?;
         }
 
-        let visible = (loaded.saturating_sub(settings.recap), 0);
+        // The recap counts back from the end, but never reaches the opening
+        // message unless asked to: that is where an agent's memory rides.
+        let floor = match settings.show_opening {
+            true => 0,
+            false => 1.min(loaded),
+        };
+        let visible = (loaded.saturating_sub(settings.recap).max(floor), 0);
         let mut session =
             Self::new(prompt, Some(source), notes, settings, visible);
         session.pending = pending;
@@ -293,7 +310,18 @@ impl Session {
                     .into(),
             ));
         }
-        let calls: Vec<tool::Use> = reply.tool_uses().cloned().collect();
+        // Every client call in the reply, whatever the stop reason says:
+        // `tool_uses()` is empty unless it is `tool_use`, but a call left
+        // in the transcript unanswered (a stop sequence inside a call, a
+        // missing stop reason) makes every later request a 400. None is
+        // run, so answering a call cut short is harmless.
+        let calls: Vec<tool::Use> = reply
+            .inner
+            .content
+            .iter()
+            .filter_map(Block::tool_use)
+            .cloned()
+            .collect();
         let disposition = reply.disposition();
         if matches!(disposition, Disposition::Clipped)
             && reply.inner.content.iter().any(|block| {
@@ -323,7 +351,6 @@ impl Session {
         }
 
         match disposition {
-            Disposition::Paused => Ok(Reply::Paused),
             _ if !calls.is_empty() => {
                 let receipts: Vec<Block> = calls
                     .into_iter()
@@ -334,28 +361,84 @@ impl Session {
                     .seat((Role::User, Content(receipts)), &mut self.pending)?;
                 Ok(Reply::Caught(n))
             }
+            Disposition::Paused => Ok(Reply::Paused),
+            Disposition::Clipped => Ok(Reply::Cut(format!(
+                "The reply was cut off at the token limit ({} tokens); it \
+                 is kept as it stands. --max-tokens raises the limit.",
+                self.prompt.max_tokens
+            ))),
             _ => Ok(Reply::Done),
         }
     }
 
-    /// What the browser is shown.
+    /// Whether the conversation ends in a paused turn: an assistant turn
+    /// with a server tool call that has no result yet. The model must be
+    /// let finish it before anything else is said.
+    pub fn paused_tail(&self) -> bool {
+        let Some(last) = self
+            .prompt
+            .messages
+            .last()
+            .filter(|m| m.role == Role::Assistant)
+        else {
+            return false;
+        };
+        // Server results answer by `tool_use_id`; read it off the wire
+        // shape, which every result block shares.
+        let blocks: Vec<serde_json::Value> = last
+            .content
+            .iter()
+            .filter_map(|block| serde_json::to_value(block).ok())
+            .collect();
+        let answered: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| b.get("tool_use_id").and_then(|id| id.as_str()))
+            .collect();
+        last.content.iter().any(|block| match block {
+            Block::ServerToolUse { call } => {
+                !answered.contains(&call.id.as_ref())
+            }
+            _ => false,
+        })
+    }
+
+    /// What the browser is shown: the visible messages, less the blocks
+    /// the display flags withhold (thinking without `--show-thinking`, tool
+    /// calls and results without `--print-tool-calls`). A message left with
+    /// nothing to show is left out.
     pub fn view(&self) -> View {
         let (first, blocks) = self.visible;
+        let display = self.settings.display;
+        let shown = |block: &&Block| match block {
+            Block::Text { .. }
+            | Block::Image { .. }
+            | Block::Document { .. } => true,
+            Block::Thought { .. } | Block::RedactedThought { .. } => {
+                display.thinking
+            }
+            _ => display.tool_calls,
+        };
         let messages = self
             .prompt
             .messages
             .iter()
             .enumerate()
             .skip(first)
-            .map(|(i, message)| match i == first && blocks > 0 {
-                true => Message {
+            .map(|(i, message)| {
+                let skip = if i == first { blocks } else { 0 };
+                Message {
                     role: message.role,
-                    content: Content(message.content[blocks..].to_vec()),
-                },
-                false => message.clone(),
+                    content: Content(
+                        message.content[skip.min(message.content.len())..]
+                            .iter()
+                            .filter(shown)
+                            .cloned()
+                            .collect(),
+                    ),
+                }
             })
+            .filter(|message| !message.content.is_empty())
             .collect();
-        let display = self.settings.display;
         View {
             banner: self.banner(),
             hidden: first.min(self.prompt.messages.len()),
@@ -390,7 +473,21 @@ impl Session {
             server_tools_run,
             max_tokens: self.prompt.max_tokens.get(),
             dump: self.dump.as_ref().map(|path| path.display().to_string()),
-            notes: self.notes.clone(),
+            endpoint: self.settings.endpoint.clone(),
+            notes: self
+                .notes
+                .iter()
+                .cloned()
+                .chain((!self.settings.display.thinking).then(|| {
+                    "Thinking is not sent to this page (--show-thinking)."
+                        .to_string()
+                }))
+                .chain((!self.settings.display.tool_calls).then(|| {
+                    "Tool calls and results are not sent to this page \
+                     (--print-tool-calls)."
+                        .to_string()
+                }))
+                .collect(),
         }
     }
 }
@@ -609,10 +706,18 @@ pub(crate) mod tests {
         )
         .unwrap();
         let view = session.view();
-        // Recap 1: the last loaded message and the receipt.
+        // Recap 1: the last loaded message; the receipt, all tool blocks,
+        // is not sent without --print-tool-calls.
         assert_eq!(view.hidden, 3);
-        assert_eq!(view.messages.len(), 2);
+        assert_eq!(view.messages.len(), 1);
         assert!(view.system.is_none());
+        let mut flags = Settings::default();
+        flags.display.tool_calls = true;
+        let shown =
+            Session::loaded(transcript(), "dump.json".into(), vec![], flags)
+                .unwrap()
+                .view();
+        assert_eq!(shown.messages.len(), 2);
         let shown = serde_json::to_string(&view).unwrap();
         assert!(!shown.contains("MEMORY"), "{shown}");
 
@@ -621,6 +726,131 @@ pub(crate) mod tests {
         // Merged onto the receipt, which is shown.
         assert_eq!(view.messages.len(), 2);
         assert!(view.messages[1].content.to_string().contains("Why"));
+    }
+
+    /// Thinking and tool blocks are not sent without their flags; the
+    /// banner says so.
+    #[test]
+    fn the_view_withholds_what_the_flags_do_not_allow() {
+        let mut prompt = transcript();
+        prompt.messages[3].content.0.insert(
+            0,
+            Block::Thought {
+                thought: "PRIVATE THOUGHT".into(),
+                signature: "sig".into(),
+            },
+        );
+        let session = Session::loaded(
+            prompt.clone(),
+            "dump.json".into(),
+            vec![],
+            Settings::default(),
+        )
+        .unwrap();
+        let view = session.view();
+        let sent = serde_json::to_string(&view.messages).unwrap();
+        assert!(!sent.contains("PRIVATE THOUGHT"), "{sent}");
+        assert!(!sent.contains("tool_use"), "{sent}");
+        assert!(view
+            .banner
+            .notes
+            .iter()
+            .any(|n| n.contains("--show-thinking")));
+        assert!(view
+            .banner
+            .notes
+            .iter()
+            .any(|n| n.contains("--print-tool-calls")));
+
+        let mut flags = Settings::default();
+        flags.display.thinking = true;
+        let view = Session::loaded(prompt, "dump.json".into(), vec![], flags)
+            .unwrap()
+            .view();
+        let sent = serde_json::to_string(&view.messages).unwrap();
+        assert!(sent.contains("PRIVATE THOUGHT"));
+    }
+
+    /// The opening message (an agent's memory) is never shown unless
+    /// `--show-opening`, however large `--recap` is.
+    #[test]
+    fn the_opening_message_is_never_shown_by_default() {
+        let one = Prompt::default()
+            .messages([Message::from((Role::User, "MEMORY: private"))])
+            .unwrap();
+        let view = Session::loaded(
+            one.clone(),
+            "one.json".into(),
+            vec![],
+            Settings::default(),
+        )
+        .unwrap()
+        .view();
+        assert!(view.messages.is_empty());
+        assert_eq!(view.hidden, 1);
+
+        let wide = Settings {
+            recap: 100,
+            ..Settings::default()
+        };
+        let view = Session::loaded(
+            transcript(),
+            "t.json".into(),
+            vec![],
+            wide.clone(),
+        )
+        .unwrap()
+        .view();
+        assert_eq!(view.hidden, 1);
+        assert!(!serde_json::to_string(&view).unwrap().contains("MEMORY"));
+
+        let opening = Settings {
+            show_opening: true,
+            ..wide
+        };
+        let view = Session::loaded(one, "one.json".into(), vec![], opening)
+            .unwrap()
+            .view();
+        assert_eq!(view.hidden, 0);
+        assert_eq!(view.messages.len(), 1);
+    }
+
+    /// A call left in a reply whatever its stop reason (a stop sequence
+    /// inside it, or no stop reason at all) is answered, so the next
+    /// request is legal.
+    #[test]
+    fn calls_are_answered_whatever_the_stop_reason() {
+        for stop in ["stop_sequence", "end_turn"] {
+            let mut session = Session::fresh(Settings::default());
+            session.seat_user("Vote.".into()).unwrap();
+            let outcome = session
+                .seat_reply(reply(
+                    stop,
+                    serde_json::json!([
+                        {"type": "tool_use", "id": "toolu_s", "name": "vote",
+                         "input": {"vote": "ye"}},
+                    ]),
+                ))
+                .unwrap();
+            assert_eq!(outcome, Reply::Caught(1), "{stop}");
+            let last = session.prompt.messages.last().unwrap();
+            assert_eq!(
+                receipts(last),
+                [("toolu_s".to_string(), CAUGHT.to_string())]
+            );
+        }
+        // No stop reason at all (a provider that reports none).
+        let mut session = Session::fresh(Settings::default());
+        session.seat_user("Vote.".into()).unwrap();
+        let mut bare = reply(
+            "end_turn",
+            serde_json::json!([
+                {"type": "tool_use", "id": "toolu_n", "name": "vote",
+                 "input": {}},
+            ]),
+        );
+        bare.stop_reason = None;
+        assert_eq!(session.seat_reply(bare).unwrap(), Reply::Caught(1));
     }
 
     #[test]
