@@ -160,6 +160,15 @@ jobs:
       - name: Test With all Features
         run: cargo test --all-features --verbose
 
+      # The chat backend alone, as it ships: without misanthropic's `langsan`
+      # (which `--all-features` turns on, and which rewrites text). Strict:
+      # its tests fail if text would not survive. See `just test-chat-backend`.
+      - name: Test the Chat Backend as it Ships
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          CHAT_BACKEND_STRICT: "1"
+        run: cargo test -p chat-backend --verbose
+
       # Test every feature individually so a missing cfg-gate can't hide
       # behind feature unification. The list comes from the [features] table
       # itself (the authoritative set, per CLAUDE.md) so it can't go stale.

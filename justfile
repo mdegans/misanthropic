@@ -14,8 +14,8 @@ fmt-check:
     cargo fmt --all -- --check
 
 # Offline gate run by the pre-commit hook: fmt, clippy, doc, all-features +
-# no-default tests.
-test: && test-no-default
+# no-default tests, and the chat backend as it ships.
+test: && test-no-default test-chat-backend
     cargo fmt --all -- --check
     cargo clippy --all-features --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc -p misanthropic --all-features --no-deps --examples
@@ -32,6 +32,14 @@ test-no-default:
     cargo test -p misanthropic --no-default-features
     cargo clippy -p misanthropic --no-default-features --features json-schema
     cargo test -p misanthropic --no-default-features --features json-schema
+
+# The chat backend alone, as it ships: without misanthropic's `langsan`, which
+# `--all-features` (and any build beside the workspace) turns on and which
+# rewrites text. CHAT_BACKEND_STRICT=1 makes its tests fail if text would not
+# survive, where the all-features run only checks that it refuses.
+# Test the chat backend as it ships (without langsan).
+test-chat-backend:
+    CHAT_BACKEND_STRICT=1 cargo test -p chat-backend
 
 # Build the docs with broken intra-doc links (and any rustdoc warning) treated as
 # errors — the doc half of the gate. Covers the lib (incl. the `__skills` skill
