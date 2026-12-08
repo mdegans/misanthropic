@@ -276,6 +276,10 @@ pub enum DeltaError {
         "Cannot apply delta because deserialization failed because: {error}"
     )]
     Parse { error: String },
+    /// There is no block to apply the delta to.
+    #[error("Cannot apply delta because there is no block to apply it to.")]
+    #[from(skip)]
+    NoBlock { delta: Delta },
 }
 
 impl DeltaError {}
@@ -3432,6 +3436,31 @@ pub(crate) mod tests {
             list.items
                 .iter()
                 .any(|i| i.name.contains("apple") && i.quantity == 3)
+        );
+    }
+
+    /// A delta before any `content_block_start` is reported by
+    /// `with_message`, not a panic in `Content::push_delta`.
+    #[tokio::test]
+    async fn with_message_refuses_a_delta_with_no_block() {
+        let events: Vec<Result<Event, Error>> = mock_stream_jsonl(concat!(
+            r#"{"Ok":{"type":"message_start","message":{"id":"msg_014p7gG3wDgGV9EUtLvnow3U","type":"message","role":"assistant","model":"claude-3-haiku-20240307","stop_sequence":null,"usage":{"input_tokens":472,"output_tokens":2},"content":[],"stop_reason":null}}}"#,
+            "\n",
+            r#"{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}}"#,
+            "\n",
+        ))
+        .with_message()
+        .collect()
+        .await;
+
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Err(Error::Delta {
+                    error: DeltaError::NoBlock { .. }
+                })
+            )),
+            "{events:?}"
         );
     }
 }

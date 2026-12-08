@@ -929,7 +929,8 @@ impl Content {
     /// Push a [`Delta`] into the final [`Block`]. The types must be compatible
     /// or this will return a [`ContentMismatch`] error.
     ///
-    /// It is an error to try to merge a single json delta into a content block.
+    /// It is an error to try to merge a single json delta into a content block,
+    /// or to push a delta onto empty content ([`DeltaError::NoBlock`]).
     pub fn push_delta(&mut self, delta: Delta) -> Result<(), DeltaError> {
         if let Delta::Json { .. } = &delta {
             // It isn't possible to merge a single json delta into a content
@@ -944,12 +945,11 @@ impl Content {
             });
         }
 
-        self.0
-            .last_mut()
-            .unwrap()
-            .merge_deltas(std::iter::once(delta))?;
-
-        Ok(())
+        let Some(last) = self.0.last_mut() else {
+            cold_path();
+            return Err(DeltaError::NoBlock { delta });
+        };
+        last.merge_deltas(std::iter::once(delta))
     }
 
     /// Drains the blocks from the content.
