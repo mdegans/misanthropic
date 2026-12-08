@@ -12,3 +12,58 @@
   border-left: 3px solid #e0a030;
   background: rgba(224, 160, 48, 0.12);
 }
+
+/* The banner: where the conversation came from and how it is set up. */
+.banner {
+  margin: 0 1rem 0.5rem;
+  padding: 0.75rem 1rem;
+  max-width: 42rem;
+  border: 2px solid #404040;
+  border-radius: 1rem;
+  background: #000;
+  color: #d4d4d4;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.banner-title {
+  color: #fff;
+  font-weight: 600;
+}
+
+.banner-warn {
+  color: #f0c060;
+}
+
+.banner-note,
+.usage {
+  color: #a3a3a3;
+}
+
+.toggles {
+  margin: 0 1rem;
+}
+
+a.toggle.save {
+  display: inline-block;
+  text-decoration: none;
+}
+
+/* A user turn that answers tool calls (the interview receipt, with any line
+   typed after it) is classed `tool` by misanthropic's renderer: style it as
+   a user turn, and its pretty-printed JSON blocks as blocks. */
+.tool.message {
+  max-width: 42rem;
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 2px solid #262626;
+  border-radius: 1rem;
+  background: #000;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+code.tool-use,
+code.tool-result {
+  display: block;
+}

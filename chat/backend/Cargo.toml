@@ -6,28 +6,40 @@ edition = "2021"
 
 [dependencies]
 axum = { version = "0.8.1", features = ["macros"] }
-shuttle-axum = "0.57.0"
-shuttle-runtime = "0.57.0"
-tokio = "1.28.2"
-misanthropic = { path = "../../misanthropic", features = [
-    "notepad",
-    "shuttle",
+tokio = { version = "1.28.2", features = [
+    "fs",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+# No `langsan`: it rewrites text on deserialize (emoji and much non-Latin
+# script are dropped), and a loaded transcript must reach the API exactly as
+# it was recorded. `schema-order` keeps JSON maps in file order, so a loaded
+# prompt re-serializes to the bytes it was read from.
+misanthropic = { path = "../../misanthropic", default-features = false, features = [
+    "client",
     "log",
-    "cot",
+    "rustls-tls",
+    "schema-order",
 ] }
 futures = "0.3"
 async-stream = "0.3"
-serde_json = "1"
-lazy_static = "1"
-tokio-stream = "0.1"
-tower-http = { version = "0.6", features = ["fs", "cors"] }
-static_assertions = "1"
-log = "0.4"
+# `preserve_order`: see `schema-order` above.
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["cors"] }
+log = { version = "0.4", features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+chrono = "0.4"
 
 # This is the model crate, which is shared between the frontend and backend.
 model = { path = "../model" }
 
 [dev-dependencies]
-# The fake Anthropic server in tests binds a local port and runs on
-# `#[tokio::test]`: features of the dependency above, not a new crate.
-tokio = { version = "1.28.2", features = ["macros", "net", "rt"] }
+# `partial-eq`: tests compare prompts and messages whole.
+misanthropic = { path = "../../misanthropic", default-features = false, features = [
+    "partial-eq",
+] }
