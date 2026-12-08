@@ -32,6 +32,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # The W3C WebDriver key for an element reference in a response.
@@ -43,6 +44,22 @@ DEFAULT_ROOT = pathlib.Path.home() / ".local/opt/chrome-for-testing"
 
 class Failure(Exception):
     """A step failed; the message says which and why."""
+
+
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def local_http(url):
+    """`url`, if it is http(s) on this machine; otherwise a Failure. The
+    script opens pages and fetches links only from the local frontend and
+    backend: never a file:// URL or another host."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or parts.hostname not in LOOPBACK:
+        raise Failure(
+            f"{url!r}: only http(s) URLs on this machine (localhost, "
+            "127.0.0.1, [::1]) are opened or fetched"
+        )
+    return url
 
 
 def version_key(path):
@@ -256,6 +273,7 @@ def run_step(driver, kind, values, timeout):
         href = driver.call("GET", f"/element/{element}/attribute/href")
         if not href:
             raise Failure(f"{selector!r} has no href")
+        local_http(href)
         with urllib.request.urlopen(href, timeout=60) as response:
             data = response.read()
         path = pathlib.Path(path)
@@ -339,6 +357,7 @@ def main(argv):
     driver = None
     step = ("start", [])
     try:
+        local_http(args.url)
         shell, chromedriver = find_browser(args.chrome_dir)
         driver = Driver(shell, chromedriver, args.window, args.no_sandbox, driver_log)
         step = ("open", [args.url])
