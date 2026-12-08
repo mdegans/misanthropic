@@ -135,3 +135,11 @@ build-bashd:
 install-hooks:
     git config core.hooksPath hooks
     @echo "Installed: core.hooksPath -> hooks/ (bypass a commit with --no-verify)"
+
+# Drive the chat frontend in headless Chrome for Testing and save screenshots
+# (see chat/README.md): e.g. `just chat-ui-check http://127.0.0.1:8080/chat/
+# --wait-text Connecting --screenshot /tmp/chat.png`. Never run in CI.
+# Screenshot the chat demo's web UI in a headless browser.
+[positional-arguments]
+chat-ui-check url *steps:
+    python3 -I chat/scripts/ui_check.py "$@"
