@@ -15,6 +15,35 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **`ApplyEventError::NoBlock` and `DeltaError::NoBlock`**, new variants for
+  a delta (or, for `ApplyEventError`, a block stop) with no content block to
+  apply it to. A downstream exhaustive `match` on either enum needs an arm.
+
+### Fixed
+
+- **`Prompt::handle_stream_event` returns an error where it could panic.**
+  A `content_block_delta` or `content_block_stop` arriving when the turn had
+  no blocks underflowed `content.len() - 1`: a panic wherever overflow
+  checks are on (debug builds, tests), otherwise an `UnexpectedIndex` with
+  `max: usize::MAX`. `Content::push_delta` unwrapped the last block, which
+  `FilterExt::with_message` reached on a delta before any block in every
+  build. A malformed or out-of-order stream from the network could panic the
+  caller (an abort under this workspace's release profile). Now:
+  - a delta or stop with no block returns `ApplyEventError::NoBlock`
+    (`DeltaError::NoBlock` from `Content::push_delta`, which also reaches
+    `FilterExt::with_message` as `stream::Error::Delta` instead of a panic);
+  - an event inside a response before `message_start` (the last message the
+    user's, or no message) returns `ExpectedAssistant` or `EmptyPrompt`. It
+    was written into the user's message before: a block start or delta was
+    appended to it, and an assembled `Message` event replaced it. A block
+    start or stop on an empty prompt was ignored without an error;
+  - a block stop with the wrong index reports `max` as the last block's
+    index, as a delta does, not the block count.
+
+  The prompt is left unchanged when an event is refused.
+
 ## [1.0.0-alpha.26] — 2026-11-17
 
 ### Added

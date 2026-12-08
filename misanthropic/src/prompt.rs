@@ -13,6 +13,7 @@ use crate::{
     model,
     stream::{self, DeltaError},
     tool::{self, CustomMethodDef},
+    utils::cold_path,
 };
 use message::{CacheControl, Content};
 
@@ -1715,11 +1716,32 @@ impl Prompt {
     /// Apply a [`stream::Event`] to the [`Prompt`]. This is useful for
     /// appending to a [`Prompt`] in a streaming context.
     ///
+    /// `message_start` pushes the response's turn; every event inside the
+    /// response applies to that turn, so it must be the last message.
+    ///
+    /// # Errors
+    /// An event the prompt can't take is refused, the prompt left as it was:
+    /// - [`EmptyPrompt`] or [`ExpectedAssistant`] for an event inside a
+    ///   response when the last message isn't the assistant turn
+    ///   `message_start` opened (e.g. an event before `message_start`).
+    /// - [`NoBlock`] for a delta or block stop when that turn has no blocks.
+    /// - [`UnexpectedIndex`] for a block event whose index isn't the next
+    ///   block (a start) or the last one (a delta or a stop).
+    /// - [`Delta`] when the delta doesn't fit the block, and
+    ///   [`TurnOrderError`] when `message_start` can't follow the last message.
+    ///
     /// # Note
     /// - If the `partial-eq` feature is enabled, this will check for equality
     ///   for `Event::Message` and `Event::ToolUse` events, checking for the
     ///   consistency of the final message or tool use. Otherwise these messages
     ///   are ignored.
+    ///
+    /// [`EmptyPrompt`]: ApplyEventError::EmptyPrompt
+    /// [`ExpectedAssistant`]: ApplyEventError::ExpectedAssistant
+    /// [`NoBlock`]: ApplyEventError::NoBlock
+    /// [`UnexpectedIndex`]: ApplyEventError::UnexpectedIndex
+    /// [`Delta`]: ApplyEventError::Delta
+    /// [`TurnOrderError`]: ApplyEventError::TurnOrderError
     // `ApplyEventError` embeds the offending message/block (~216 B), so the
     // `Result<(), _>` is ~216 B. Permanent allow: boxing is breaking, this
     // isn't stored in bulk (an apply failure is fatal, only the last kept),
@@ -1731,139 +1753,18 @@ impl Prompt {
     ) -> Result<(), ApplyEventError> {
         use stream::Event;
 
-        match event {
-            Event::ContentBlockDelta { index, delta } => {
-                if let Some(last) = self.messages.last_mut() {
-                    // There is a last message. Is it the correct index?
-                    if index == last.content.len() - 1 {
-                        // The last content block has the correct index.
-                        if let Err(e) = last.content.push_delta(delta) {
-                            return Err(e.into());
-                        }
-                    } else {
-                        return Err(ApplyEventError::UnexpectedIndex {
-                            event: Event::ContentBlockDelta { index, delta },
-                            actual: index,
-                            max: last.content.len() - 1,
-                        });
-                    }
-                } else {
-                    return Err(ApplyEventError::EmptyPrompt {
-                        event: Event::ContentBlockDelta { index, delta },
-                    });
-                }
-            }
-            stream::Event::MessageStart { message } => {
+        // Events that open the turn or don't touch it.
+        let event = match event {
+            Event::MessageStart { message } => {
                 self.push_message(message)?;
+                return Ok(());
             }
-            stream::Event::ContentBlockStart {
-                index,
-                content_block,
-            } => {
-                if let Some(last) = self.messages.last_mut() {
-                    if index == last.content.len() {
-                        // The last content block has the correct index. It
-                        // belongs pushed onto the end of the last message.
-                        last.content.push(content_block);
-                    } else {
-                        return Err(ApplyEventError::UnexpectedIndex {
-                            event: Event::ContentBlockStart {
-                                index,
-                                content_block,
-                            },
-                            actual: index,
-                            max: last.content.len(),
-                        });
-                    }
-                }
-            }
-            stream::Event::ContentBlockStop { index } => {
-                if let Some(last) = self.messages.last_mut() {
-                    if index == last.content.len() - 1 {
-                        // The last content block has the correct index. There
-                        // is nothing to do here.
-                    } else {
-                        // Either Anthropic screwed up or somebody mutated the
-                        // prompt in between events.
-                        return Err(ApplyEventError::UnexpectedIndex {
-                            event: Event::ContentBlockStop { index },
-                            actual: index,
-                            max: last.content.len(),
-                        });
-                    }
-                }
-            }
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
-            Event::Message { message } => {
-                // The complete message should be identical to the last message
-                // or there is a logic error in the caller.
-                if let Some(last) = self.messages.last_mut() {
-                    *last = message.inner.into();
-                } else {
-                    return Err(ApplyEventError::EmptyPrompt {
-                        event: Event::Message { message },
-                    });
-                }
-            }
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
-            stream::Event::ToolUse { tool_use } => {
-                // The last content block of the last message should be a tool
-                // use. This is the final, assembled tool use.
-                if let Some(last) = self.messages.last_mut() {
-                    // If `with_tool_use` and `with_message` are both on, it's
-                    // possible there is already a tool use block, in that case
-                    // there is nothing to do.
-                    if let Some(existing) = last.tool_use() {
-                        if existing.id == tool_use.id {
-                            // The tool use is already present.
-                            return Ok(());
-                        } else {
-                            return Err(ApplyEventError::UnexpectedMessage {
-                                event: Event::ToolUse { tool_use },
-                                last: last.clone(),
-                            });
-                        }
-                    } else {
-                        last.content.push(tool_use);
-                    }
-                } else {
-                    return Err(ApplyEventError::EmptyPrompt {
-                        event: Event::ToolUse { tool_use },
-                    });
-                }
-            }
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
-            stream::Event::ServerToolUse { tool_use } => {
-                // Like `ToolUse`, but the final block is a `ServerToolUse`. The
-                // API ran it; we just record the assembled call.
-                if let Some(last) = self.messages.last_mut() {
-                    // Idempotent when `with_tool_use` + `with_message` both run.
-                    if let Some(existing) = last.server_tool_use() {
-                        if existing.id == tool_use.id {
-                            return Ok(());
-                        } else {
-                            return Err(ApplyEventError::UnexpectedMessage {
-                                event: Event::ServerToolUse { tool_use },
-                                last: last.clone(),
-                            });
-                        }
-                    } else {
-                        last.content.push(message::Block::ServerToolUse {
-                            call: tool_use,
-                        });
-                    }
-                } else {
-                    return Err(ApplyEventError::EmptyPrompt {
-                        event: Event::ServerToolUse { tool_use },
-                    });
-                }
-            }
-            stream::Event::Ping
-            | stream::Event::MessageStop
-            | stream::Event::MessageDelta { .. }
-            // Synthetic and derived from deltas already applied above; the
+            Event::Ping
+            | Event::MessageStop
+            | Event::MessageDelta { .. }
+            // Synthetic and derived from deltas already applied below; the
             // element is part of the block's text/input, not its own block.
-            | stream::Event::JsonObject { .. } => {
+            | Event::JsonObject { .. } => {
                 // Can't merge MessageDelta because a prompt contains
                 // `prompt::Message` not `response::Message` which contains
                 // `Usage`. But also I don't like throwing this away since it's
@@ -1871,7 +1772,138 @@ impl Prompt {
                 // messy because it's not part of the API. We'd need to test to
                 // see if the API rejects it. I'm not writing two serialization
                 // functions for this.
+                return Ok(());
             }
+            event => event,
+        };
+
+        // Every other event applies to the turn `message_start` pushed.
+        let last = match self.messages.last_mut() {
+            Some(last) if last.role.is_assistant() => last,
+            Some(last) => {
+                cold_path();
+                return Err(ApplyEventError::ExpectedAssistant {
+                    event,
+                    last: last.role,
+                });
+            }
+            None => {
+                cold_path();
+                return Err(ApplyEventError::EmptyPrompt { event });
+            }
+        };
+        // The index of the turn's last block, the one a delta or stop is for.
+        let open = last.content.len().checked_sub(1);
+
+        match event {
+            Event::ContentBlockDelta { index, delta } => match open {
+                Some(open) if index == open => {
+                    last.content.push_delta(delta)?
+                }
+                Some(max) => {
+                    cold_path();
+                    return Err(ApplyEventError::UnexpectedIndex {
+                        event: Event::ContentBlockDelta { index, delta },
+                        actual: index,
+                        max,
+                    });
+                }
+                None => {
+                    cold_path();
+                    return Err(ApplyEventError::NoBlock {
+                        event: Event::ContentBlockDelta { index, delta },
+                    });
+                }
+            },
+            Event::ContentBlockStart {
+                index,
+                content_block,
+            } => {
+                let next = last.content.len();
+                if index == next {
+                    // It belongs pushed onto the end of the last message.
+                    last.content.push(content_block);
+                } else {
+                    cold_path();
+                    return Err(ApplyEventError::UnexpectedIndex {
+                        event: Event::ContentBlockStart {
+                            index,
+                            content_block,
+                        },
+                        actual: index,
+                        max: next,
+                    });
+                }
+            }
+            Event::ContentBlockStop { index } => match open {
+                // The last content block has the correct index. There is
+                // nothing to do here.
+                Some(open) if index == open => {}
+                // Either Anthropic screwed up or somebody mutated the prompt
+                // in between events.
+                Some(max) => {
+                    cold_path();
+                    return Err(ApplyEventError::UnexpectedIndex {
+                        event: Event::ContentBlockStop { index },
+                        actual: index,
+                        max,
+                    });
+                }
+                None => {
+                    cold_path();
+                    return Err(ApplyEventError::NoBlock {
+                        event: Event::ContentBlockStop { index },
+                    });
+                }
+            },
+            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
+            Event::Message { message } => {
+                // The complete message should be identical to the last message
+                // or there is a logic error in the caller.
+                *last = message.inner.into();
+            }
+            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
+            Event::ToolUse { tool_use } => {
+                // The last content block of the last message should be a tool
+                // use. This is the final, assembled tool use.
+                //
+                // If `with_tool_use` and `with_message` are both on, it's
+                // possible there is already a tool use block, in that case
+                // there is nothing to do.
+                if let Some(existing) = last.tool_use() {
+                    if existing.id != tool_use.id {
+                        return Err(ApplyEventError::UnexpectedMessage {
+                            event: Event::ToolUse { tool_use },
+                            last: last.clone(),
+                        });
+                    }
+                } else {
+                    last.content.push(tool_use);
+                }
+            }
+            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
+            Event::ServerToolUse { tool_use } => {
+                // Like `ToolUse`, but the final block is a `ServerToolUse`. The
+                // API ran it; we just record the assembled call. Idempotent
+                // when `with_tool_use` + `with_message` both run.
+                if let Some(existing) = last.server_tool_use() {
+                    if existing.id != tool_use.id {
+                        return Err(ApplyEventError::UnexpectedMessage {
+                            event: Event::ServerToolUse { tool_use },
+                            last: last.clone(),
+                        });
+                    }
+                } else {
+                    last.content
+                        .push(message::Block::ServerToolUse { call: tool_use });
+                }
+            }
+            // Applied or ignored above, before the turn was looked up.
+            Event::MessageStart { .. }
+            | Event::Ping
+            | Event::MessageStop
+            | Event::MessageDelta { .. }
+            | Event::JsonObject { .. } => {}
         }
 
         Ok(())
@@ -2092,6 +2124,13 @@ pub enum ApplyEventError {
     /// Event cannot be applied to an empty prompt.
     #[error("The prompt is empty and cannot accept this `Event`.")]
     EmptyPrompt {
+        /// The [`Event`](stream::Event) that caused the error.
+        event: stream::Event,
+    },
+    /// The turn has no content block for this delta or block stop to apply
+    /// to (it came before any `content_block_start`).
+    #[error("The last message has no content block for this `Event`.")]
+    NoBlock {
         /// The [`Event`](stream::Event) that caused the error.
         event: stream::Event,
     },
@@ -3808,5 +3847,154 @@ mod tests {
         let expected = "### System { role=system }\n\nYou are a very succinct assistant.\n\n### User { role=user }\n\nHello\n\n### Assistant { role=assistant }\n\nHi\n\n### User { role=user }\n\nCall a tool.\n\n### Assistant { role=assistant }\n\n````json\n{\"type\":\"tool_use\",\"id\":\"abc123\",\"name\":\"ping\",\"input\":{\"host\":\"example.com\"}}\n````\n\n### Tool { role=tool }\n\n````json\n{\"type\":\"tool_result\",\"tool_use_id\":\"abc123\",\"content\":[{\"type\":\"text\",\"text\":\"Pinging example.com.\"}],\"is_error\":false}\n````\n\n### Assistant { role=assistant }\n\nDone.";
 
         assert_eq!(markdown.as_ref(), expected);
+    }
+
+    /// Wire-shaped input for [`Prompt::handle_stream_event`].
+    fn event(json: &str) -> stream::Event {
+        serde_json::from_str(json).unwrap()
+    }
+
+    const MESSAGE_START: &str = r#"{"type":"message_start","message":{"id":"msg_014p7gG3wDgGV9EUtLvnow3U","type":"message","role":"assistant","model":"claude-3-haiku-20240307","stop_sequence":null,"usage":{"input_tokens":472,"output_tokens":2},"content":[],"stop_reason":null}}"#;
+    const TEXT_START: &str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
+    const TEXT_DELTA: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#;
+    const BLOCK_STOP: &str = r#"{"type":"content_block_stop","index":0}"#;
+
+    /// A prompt with the user's turn, ready for a response.
+    fn asked() -> Prompt {
+        Prompt::default()
+            .add_message((Role::User, "Hello"))
+            .unwrap()
+    }
+
+    /// A prompt `message_start` has opened a turn on, with no blocks yet.
+    fn started() -> Prompt {
+        let mut prompt = asked();
+        prompt.handle_stream_event(event(MESSAGE_START)).unwrap();
+        prompt
+    }
+
+    #[test]
+    fn stream_events_assemble_the_turn() {
+        let mut prompt = started();
+        for json in [TEXT_START, TEXT_DELTA, BLOCK_STOP] {
+            prompt.handle_stream_event(event(json)).unwrap();
+        }
+        let last = prompt.messages.last().unwrap();
+        assert_eq!(last.role, Role::Assistant);
+        assert_eq!(last.content.to_string(), "Hi");
+    }
+
+    #[test]
+    fn delta_with_no_open_block_is_an_error() {
+        let mut prompt = started();
+        let error = prompt.handle_stream_event(event(TEXT_DELTA)).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ApplyEventError::NoBlock {
+                    event: stream::Event::ContentBlockDelta { index: 0, .. }
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(prompt.messages.last().unwrap().content.is_empty());
+    }
+
+    #[test]
+    fn stop_with_no_open_block_is_an_error() {
+        let mut prompt = started();
+        let error = prompt.handle_stream_event(event(BLOCK_STOP)).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ApplyEventError::NoBlock {
+                    event: stream::Event::ContentBlockStop { index: 0 }
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn block_index_past_the_end_is_an_error() {
+        let mut prompt = started();
+        prompt.handle_stream_event(event(TEXT_START)).unwrap();
+
+        // A second block must start at 1, a delta or stop is for block 0.
+        let start = r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#;
+        let delta = r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi"}}"#;
+        let stop = r#"{"type":"content_block_stop","index":1}"#;
+        for (json, actual, max) in [(start, 2, 1), (delta, 1, 0), (stop, 1, 0)]
+        {
+            match prompt.handle_stream_event(event(json)) {
+                Err(ApplyEventError::UnexpectedIndex {
+                    actual: a,
+                    max: m,
+                    ..
+                }) => assert_eq!((a, m), (actual, max), "{json}"),
+                other => panic!("{json}: expected UnexpectedIndex: {other:?}"),
+            }
+        }
+        // Nothing was applied: the one block is still empty.
+        assert_eq!(prompt.messages.last().unwrap().content.len(), 1);
+        assert_eq!(prompt.messages.last().unwrap().content.to_string(), "");
+    }
+
+    #[test]
+    fn events_before_message_start_are_errors() {
+        // Every event that applies to the response's turn: the API's, and the
+        // ones `with_message` / `with_tool_use` assemble.
+        let events = || {
+            let message = r#"{"id":"msg_014p7gG3wDgGV9EUtLvnow3U","type":"message","role":"assistant","model":"claude-3-haiku-20240307","stop_sequence":null,"usage":{"input_tokens":472,"output_tokens":2},"content":[{"type":"text","text":"Hi"}],"stop_reason":"end_turn"}"#;
+            let call = crate::tool::Use::new(
+                "ping",
+                serde_json::Value::Object(Default::default()),
+            )
+            .with_id("toolu_01");
+            [
+                event(TEXT_START),
+                event(TEXT_DELTA),
+                event(BLOCK_STOP),
+                stream::Event::Message {
+                    message: serde_json::from_str(message).unwrap(),
+                },
+                stream::Event::ToolUse {
+                    tool_use: call.clone(),
+                },
+                stream::Event::ServerToolUse { tool_use: call },
+            ]
+        };
+
+        // No messages at all.
+        for event in events() {
+            let mut prompt = Prompt::default();
+            match prompt.handle_stream_event(event) {
+                Err(ApplyEventError::EmptyPrompt { .. }) => {}
+                other => panic!("expected EmptyPrompt: {other:?}"),
+            }
+            assert!(prompt.messages.is_empty());
+        }
+
+        // The user's turn, no `message_start`: nothing is written into it.
+        for event in events() {
+            let mut prompt = asked();
+            match prompt.handle_stream_event(event) {
+                Err(ApplyEventError::ExpectedAssistant {
+                    last: Role::User,
+                    ..
+                }) => {}
+                other => panic!("expected ExpectedAssistant: {other:?}"),
+            }
+            assert_eq!(prompt.messages, asked().messages);
+        }
+    }
+
+    #[test]
+    fn push_delta_onto_empty_content_is_an_error() {
+        let mut content = Content(vec![]);
+        assert!(matches!(
+            content.push_delta(stream::Delta::Text { text: "Hi".into() }),
+            Err(DeltaError::NoBlock { .. })
+        ));
     }
 }
