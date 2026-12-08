@@ -15,6 +15,8 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.27] — 2026-12-08
+
 ### Breaking
 
 - **The web chat example (`chat/`) is now a tool for picking up a saved
