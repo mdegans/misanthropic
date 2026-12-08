@@ -2,6 +2,8 @@ use endpoints::create_router;
 use shuttle_runtime::SecretStore;
 
 mod endpoints;
+#[cfg(test)]
+mod fake_anthropic;
 mod prompt;
 mod state;
 

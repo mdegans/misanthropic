@@ -400,8 +400,13 @@ pub fn create_router(secrets: SecretStore) -> Router {
             .expect("ANTHROPIC_API_KEY must be set in a Secrets.toml file."),
     )
     .unwrap();
-    let state = AppState::from(client);
+    app(AppState::from(client))
+}
 
+/// The routes over `state`, independent of how the server is hosted and of
+/// where the [`misanthropic::Client`] in `state` sends its requests (tests
+/// point it at a local fake).
+pub fn app(state: AppState) -> Router {
     let router = Router::new()
         .route("/events", get(events_stream))
         .route("/message", post(message_post));

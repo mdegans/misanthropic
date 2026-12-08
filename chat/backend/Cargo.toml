@@ -26,3 +26,8 @@ log = "0.4"
 
 # This is the model crate, which is shared between the frontend and backend.
 model = { path = "../model" }
+
+[dev-dependencies]
+# The fake Anthropic server in tests binds a local port and runs on
+# `#[tokio::test]`: features of the dependency above, not a new crate.
+tokio = { version = "1.28.2", features = ["macros", "net", "rt"] }
