@@ -15,6 +15,20 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **The web chat example (`chat/`) is now a tool for picking up a saved
+  `Prompt` and talking to it**, such as an agent's prompt log after its
+  session, in the spirit of drama_llama's `chat` example. It is not
+  published; nothing in the crate changes. Removed from it: the Shuttle
+  backend (it is a plain axum binary reading the API key from a file), the
+  Notepad tool and the browser-side `ToolBox`, *Save Tools* and every bit of
+  tool state persisted in the browser, and interrupting a reply mid-stream.
+  See `chat/README.md` for what it does now.
+- With that, the library's `shuttle` and `notepad` features have no user
+  left in the workspace. They are kept; whether to remove them is the
+  owner's call.
+
 ## [1.0.0-alpha.26] — 2026-11-17
 
 ### Added

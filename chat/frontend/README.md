@@ -1,32 +1,45 @@
 # Chat Frontend
 
-This is the frontend for the chat demo. It is built using Dioxus and Tailwind CSS.
+The page of the [web chat](../README.md), built with Dioxus and Tailwind
+CSS.
 
 ## Launching the App
 
-See the [`../backend/README.md`](../backend/README.md) for instructions on how to run the backend. Both the frontend and backend need to be running for the app to work. Startup order does not matter.
-
-Run the following command in the root of your project to start the frontend.
-
-```bash
-dx serve
-```
-
-And go to `http://localhost:8080/chat/` in your browser. You should see the app running.
-
-To run for a different platform, use the `--platform platform` flag. E.g.
+Start the [backend](../backend/README.md) too; startup order does not
+matter. In this directory:
 
 ```bash
-dx serve --platform desktop
+dx serve --port 8080
 ```
 
-## Saving and Loading State
+and open <http://127.0.0.1:8080/chat/> (or `http://localhost:8080/chat/`).
+Web only. The backend answers only pages from those two origins; served
+from anywhere else, pass that origin to the backend with `--allow-origin`.
 
-To save the chat and tool state, click the "Save" button. To load, drag the `.json` onto the chat box.
+## What it shows
+
+A banner (where the conversation came from, the model, message and tool
+counts, the tool choice, whether server tools can run, where requests go
+when not to Anthropic, the transcript file, notes on what was done to a
+loaded prompt and what is not sent, how many messages are not shown, and
+token usage), then the conversation as the backend's view has it: the last
+`--recap` messages of a loaded prompt (never its opening message, unless
+`--show-opening`) and everything after. The page never receives the rest.
+
+- *Thoughts* and *Tool Use* appear only when the backend sends thinking
+  (`--show-thinking`) or tool calls and results (`--print-tool-calls`);
+  they hide and show them. *System* appears only with `--show-system`.
+- *Save* downloads the whole `Prompt` from the backend.
+- Drop a `.json` on the message box to load it as a saved `Prompt` (the
+  backend checks it as it checks `--load`, and the page shows why one is
+  refused). Images, PDFs and `.txt` files dropped there are attached to
+  your next message.
 
 ## Troubleshooting
 
-If you see "Loading..." for a long time, it means the backend is not running or is not reachable. Check the [backend](../backend/README.md) was launched on the correct port (`-p 8079`).
+"Connecting..." for a long time means the backend is not running, not
+reachable at `http://127.0.0.1:8079` (`src/client.rs`, `BACKEND`), or not
+granting this page's origin (see `--allow-origin`).
 
 ## Tailwind
 
@@ -42,3 +55,6 @@ the compiler to *change* styles — no Node/npm required:
 ```bash
 tailwindcss -i ./input.css -o ./assets/tailwind.css --watch
 ```
+
+The chat's own additions (the banner, receipt turns) are plain CSS in
+`assets/styling/chat.css`, which needs no compiler.
