@@ -30,9 +30,9 @@ designing together, so:
 Cargo workspace with 4 members:
 
 - `misanthropic/` — Main library crate (the API client)
-- `chat/backend/` — Shuttle.rs + Axum web backend demo
-- `chat/frontend/` — Dioxus web frontend demo
-- `chat/model/` — Shared models for the chat demo
+- `chat/backend/` — Axum web chat backend (picks up a saved `Prompt`)
+- `chat/frontend/` — Dioxus web chat frontend
+- `chat/model/` — Wire types shared by the chat's two halves
 
 ## Build & test
 
