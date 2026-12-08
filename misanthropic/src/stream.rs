@@ -3463,4 +3463,68 @@ pub(crate) mod tests {
             "{events:?}"
         );
     }
+
+    /// The raw SSE fixtures (`sse.stream.txt`, `*.sse.stream.txt`) under
+    /// `test/data`, found recursively.
+    fn raw_sse_fixtures() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.to_string_lossy().ends_with("sse.stream.txt") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/test/data"
+            )),
+            &mut out,
+        );
+        out.sort();
+        out
+    }
+
+    /// Every raw SSE fixture is what the wire carries: each event, the last
+    /// one too, ends with the blank line that dispatches it. A strict SSE
+    /// parser (the client's) delivers every event written, ending with
+    /// `message_stop`; one the file leaves unterminated is never delivered.
+    #[tokio::test]
+    async fn sse_fixtures_terminate_every_event() {
+        use eventsource_stream::Eventsource;
+
+        let fixtures = raw_sse_fixtures();
+        assert!(fixtures.len() >= 6, "{fixtures:?}");
+        for path in fixtures {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let written =
+                text.lines().filter(|l| l.starts_with("event:")).count();
+            let parsed: Vec<_> =
+                futures::stream::iter([Ok::<_, std::convert::Infallible>(
+                    text.into_bytes(),
+                )])
+                .eventsource()
+                .map(|event| event.unwrap().event)
+                .collect()
+                .await;
+            assert_eq!(
+                parsed.len(),
+                written,
+                "{}: {written} events written, {} delivered: the last isn't \
+                 ended by a blank line",
+                path.display(),
+                parsed.len(),
+            );
+            assert_eq!(
+                parsed.last().map(String::as_str),
+                Some("message_stop"),
+                "{}",
+                path.display()
+            );
+        }
+    }
 }
