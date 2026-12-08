@@ -44,13 +44,16 @@ impl FakeAnthropic {
     /// event: some fixtures were saved without it, and a parser on the wire
     /// (unlike the line-tuple replay in `stream::tests::mock_stream`) would
     /// otherwise never deliver their last event, `message_stop`.
-    pub async fn start(
-        replies: impl IntoIterator<Item = &'static str>,
+    pub async fn start<S: Into<String>>(
+        replies: impl IntoIterator<Item = S>,
     ) -> Self {
         let script = Arc::new(Mutex::new(Script {
             replies: replies
                 .into_iter()
-                .map(|sse| format!("{}\n\n", sse.trim_end_matches('\n')))
+                .map(|sse| {
+                    let sse: String = sse.into();
+                    format!("{}\n\n", sse.trim_end_matches('\n'))
+                })
                 .collect(),
             requests: Vec::new(),
         }));
@@ -82,6 +85,88 @@ impl FakeAnthropic {
     pub fn requests(&self) -> Vec<serde_json::Value> {
         self.script.lock().unwrap().requests.clone()
     }
+}
+
+/// A wrapped `*.sse.stream.jsonl` fixture (one `{"Ok": <event>}` per line,
+/// see `misanthropic/test/data/README.md`) as the raw SSE it was captured
+/// from, each event's payload byte for byte.
+pub fn sse_from_jsonl(jsonl: &str) -> String {
+    jsonl
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let payload = line
+                .trim_end()
+                .strip_prefix(r#"{"Ok":"#)
+                .and_then(|rest| rest.strip_suffix('}'))
+                .expect("an {\"Ok\": …} line")
+                .trim_end();
+            let kind: serde_json::Value =
+                serde_json::from_str(payload).expect("an event");
+            format!(
+                "event: {}\ndata: {payload}\n\n",
+                kind["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// A block of a [`reply`].
+pub enum Part<'a> {
+    /// Text, streamed in one delta.
+    Text(&'a str),
+    /// A client tool call: id, name, input.
+    Call(&'a str, &'a str, serde_json::Value),
+}
+
+/// A synthetic SSE reply with `parts`, stopping for `stop`, shaped as the
+/// API streams one (input JSON arrives as `input_json_delta`).
+pub fn reply(parts: &[Part], stop: &str) -> String {
+    let event = |value: serde_json::Value| {
+        format!(
+            "event: {}\ndata: {value}\n\n",
+            value["type"].as_str().unwrap()
+        )
+    };
+    let mut sse = event(serde_json::json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_fake", "type": "message", "role": "assistant",
+            "model": "claude-haiku-5-5", "content": [],
+            "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 100, "output_tokens": 1,
+                      "cache_creation_input_tokens": 0,
+                      "cache_read_input_tokens": 0},
+        },
+    }));
+    for (index, part) in parts.iter().enumerate() {
+        let (start, delta) = match part {
+            Part::Text(text) => (
+                serde_json::json!({"type": "text", "text": ""}),
+                serde_json::json!({"type": "text_delta", "text": text}),
+            ),
+            Part::Call(id, name, input) => (
+                serde_json::json!({"type": "tool_use", "id": id,
+                                   "name": name, "input": {}}),
+                serde_json::json!({"type": "input_json_delta",
+                                   "partial_json": input.to_string()}),
+            ),
+        };
+        sse += &event(serde_json::json!({"type": "content_block_start",
+                                         "index": index,
+                                         "content_block": start}));
+        sse += &event(serde_json::json!({"type": "content_block_delta",
+                                         "index": index, "delta": delta}));
+        sse += &event(serde_json::json!({"type": "content_block_stop",
+                                         "index": index}));
+    }
+    sse += &event(serde_json::json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": stop, "stop_sequence": null},
+        "usage": {"output_tokens": 20},
+    }));
+    sse += &event(serde_json::json!({"type": "message_stop"}));
+    sse
 }
 
 /// `POST /v1/messages`: record the body, answer with the next fixture. An
@@ -173,7 +258,7 @@ mod tests {
     /// One request too many is an error the caller sees, not a hang.
     #[tokio::test]
     async fn an_exhausted_script_is_an_error() {
-        let fake = FakeAnthropic::start([]).await;
+        let fake = FakeAnthropic::start(Vec::<String>::new()).await;
         let prompt = Prompt::default()
             .add_message((Role::User, "Hello"))
             .unwrap();

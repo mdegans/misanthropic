@@ -1,0 +1,188 @@
+//! Reading a saved [`Prompt`]: from `--load`, or dropped into the browser.
+//!
+//! The file must be a `Prompt` and nothing else. It must also come back out
+//! as the bytes it was read from: a transcript that changed on the way in
+//! (a feature that rewrites text, maps read in another order) is not what
+//! the agent saw, so it is refused rather than quietly sent. When its name is
+//! a SHA-256 (the seed runner's prompt log names each dump by the digest of
+//! its bytes), the digest is checked too.
+
+use std::path::Path;
+
+use misanthropic::Prompt;
+use sha2::{Digest, Sha256};
+
+/// Why a saved prompt was refused.
+#[derive(Debug)]
+pub enum LoadError {
+    /// The file could not be read.
+    Read(String),
+    /// The bytes are not a `Prompt`.
+    NotAPrompt(String),
+    /// The name is a SHA-256, and not the bytes'.
+    Digest { named: String, actual: String },
+    /// The prompt does not re-serialize to the bytes it was read from.
+    Altered {
+        at: usize,
+        read: usize,
+        written: usize,
+    },
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(e) => write!(f, "could not read the file: {e}"),
+            Self::NotAPrompt(e) => write!(
+                f,
+                "not a saved Prompt (the JSON of a misanthropic `Prompt`, \
+                 as Save or the seed runner's prompt log writes it): {e}"
+            ),
+            Self::Digest { named, actual } => write!(
+                f,
+                "the file is named for SHA-256 {named} but its bytes hash \
+                 to {actual}: it is not the transcript it claims to be"
+            ),
+            Self::Altered { at, read, written } => write!(
+                f,
+                "the prompt does not re-serialize to the bytes it was read \
+                 from (first difference at byte {at}; {read} bytes read, \
+                 {written} written back), so what would be sent is not what \
+                 was recorded. Is the backend built with misanthropic's \
+                 `langsan` feature (it rewrites text on read)?"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Read `path` as a saved prompt.
+pub async fn read(path: &Path) -> Result<Prompt, LoadError> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| LoadError::Read(e.to_string()))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    parse(&bytes, name.as_deref())
+}
+
+/// Parse `bytes`, saved under `name`, as a prompt, and check it.
+pub fn parse(bytes: &[u8], name: Option<&str>) -> Result<Prompt, LoadError> {
+    if let Some(named) = name.and_then(digest_name) {
+        let actual = hex(&Sha256::digest(bytes));
+        if actual != named {
+            return Err(LoadError::Digest {
+                named: named.to_string(),
+                actual,
+            });
+        }
+    }
+    let prompt: Prompt = serde_json::from_slice(bytes)
+        .map_err(|e| LoadError::NotAPrompt(e.to_string()))?;
+    let written = serde_json::to_vec_pretty(&prompt)
+        .map_err(|e| LoadError::NotAPrompt(e.to_string()))?;
+    // A trailing newline is the only difference an editor or `>>` adds.
+    let read = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    if read != written.as_slice() {
+        let at = read
+            .iter()
+            .zip(&written)
+            .position(|(a, b)| a != b)
+            .unwrap_or(read.len().min(written.len()));
+        return Err(LoadError::Altered {
+            at,
+            read: read.len(),
+            written: written.len(),
+        });
+    }
+    Ok(prompt)
+}
+
+/// The digest a file name claims, if it is `<64 hex>.json`.
+fn digest_name(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".json")?;
+    (stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(stem)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use misanthropic::prompt::{message::Role, Message};
+
+    use super::*;
+    use crate::session::tests::transcript;
+
+    fn saved(prompt: &Prompt) -> Vec<u8> {
+        serde_json::to_vec_pretty(prompt).unwrap()
+    }
+
+    #[test]
+    fn a_saved_prompt_loads_as_it_was() {
+        let prompt = transcript();
+        let bytes = saved(&prompt);
+        assert_eq!(parse(&bytes, Some("x.json")).unwrap(), prompt);
+    }
+
+    #[test]
+    fn a_digest_name_is_checked() {
+        let bytes = saved(&transcript());
+        let good = format!("{}.json", hex(&Sha256::digest(&bytes)));
+        assert!(parse(&bytes, Some(&good)).is_ok());
+        let bad = format!("{}.json", "0".repeat(64));
+        assert!(matches!(
+            parse(&bytes, Some(&bad)),
+            Err(LoadError::Digest { .. })
+        ));
+    }
+
+    #[test]
+    fn anything_else_is_refused_by_name() {
+        let err =
+            parse(br#"{"name": "notes", "tools": {}}"#, None).unwrap_err();
+        assert!(matches!(err, LoadError::NotAPrompt(_)));
+        assert!(err.to_string().contains("not a saved Prompt"));
+    }
+
+    #[test]
+    fn a_compact_file_is_refused_as_altered() {
+        // Same prompt, other bytes: what was recorded can't be shown to be
+        // what is sent.
+        let bytes = serde_json::to_vec(&transcript()).unwrap();
+        assert!(matches!(
+            parse(&bytes, None),
+            Err(LoadError::Altered { .. })
+        ));
+    }
+
+    /// Emoji, accents and other scripts must reach the API unchanged.
+    /// `langsan` would strip them on read; this build must not have it.
+    /// (Under `--all-features`, as the workspace gate runs, langsan is on,
+    /// and then the load must refuse rather than send an altered prompt.)
+    #[test]
+    fn text_outside_latin_survives_or_the_load_is_refused() {
+        let text = "Café 😀 Ελληνικά 日本語";
+        // Built as bytes, so the text is in the file whatever this build
+        // does to strings it constructs.
+        let prompt = Prompt::default()
+            .messages([Message::from((Role::User, "PLACEHOLDER"))])
+            .unwrap();
+        let bytes = String::from_utf8(saved(&prompt))
+            .unwrap()
+            .replace("PLACEHOLDER", text)
+            .into_bytes();
+        let sanitizing =
+            Message::from((Role::User, text)).content.to_string() != text;
+        match parse(&bytes, None) {
+            Ok(loaded) => {
+                assert!(!sanitizing);
+                assert_eq!(loaded.messages[0].content.to_string(), text);
+            }
+            Err(LoadError::Altered { .. }) => assert!(sanitizing),
+            Err(e) => panic!("unexpected: {e}"),
+        }
+    }
+}

@@ -1,49 +1,50 @@
 use serde::{Deserialize, Serialize};
 
-use misanthropic::prompt;
+use crate::view::View;
 
-/// Response from to the backend.
+/// One server-sent event from the backend.
 pub type Response = Result<Success, Error>;
 
-/// Success from the backend.
+/// What the backend has to say.
 #[derive(Debug, Deserialize, Serialize, derive_more::Unwrap)]
 #[serde(rename_all = "snake_case")]
+// A `View` dwarfs the other variants, but one is sent per change, not in
+// bulk, and boxing would ripple through every construction site.
+#[allow(clippy::large_enum_variant)]
 pub enum Success {
-    /// The server-side copy of the prompt, considered the source of truth.
-    /// Except for tools. The toolbox lives in the frontend.
-    Prompt(prompt::Prompt),
-    /// [`mianthropic::stream::Event`] forwarded from Anthropic
+    /// The conversation as the browser should show it. Sent on connect and
+    /// after every change; it replaces whatever the browser assembled from
+    /// [`Success::Stream`] since the last one.
+    View(View),
+    /// A [`misanthropic::stream::Event`] of the turn in progress, forwarded
+    /// from Anthropic.
     Stream(misanthropic::stream::Event),
-    /// The user message was successfully processed.
-    UserMessage(prompt::UserMessage),
+    /// Something the person chatting should know: a turn that was dropped, a
+    /// tool budget that ran out, a load that was refused.
+    Notice(String),
 }
 
-/// Error from the backend.
+/// What went wrong in the backend.
 #[derive(
     Debug, Deserialize, Serialize, thiserror::Error, derive_more::Display,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Error {
-    /// [`TurnOrderError`] when appending a [`Message`] to the [`Prompt`].
-    /// Carried as its display string — the error type itself is deliberately
-    /// not serde (see its docs).
-    ///
-    /// [`TurnOrderError`]: prompt::TurnOrderError
-    /// [`Message`]: prompt::Message
-    /// [`Prompt`]: prompt::Prompt
-    TurnOrder {
+    /// The request to Anthropic failed. The beat that sent it was undone.
+    #[display("the request failed: {message}")]
+    Request {
         /// Error message
         message: String,
     },
-    /// [`misanthropic::client::Error`] (connection related).
-    MisanthropicClient {
-        /// Error message
-        message: String,
-    },
-    /// [`stream::Error`]
-    ///
-    /// [`stream::Error`]: misanthropic::stream::Error
+    /// The stream from Anthropic failed part way. The beat was undone.
+    #[display("the stream failed: {message}")]
     Stream {
+        /// Error message
+        message: String,
+    },
+    /// The message could not be added to the conversation.
+    #[display("the message could not be seated: {message}")]
+    TurnOrder {
         /// Error message
         message: String,
     },

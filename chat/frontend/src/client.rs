@@ -1,6 +1,12 @@
 use eventsource_stream::Eventsource;
-use misanthropic::exports::futures::{Stream, StreamExt};
-use model::{request::Request, response::Response};
+use misanthropic::{
+    exports::futures::{Stream, StreamExt},
+    prompt::UserMessage,
+};
+use model::response::Response;
+
+/// Where the backend listens (its `--addr` default).
+pub const BACKEND: &str = "http://127.0.0.1:8079";
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -14,6 +20,9 @@ pub enum Error {
     ),
     #[error("JsValue error: {0:?}")]
     JsValue(wasm_bindgen::JsValue),
+    /// The backend refused the request, saying why.
+    #[error("{0}")]
+    Refused(String),
 }
 
 #[derive(Clone)]
@@ -28,40 +37,56 @@ impl Client {
         }
     }
 
+    /// The backend's events: the view on connect, then every change.
     pub async fn stream(
         &self,
-    ) -> Result<
-        impl Stream<Item = Result<Response, Error>>,
-        Box<dyn std::error::Error>,
-    > {
-        let get = self.client.get("http://localhost:8079/events");
-
-        let events = get.send().await?.bytes_stream().eventsource();
+    ) -> Result<impl Stream<Item = Result<Response, Error>>, Error> {
+        let events = self
+            .client
+            .get(format!("{BACKEND}/events"))
+            .send()
+            .await?
+            .bytes_stream()
+            .eventsource();
 
         Ok(events.map(|event: Result<eventsource_stream::Event, _>| {
-            log::trace!("EVENT: {:?}", event);
-
             let event = event?;
-            // get a JsValue from the event's data
             let val =
                 js_sys::JSON::parse(&event.data).map_err(Error::JsValue)?;
             let event: Response = serde_wasm_bindgen::from_value(val)?;
-
             Ok(event)
         }))
     }
 
-    pub async fn send<T>(&self, request: T) -> Result<(), reqwest::Error>
-    where
-        T: Into<Request>,
-    {
-        let request: Request = request.into();
+    /// Send the person's message.
+    pub async fn send(&self, message: UserMessage) -> Result<(), Error> {
         self.client
-            .post("http://localhost:8079/message")
-            .json(&request)
+            .post(format!("{BACKEND}/message"))
+            .json(&message)
             .send()
             .await?
             .error_for_status()?;
         Ok(())
+    }
+
+    /// Load a saved prompt, as `--load` would. A refusal carries the
+    /// backend's reason.
+    pub async fn load(&self, name: &str, bytes: Vec<u8>) -> Result<(), Error> {
+        let response = self
+            .client
+            .post(format!("{BACKEND}/load"))
+            .query(&[("name", name)])
+            .body(bytes)
+            .send()
+            .await?;
+        match response.status().is_success() {
+            true => Ok(()),
+            false => Err(Error::Refused(response.text().await?)),
+        }
+    }
+
+    /// The whole prompt's download link, for Save.
+    pub fn download_url() -> String {
+        format!("{BACKEND}/prompt.json")
     }
 }

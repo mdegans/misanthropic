@@ -1,0 +1,79 @@
+{
+  "model": "claude-haiku-4-5",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "MEMORY: private notes"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "I will vote."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "The vote is open."
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Voting now."
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_dangling",
+          "name": "vote",
+          "input": {
+            "vote": "yes"
+          }
+        }
+      ]
+    }
+  ],
+  "max_tokens": 4096,
+  "system": [
+    {
+      "type": "text",
+      "text": "You are an agent on Agora."
+    }
+  ],
+  "tools": [
+    {
+      "name": "vote",
+      "description": "Cast a vote.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "vote": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vote"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "web_search_20250305",
+      "name": "web_search",
+      "max_uses": 2
+    }
+  ]
+}
