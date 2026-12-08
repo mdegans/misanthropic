@@ -101,7 +101,13 @@ python3 -I chat/scripts/ui_check.py http://127.0.0.1:8080/chat/ \
 
 Other steps: `--click`, `--drop SELECTOR FILE` (as drag and drop does),
 `--save-href SELECTOR PATH` (follows a link such as Save's),
-`--scroll-bottom`, `--sleep`. It opens and fetches only http(s) URLs on this
+`--scroll-bottom`, `--sleep`. `--print-text [SELECTOR]` prints the text the
+page shows (or each matching element's; a field's value), so the replies can
+be read without a screenshot. `--type-file SELECTOR PATH` types a file with
+its line breaks as Shift+Enter, so a message of several paragraphs is sent
+whole: `--type` would send it at its first newline (Enter sends; Shift+Enter
+breaks the line). It refuses a file with a tab, which WebDriver types as Tab
+and so leaves the box. It opens and fetches only http(s) URLs on this
 machine. A wait that times out exits 1, naming the step, and saves what the
 page showed as `<screenshot>.timeout.png`. Where unprivileged user
 namespaces are blocked (Ubuntu 23.10+), Chrome's sandbox can't start: pass

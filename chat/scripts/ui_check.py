@@ -11,6 +11,15 @@ runs the steps given on the command line in order, and saves PNGs.
         --type textarea.input-box "Hello" --enter textarea.input-box \\
         --wait-text "Hello" --screenshot /tmp/chat.png
 
+`--print-text [SELECTOR]` prints what the page (or each element matching
+SELECTOR) shows, so a conversation's replies can be read without a
+screenshot. `--type-file SELECTOR PATH` types a file, its line breaks as
+Shift+Enter, so a message of several paragraphs goes as one:
+
+    python3 -I chat/scripts/ui_check.py http://127.0.0.1:8080/chat/ \\
+        --type-file textarea.input-box message.txt \\
+        --enter textarea.input-box --wait-text "You said" --print-text
+
 Steps run in the order given. Any wait that times out (`--timeout`, default
 20 s) ends the run with exit status 1 and a message naming the step, after
 saving `<last screenshot path or ./ui_check>.timeout.png` so you can see
@@ -37,8 +46,13 @@ import urllib.request
 
 # The W3C WebDriver key for an element reference in a response.
 ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
-# WebDriver's code point for the Enter key.
-ENTER = ""
+# WebDriver's code points for the Enter and Shift keys.
+ENTER = "\ue007"
+SHIFT = "\ue008"
+# Elements whose text is their value, not their content.
+FIELDS = {"input", "textarea"}
+# WebDriver reads code points in this range as keys, not text.
+KEYS = range(0xE000, 0xF900)
 DEFAULT_ROOT = pathlib.Path.home() / ".local/opt/chrome-for-testing"
 
 
@@ -215,6 +229,52 @@ def wait_for(description, check, timeout):
         time.sleep(0.2)
 
 
+def typed_lines(path):
+    """The keys that type the text file at `path` into the chat's input box,
+    where Enter sends the message and Shift+Enter breaks the line (the
+    frontend's `onkeydown`: it sends on Enter unless Shift is down). Each
+    line break is typed as Shift down, Enter, Shift up, so the message is not
+    sent at its first newline. The file's final line break, if it has one,
+    ends its last line and is not typed. A file WebDriver would not type as
+    written is refused: a tab (typed as Tab, which moves the focus out of the
+    box) or a code point WebDriver reads as a key."""
+    text = pathlib.Path(path).read_text(encoding="utf-8")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    for number, line in enumerate(text.split("\n"), 1):
+        if "\t" in line:
+            raise Failure(f"{path}:{number}: a tab would be typed as the "
+                          "Tab key, which leaves the input box")
+        keys = [c for c in line if ord(c) in KEYS]
+        if keys:
+            raise Failure(f"{path}:{number}: U+{ord(keys[0]):04X} is a "
+                          "WebDriver key, not text")
+    if text.endswith("\n"):
+        text = text[:-1]
+    return text.replace("\n", SHIFT + ENTER + SHIFT)
+
+
+def print_text(driver, selector, timeout):
+    """Print the visible text (WebDriver's element text) of each element
+    matching `selector`, or of the page's body, each under a `== ` line
+    naming it, so the replies can be read without a screenshot. A textarea
+    or input has no text of its own: its value is printed instead."""
+    target = selector or "body"
+    wait_for(f"selector {target!r}", lambda: driver.find(target), timeout)
+    found = driver.call(
+        "POST", "/elements", {"using": "css selector", "value": target}
+    )
+    for number, element in enumerate(found, 1):
+        element = element[ELEMENT]
+        if driver.call("GET", f"/element/{element}/name") in FIELDS:
+            text = driver.call("GET", f"/element/{element}/property/value")
+        else:
+            text = driver.call("GET", f"/element/{element}/text")
+        name = "page" if selector is None else f"{selector} [{number}/{len(found)}]"
+        print(f"== {name}")
+        print(text)
+    sys.stdout.flush()
+
+
 def page_has_text(driver, text):
     script = "return !!document.body && document.body.innerText.includes(arguments[0]);"
     return driver.call("POST", "/execute/sync", {"script": script, "args": [text]})
@@ -255,6 +315,18 @@ def run_step(driver, kind, values, timeout):
         else:
             text = values[1] if kind == "type" else ENTER
             driver.call("POST", f"/element/{element}/value", {"text": text})
+    elif kind == "type_file":
+        selector, path = values
+        try:
+            keys = typed_lines(path)
+        except (OSError, UnicodeDecodeError) as error:
+            raise Failure(f"can't read {path}: {error}")
+        element = wait_for(
+            f"selector {selector!r}", lambda: driver.find(selector), timeout
+        )
+        driver.call("POST", f"/element/{element}/value", {"text": keys})
+    elif kind == "print_text":
+        print_text(driver, values[0] if values else None, timeout)
     elif kind == "drop":
         selector, path = values
         wait_for(f"selector {selector!r}", lambda: driver.find(selector), timeout)
@@ -297,7 +369,9 @@ class Step(argparse.Action):
     """Append `(step kind, values)` to one shared, ordered list."""
 
     def __call__(self, parser, namespace, values, option_string=None):
-        if isinstance(values, str):
+        if values is None:
+            values = []
+        elif isinstance(values, str):
             values = [values]
         namespace.steps.append((self.dest, values))
 
@@ -316,6 +390,10 @@ def parse_args(argv):
                         help="wait until the page's text contains TEXT")
     parser.add_argument("--type", nargs=2, metavar=("SELECTOR", "TEXT"), **step,
                         help="type TEXT into an element")
+    parser.add_argument("--type-file", nargs=2, metavar=("SELECTOR", "PATH"),
+                        **step, help="type a UTF-8 text file into an element, "
+                                     "its line breaks as Shift+Enter (the "
+                                     "final one left off)")
     parser.add_argument("--enter", metavar="SELECTOR", **step,
                         help="press Enter in an element")
     parser.add_argument("--click", metavar="SELECTOR", **step,
@@ -329,6 +407,10 @@ def parse_args(argv):
                         help="scroll to the bottom of the page")
     parser.add_argument("--sleep", metavar="SECONDS", **step,
                         help="pause (for animations; prefer a wait)")
+    parser.add_argument("--print-text", nargs="?", metavar="SELECTOR",
+                        **step, help="print the visible text of the page, or "
+                                     "of each element matching SELECTOR (a "
+                                     "field's value)")
     parser.add_argument("--screenshot", metavar="PATH", **step,
                         help="save a PNG of the viewport")
     parser.add_argument("--timeout", type=float, default=20.0,
