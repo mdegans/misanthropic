@@ -115,6 +115,12 @@ fn banner(view: &View) -> Element {
                     }
                 }
             }
+            if let Some(endpoint) = &banner.endpoint {
+                div {
+                    class: "banner-warn",
+                    "Requests go to {endpoint}, not to Anthropic."
+                }
+            }
             if let Some(dump) = &banner.dump {
                 div { "Saving to {dump} after every exchange." }
             }
@@ -370,25 +376,30 @@ pub fn Chat() -> Element {
 
         div {
             class: "toggles",
-            button {
-                class: "toggle",
-                class: if *show_thought.read() { "active" } else { "" },
-                onmousedown: move |e| {
-                    e.prevent_default();
-                    let shown = *show_thought.read();
-                    show_thought.set(!shown);
-                },
-                "Thoughts"
+            // A toggle only for what the backend sends (its display flags).
+            if view.read().display.thinking {
+                button {
+                    class: "toggle",
+                    class: if *show_thought.read() { "active" } else { "" },
+                    onmousedown: move |e| {
+                        e.prevent_default();
+                        let shown = *show_thought.read();
+                        show_thought.set(!shown);
+                    },
+                    "Thoughts"
+                }
             }
-            button {
-                class: "toggle",
-                class: if *show_tool_use.read() { "active" } else { "" },
-                onmousedown: move |e| {
-                    e.prevent_default();
-                    let shown = *show_tool_use.read();
-                    show_tool_use.set(!shown);
-                },
-                "Tool Use"
+            if view.read().display.tool_calls {
+                button {
+                    class: "toggle",
+                    class: if *show_tool_use.read() { "active" } else { "" },
+                    onmousedown: move |e| {
+                        e.prevent_default();
+                        let shown = *show_tool_use.read();
+                        show_tool_use.set(!shown);
+                    },
+                    "Tool Use"
+                }
             }
             if system_allowed {
                 button {

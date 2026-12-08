@@ -4,8 +4,8 @@
 //! as the bytes it was read from: a transcript that changed on the way in
 //! (a feature that rewrites text, maps read in another order) is not what
 //! the agent saw, so it is refused rather than quietly sent. When its name is
-//! a SHA-256 (the seed runner's prompt log names each dump by the digest of
-//! its bytes), the digest is checked too.
+//! a SHA-256 (an agent runner's prompt log may name each dump by the digest
+//! of its bytes), the digest is checked too.
 
 use std::path::Path;
 
@@ -36,7 +36,7 @@ impl std::fmt::Display for LoadError {
             Self::NotAPrompt(e) => write!(
                 f,
                 "not a saved Prompt (the JSON of a misanthropic `Prompt`, \
-                 as Save or the seed runner's prompt log writes it): {e}"
+                 as Save writes it): {e}"
             ),
             Self::Digest { named, actual } => write!(
                 f,
@@ -78,9 +78,9 @@ pub fn parse(bytes: &[u8], name: Option<&str>) -> Result<Prompt, LoadError> {
         }
     }
     let prompt: Prompt = serde_json::from_slice(bytes)
-        .map_err(|e| LoadError::NotAPrompt(e.to_string()))?;
+        .map_err(|e| LoadError::NotAPrompt(locate(&e)))?;
     let written = serde_json::to_vec_pretty(&prompt)
-        .map_err(|e| LoadError::NotAPrompt(e.to_string()))?;
+        .map_err(|e| LoadError::NotAPrompt(locate(&e)))?;
     // A trailing newline is the only difference an editor or `>>` adds.
     let read = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     if read != written.as_slice() {
@@ -96,6 +96,35 @@ pub fn parse(bytes: &[u8], name: Option<&str>) -> Result<Prompt, LoadError> {
         });
     }
     Ok(prompt)
+}
+
+/// What kind of serde error, and where: never its message, which can quote
+/// a string from the file (an agent's words) into a log or the page.
+fn locate(error: &serde_json::Error) -> String {
+    let kind = match error.classify() {
+        serde_json::error::Category::Io => "an I/O error",
+        serde_json::error::Category::Syntax => "malformed JSON",
+        serde_json::error::Category::Data => "JSON of another shape",
+        serde_json::error::Category::Eof => "JSON cut short",
+    };
+    format!("{kind} at line {}, column {}", error.line(), error.column())
+}
+
+/// Text in scripts misanthropic's `langsan` allow-list leaves out (Arabic,
+/// Devanagari, Hebrew, Thai), beside some it keeps.
+pub(crate) const PROBE: &str = "Café 😀 Ελληνικά 日本語 مرحبا नमस्ते שלום ไทย";
+
+/// Whether text survives this build: misanthropic's `langsan` feature,
+/// when Cargo turns it on, rewrites strings outside its allow-list as they
+/// are built or read.
+pub fn text_survives() -> bool {
+    use misanthropic::prompt::{message::Role, Message};
+    let built = Message::from((Role::User, PROBE)).content.to_string() == PROBE;
+    let read = serde_json::from_str::<Message>(&format!(
+        r#"{{"role":"user","content":[{{"type":"text","text":"{PROBE}"}}]}}"#
+    ))
+    .is_ok_and(|m| m.content.to_string() == PROBE);
+    built && read
 }
 
 /// The digest a file name claims, if it is `<64 hex>.json`.
@@ -147,6 +176,19 @@ mod tests {
         assert!(err.to_string().contains("not a saved Prompt"));
     }
 
+    /// The refusal says where and what kind, never a string from the file.
+    #[test]
+    fn a_refusal_quotes_nothing_from_the_file() {
+        let err = parse(
+            br#"{"model": "m", "messages": [{"role": "user", "content": "SECRET"}], "max_tokens": "SECRET2"}"#,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("SECRET"), "{err}");
+        assert!(err.contains("line 1"), "{err}");
+    }
+
     #[test]
     fn a_compact_file_is_refused_as_altered() {
         // Same prompt, other bytes: what was recorded can't be shown to be
@@ -158,13 +200,15 @@ mod tests {
         ));
     }
 
-    /// Emoji, accents and other scripts must reach the API unchanged.
-    /// `langsan` would strip them on read; this build must not have it.
-    /// (Under `--all-features`, as the workspace gate runs, langsan is on,
-    /// and then the load must refuse rather than send an altered prompt.)
+    /// Every script must reach the API unchanged. `langsan` would strip
+    /// those outside its allow-list on read. In the shipping build (`cargo
+    /// test -p chat-backend`, run with `CHAT_BACKEND_STRICT=1` by `just
+    /// test` and CI) it is off and the text must load as it is. Built
+    /// beside the workspace with `--all-features`, langsan is on, and then
+    /// the load must refuse rather than send an altered prompt.
     #[test]
     fn text_outside_latin_survives_or_the_load_is_refused() {
-        let text = "Café 😀 Ελληνικά 日本語";
+        let text = PROBE;
         // Built as bytes, so the text is in the file whatever this build
         // does to strings it constructs.
         let prompt = Prompt::default()
@@ -174,8 +218,10 @@ mod tests {
             .unwrap()
             .replace("PLACEHOLDER", text)
             .into_bytes();
-        let sanitizing =
-            Message::from((Role::User, text)).content.to_string() != text;
+        let sanitizing = !text_survives();
+        if std::env::var("CHAT_BACKEND_STRICT").is_ok_and(|v| v == "1") {
+            assert!(!sanitizing, "the shipping build rewrites text");
+        }
         match parse(&bytes, None) {
             Ok(loaded) => {
                 assert!(!sanitizing);

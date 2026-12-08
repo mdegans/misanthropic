@@ -58,6 +58,8 @@ pub struct Banner {
     pub max_tokens: u32,
     /// Where the transcript is saved after every exchange (`--dump`).
     pub dump: Option<String>,
+    /// Where requests go, when not to Anthropic (`--base-url`).
+    pub endpoint: Option<String>,
     /// What was done to the loaded prompt, and anything else to know.
     pub notes: Vec<String>,
 }
@@ -68,8 +70,11 @@ pub struct Display {
     /// The system prompt may be shown (`--show-system`); the toggle is
     /// offered only then.
     pub system_allowed: bool,
-    /// Thinking starts shown (`--show-thinking`).
+    /// Thinking is sent to the page (`--show-thinking`), shown at first,
+    /// with a toggle to hide it. Without it, none is sent.
     pub thinking: bool,
-    /// Tool calls and results start shown (`--print-tool-calls`).
+    /// Tool calls and results are sent to the page (`--print-tool-calls`),
+    /// shown at first, with a toggle to hide them. Without it, none are
+    /// sent.
     pub tool_calls: bool,
 }
