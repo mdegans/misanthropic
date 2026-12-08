@@ -21,6 +21,10 @@ pub enum LoadError {
     NotAPrompt(String),
     /// The name is a SHA-256, and not the bytes'.
     Digest { named: String, actual: String },
+    /// The bytes differ from the re-serialized prompt only in line endings
+    /// (CRLF where it writes LF): a checkout or editor that translated them.
+    /// Refused like any other change; the check stays byte-exact.
+    LineEndings,
     /// The prompt does not re-serialize to the bytes it was read from.
     Altered {
         at: usize,
@@ -42,6 +46,14 @@ impl std::fmt::Display for LoadError {
                 f,
                 "the file is named for SHA-256 {named} but its bytes hash \
                  to {actual}: it is not the transcript it claims to be"
+            ),
+            Self::LineEndings => write!(
+                f,
+                "the file has CRLF line endings where a saved prompt has LF \
+                 (a git checkout with `core.autocrlf`, or an editor, \
+                 translated them), so its bytes are not the ones recorded. \
+                 Restore the original bytes (for a file in git, mark it \
+                 `-text` in .gitattributes and check it out again)"
             ),
             Self::Altered { at, read, written } => write!(
                 f,
@@ -84,6 +96,14 @@ pub fn parse(bytes: &[u8], name: Option<&str>) -> Result<Prompt, LoadError> {
     // A trailing newline is the only difference an editor or `>>` adds.
     let read = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     if read != written.as_slice() {
+        let lf: Vec<u8> = String::from_utf8_lossy(bytes)
+            .replace("\r\n", "\n")
+            .into_bytes();
+        if read.contains(&b'\r')
+            && lf.strip_suffix(b"\n").unwrap_or(&lf) == written.as_slice()
+        {
+            return Err(LoadError::LineEndings);
+        }
         let at = read
             .iter()
             .zip(&written)
@@ -187,6 +207,23 @@ mod tests {
         .to_string();
         assert!(!err.contains("SECRET"), "{err}");
         assert!(err.contains("line 1"), "{err}");
+    }
+
+    /// CRLF is refused (the check is byte-exact), and the refusal names
+    /// the line endings as the cause.
+    #[test]
+    fn crlf_is_refused_and_named() {
+        let lf = String::from_utf8(saved(&transcript())).unwrap();
+        let crlf = lf.replace('\n', "\r\n");
+        let err = parse(crlf.as_bytes(), None).unwrap_err();
+        assert!(matches!(err, LoadError::LineEndings), "{err}");
+        assert!(err.to_string().contains("CRLF"));
+        // With a trailing CRLF too.
+        let trailing = format!("{crlf}\r\n");
+        assert!(matches!(
+            parse(trailing.as_bytes(), None),
+            Err(LoadError::LineEndings)
+        ));
     }
 
     #[test]

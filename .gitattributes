@@ -2,3 +2,8 @@
 # EOL translation corrupts them and breaks byte-for-byte round-trip tests on
 # Windows. Never translate.
 misanthropic/test/data/** -text
+
+# The chat backend's sample transcript is a saved `Prompt` that the load check
+# compares byte for byte (as it does every saved prompt): CRLF translation on
+# checkout would make it refuse its own fixture. Never translate.
+chat/backend/data/** -text
