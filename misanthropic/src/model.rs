@@ -588,10 +588,25 @@ pub enum Id {
     #[default]
     #[serde(rename = "claude-haiku-4-5")]
     Haiku45,
-    /// Sonnet 4.5 2025-09-29
+    /// Sonnet 4.5 2025-09-29. Retired from Anthropic's first-party API
+    /// (2026-11-30); Sonnet 5.5 is the recommended replacement. Third-party
+    /// hosts (Bedrock) may still serve it; reach one via
+    /// [`Client::base_url`](crate::Client::base_url).
+    #[deprecated(
+        since = "1.0.0-alpha.27",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-sonnet-4-5-20250929")]
     Sonnet45_20250929,
-    /// Sonnet 4.5 (latest)
+    /// Sonnet 4.5 (latest). Retired — see [`Id::Sonnet45_20250929`].
+    #[deprecated(
+        since = "1.0.0-alpha.27",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-sonnet-4-5")]
     Sonnet45,
     /// Opus 4.5 2025-11-01
@@ -1063,7 +1078,8 @@ mod tests {
         // Not probed live: RETIRED ids 404 for everyone *on the API* (the
         // whole Claude 3 family, verified 2026-06-11 — retirement differs
         // by surface: claude.ai un-retired Opus 3 by popular demand); Opus
-        // 4.1 retired 2026-08 (also `#[deprecated]` on the `Id` variants —
+        // 4.1 retired 2026-08 and Sonnet 4.5 2026-11-30 (also
+        // `#[deprecated]` on the `Id` variants —
         // still reachable on third-party hosts under the same wire id, so
         // it stays in the enum rather than being deleted). GATED ids exist
         // but 404 on accounts without the entitlement (Mythos is
@@ -1077,6 +1093,8 @@ mod tests {
             Id::Opus30_20240229,
             Id::Opus41,
             Id::Opus41_20250805,
+            Id::Sonnet45,
+            Id::Sonnet45_20250929,
             Id::Sonnet35,
             Id::Sonnet35_20240620,
             Id::Sonnet35_20241022,

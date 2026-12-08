@@ -32,6 +32,17 @@ record; this file aggregates them.
   a delta (or, for `ApplyEventError`, a block stop) with no content block to
   apply it to. A downstream exhaustive `match` on either enum needs an arm.
 
+### Deprecated
+
+- **`Id::Sonnet45` and `Id::Sonnet45_20250929` are `#[deprecated]`.** Sonnet
+  4.5 was retired from Anthropic's first-party API on 2026-11-30 (the API
+  now answers 404 "It was retired on 2026-11-30"); CI's live
+  `test_ids_are_valid` caught it, and the ids join its `RETIRED` list. The
+  variants stay in the enum, as Opus 4.1's did: third-party hosts (Bedrock)
+  may still serve the model, reachable via a custom [`Client::base_url`].
+  Referencing either now warns, and they'll be removed in 2.0. Sonnet 5.5
+  is Anthropic's recommended replacement.
+
 ### Fixed
 
 - **`Prompt::handle_stream_event` returns an error where it could panic.**
