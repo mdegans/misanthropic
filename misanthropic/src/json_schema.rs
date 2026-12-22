@@ -1,5 +1,5 @@
 //! Helpers for the `json-schema` feature: schema-only stand-ins for foreign
-//! types (`schemars` implements none of `chrono`, `uuid`, `url` or `langsan`
+//! types (`schemars` implements none of `uuid`, `url` or `langsan`
 //! without features we don't enable), each naming the JSON *wire* form serde
 //! produces for that type, and [`Tag`] for the one serde representation
 //! `schemars` doesn't model. Fields borrow the stand-ins with
@@ -14,7 +14,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
-/// A string with a JSON Schema `format`: the shape `chrono`'s `DateTime`
+/// A string with a JSON Schema `format`: the shape a timestamp
 /// (`date-time`), `uuid::Uuid` (`uuid`) and `url::Url` (`uri`) serialize to.
 macro_rules! formatted_string {
     ($(#[$meta:meta])* $name:ident => $format:literal) => {
@@ -38,7 +38,8 @@ macro_rules! formatted_string {
 }
 
 formatted_string!(
-    /// An RFC 3339 timestamp, as `chrono::DateTime<Utc>` serializes.
+    /// An RFC 3339 timestamp, as `crate::timestamp` serializes a
+    /// `SystemTime`.
     DateTime => "date-time"
 );
 #[cfg(feature = "batch")]

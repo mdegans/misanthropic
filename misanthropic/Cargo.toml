@@ -168,8 +168,15 @@ xml-rs = { version = "0.8", optional = true }
 shuttle-runtime = { version = "0.57", optional = true }
 # async/await
 async-stream = "0.3"
-# for date and time parsing
-chrono = { version = "0.4", features = ["serde"] }
+# RFC 3339 timestamps on the wire (`src/timestamp.rs`). Private: the public
+# types hold `std::time::SystemTime`, so this crate can be swapped. Also the
+# validity window of the `bash-container` sandbox's ephemeral certs (rcgen's
+# date type is `time`'s).
+time = { version = "0.3", default-features = false, features = [
+    "std",
+    "parsing",
+    "formatting",
+] }
 # for request ids
 uuid = { version = "1", features = ["v4", "serde"] }
 # Dioxus support
@@ -194,10 +201,6 @@ rcgen = { version = "0.14", default-features = false, features = [
     "pem",
     "ring",
     "zeroize",
-], optional = true }
-# The validity window for those ephemeral certs (rcgen's date type is `time`'s).
-time = { version = "0.3", default-features = false, features = [
-    "std",
 ], optional = true }
 
 [dev-dependencies]
@@ -338,7 +341,6 @@ bash-container = [
     "tokio/io-util",
     "rustls-tls",
     "dep:rcgen",
-    "dep:time",
 ]
 # OpenAI-compatible types and conversions for use with Ollama and other
 # OpenAI-compatible endpoints.

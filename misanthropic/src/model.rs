@@ -11,8 +11,8 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use crate::prompt::Effort;
 
@@ -105,12 +105,14 @@ pub struct ModelInfo {
     /// Object-type discriminator. Always [`Kind::Model`] here.
     #[serde(default, rename = "type")]
     pub kind: Kind,
-    /// Created at.
+    /// Created at. An RFC 3339 string on the wire; `chrono`, `time` and
+    /// `jiff` convert from a [`SystemTime`].
     #[cfg_attr(
         feature = "json-schema",
         schemars(with = "crate::json_schema::DateTime")
     )]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: SystemTime,
 }
 
 impl ModelInfo {
@@ -133,7 +135,7 @@ impl ModelInfo {
             max_input_tokens: 0,
             max_tokens: 0,
             kind: Kind::default(),
-            created_at: DateTime::UNIX_EPOCH,
+            created_at: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -939,7 +941,8 @@ mod tests {
             max_input_tokens,
             max_tokens,
             kind: Kind::Model,
-            created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+            created_at: crate::timestamp::parse("2026-01-01T00:00:00Z")
+                .unwrap(),
         }
     }
 
