@@ -23,7 +23,7 @@ features = ["chat", "json-schema"]
 
 [dependencies]
 # For base64 encoding/decoding, obvs.
-base64 = "0.22"
+base64 = "0.23"
 # Because I don't like boilerplate.
 derive_more = { version = "2", features = [
     "as_ref",
