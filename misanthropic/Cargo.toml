@@ -164,8 +164,6 @@ langsan = { version = "0.0.15", features = [
 ], optional = true }
 # For HTML escaping
 xml-rs = { version = "1.0", optional = true }
-# For shuttle-runtime support
-shuttle-runtime = { version = "0.57", optional = true }
 # async/await
 async-stream = "0.3"
 # RFC 3339 timestamps on the wire (`src/timestamp.rs`). Private: the public
@@ -293,8 +291,6 @@ partial-eq = []
 langsan = ["dep:langsan"]
 # Support for parsing chain of thought XML tags.
 cot = []
-# Support for shuttle-runtime crate.
-shuttle = ["dep:shuttle-runtime"]
 # Batch support. By default this is on but it breaks wasm, FYI.
 batch = ["client"]
 # Enable the actual client. This can be off for wasm because eventsource-stream
