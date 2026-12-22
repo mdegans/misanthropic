@@ -76,6 +76,7 @@ pub enum Command {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(tag = "command", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Known {
     /// List a directory (up to two levels) or show a file's contents.
     View {
@@ -137,6 +138,7 @@ impl TryFrom<serde_json::Value> for Command {
 /// matching the strings the memory tool is trained on.
 #[cfg(feature = "memory-fs")]
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MemoryError {
     /// A path escaped `MEMORY_ROOT` (traversal / absolute / prefix).
     Traversal(String),

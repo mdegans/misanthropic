@@ -87,6 +87,7 @@ mod fs;
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "ToolChoice"))]
+#[non_exhaustive]
 pub enum Choice {
     /// [`Model`] chooses whether and which [`CustomMethodDef`] of a [`Tool`] to use.
     ///
@@ -202,6 +203,7 @@ impl Choice {
 #[serde(tag = "type")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum ServerMethodDef {
     /// Anthropic's web search tool (`web_search_20250305`). The model issues
     /// queries and receives results it can cite via
@@ -593,6 +595,7 @@ impl UrlSources {}
 #[serde(tag = "type", rename_all = "snake_case")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum UserInputSource {
     /// URLs in any user message (the default).
     All,
@@ -607,6 +610,7 @@ pub enum UserInputSource {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum ToolResultSource<N> {
     /// Every tool's results (the default).
     All,
@@ -682,6 +686,7 @@ impl<N> SourceTool<N> {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum ServerToolName {
     /// [`ServerMethodDef::WebSearch`] (`"web_search"`).
     WebSearch,
@@ -1023,6 +1028,7 @@ impl UserLocation {}
 #[serde(untagged)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum MethodDef {
     /// A server-side tool the API executes (carries a `type`).
     Server(ServerMethodDef),
@@ -1880,6 +1886,7 @@ impl MethodBuilder {
 /// [`CustomMethodDef::try_from_checked`].
 #[derive(Debug, thiserror::Error)]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum ToolBuildError {
     #[error("Name unset.")]
     EmptyName,
@@ -2125,6 +2132,7 @@ pub enum Caller {
     strum_discriminants(name(KnownCallerKind), derive(strum::EnumIter, Hash))
 )]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum KnownCaller {
     /// The model called the tool directly (traditional tool use).
     #[serde(rename = "direct")]
@@ -2214,6 +2222,7 @@ pub enum AllowedCaller {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq, Eq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum KnownAllowedCaller {
     /// The model may call the tool directly. The default the API assumes when
     /// `allowed_callers` is omitted.

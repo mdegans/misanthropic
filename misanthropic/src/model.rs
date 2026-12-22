@@ -37,6 +37,7 @@ use crate::prompt::Effort;
 )]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct Models {
     /// List of available models.
     pub data: Vec<ModelInfo>,
@@ -179,6 +180,7 @@ pub enum Kind {
     Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
 )]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct Capability {
     /// Whether the capability is supported.
     pub supported: bool,
@@ -238,6 +240,7 @@ fn map_satisfies<K: Ord>(
 /// stance of [`Model::Custom`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct Capabilities {
     /// [Message Batches](crate::Client::batch) support.
     #[serde(default)]
@@ -298,6 +301,7 @@ impl Capabilities {
 /// rather than an enum.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct ContextManagement {
     /// Whether context management is supported at all.
     #[serde(default)]
@@ -324,6 +328,7 @@ impl ContextManagement {
 /// `max`), kept as an untyped map so new levels don't break parsing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct EffortSupport {
     /// Whether configurable effort is supported at all.
     #[serde(default)]
@@ -348,6 +353,7 @@ impl EffortSupport {
 /// capability.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct ThinkingSupport {
     /// Whether extended thinking is supported.
     #[serde(default)]
@@ -530,6 +536,7 @@ impl Default for Model {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "ModelId", inline))]
+#[non_exhaustive]
 pub enum Id {
     // ── Claude 3.x ───────────────────────────────────────────────────────
     /// Sonnet 3.7 (latest)

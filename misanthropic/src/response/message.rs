@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 /// of emitting text, the message had no text block to parse, or the text
 /// block failed to deserialize.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum JsonError {
     /// The response has [`StopReason::Refusal`]: the model declined to
     /// produce structured output.
@@ -335,9 +336,10 @@ impl Builder {
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 // Test-only (`strum` is a dev-dep): lets `test_disposition` visit every
 // variant.
-#[cfg_attr(test, derive(strum::EnumIter))]
+#[cfg_attr(test, derive(strum::EnumIter, strum::VariantNames))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum StopReason {
     /// The model reached a natural stopping point.
     EndTurn,

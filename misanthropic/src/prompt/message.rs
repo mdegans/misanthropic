@@ -30,6 +30,7 @@ use crate::{
 )]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum Role {
     /// From the user.
     User,
@@ -1100,6 +1101,7 @@ where
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(inline))]
 #[serde(tag = "type")]
+#[non_exhaustive]
 pub enum Thought {
     /// See [`Block::Thought`]. On models that summarize their thinking,
     /// `thought` is the summary and `signature` covers the full thinking.
@@ -1491,6 +1493,7 @@ pub struct CodeExecutionResult {
 #[serde(tag = "type")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum BashCodeExecutionResultContent {
     /// The command ran (its own exit code is in [`return_code`](Self::Result::return_code)).
     #[serde(rename = "bash_code_execution_result")]
@@ -1552,6 +1555,7 @@ pub struct BashCodeExecutionOutput {
 #[serde(tag = "type")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum TextEditorCodeExecutionResultContent {
     /// A `view` of a file's contents.
     #[serde(rename = "text_editor_code_execution_view_result")]
@@ -1610,6 +1614,7 @@ pub enum TextEditorCodeExecutionResultContent {
 #[serde(untagged)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum WebSearchToolResultContent {
     /// Successful search results.
     Results(Vec<WebSearchResult>),
@@ -1678,6 +1683,7 @@ impl WebSearchToolError {}
 #[serde(tag = "type")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum WebFetchToolResultContent {
     /// The fetch succeeded.
     #[serde(rename = "web_fetch_result")]
@@ -1751,6 +1757,7 @@ impl FetchedDocument {}
 #[serde(tag = "type")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum ToolSearchToolResultContent {
     /// The tools the search discovered. The API expands each
     /// [`ToolReference`] into the matching deferred tool's full definition
@@ -2498,6 +2505,7 @@ impl From<image::DynamicImage> for Block {
 #[derive(Clone, Debug, Serialize, Deserialize, Hash)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum CacheTtl {
     /// Cache for 5 minutes — the default. Equivalent to omitting `ttl`; this
     /// variant exists so an explicit `"5m"` round-trips.
@@ -2523,6 +2531,7 @@ impl std::fmt::Display for CacheTtl {
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum CacheControl {
     /// Ephemeral cache. Default TTL is 5 minutes; set `ttl` for longer
     /// durations.
@@ -2585,6 +2594,7 @@ pub struct CitationsConfig {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum DocumentMediaType {
     /// `application/pdf`
     #[serde(rename = "application/pdf")]
@@ -2605,6 +2615,7 @@ impl std::fmt::Display for DocumentMediaType {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum PlainTextMediaType {
     /// `text/plain`
     #[serde(rename = "text/plain")]
@@ -2646,6 +2657,7 @@ impl ContentText {}
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum DocumentSource {
     /// Base64-encoded document (PDF).
     Base64 {
@@ -2767,6 +2779,7 @@ impl std::fmt::Display for DocumentSource {
 #[serde(rename_all = "snake_case")]
 #[serde(tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum Image {
     /// Base64 encoded image data. When displayed, it will be rendered as a
     /// markdown image with embedded data.
@@ -2859,6 +2872,7 @@ impl Image {
 /// Errors that can occur when decoding an [`Image`].
 #[cfg(feature = "image")]
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ImageDecodeError {
     /// Invalid base64 encoding.
     #[error("Base64 decode error: {0}")]
@@ -2888,6 +2902,7 @@ impl TryInto<image::RgbaImage> for Image {
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum MediaType {
     #[serde(rename = "image/jpeg")]
     Jpeg,

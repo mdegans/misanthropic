@@ -95,6 +95,7 @@ pub enum Network {
 /// What backs the agent's `$HOME`. Mirrors [`Network`] — pass it to
 /// [`DockerSandbox::home_fs`] (also accepts `"tmpfs"`/`"volume"`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HomeFs {
     /// A Docker volume (disk-backed). Anonymous + ephemeral by default;
     /// persistent and named when [`DockerSandbox::home_id`] is set. The size cap
