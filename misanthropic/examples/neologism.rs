@@ -36,8 +36,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Enter your API key:");
     let key = stdin().lock().lines().next().unwrap()?;
 
-    // Create a client. The key is encrypted in memory and source string is
-    // zeroed. When requests are made, the key header is marked as sensitive.
+    // Create a client. The source string is zeroed, and the key is
+    // zeroed on drop. When requests are made, the key header is marked as sensitive.
     let client = Client::new(key)?;
 
     // Request a completion. `json!` can be used, the `Request` builder pattern,

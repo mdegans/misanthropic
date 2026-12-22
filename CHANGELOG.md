@@ -92,6 +92,14 @@ record; this file aggregates them.
 - **`Client::ANTHROPIC_VERSION` is removed**: use `ApiVersion::LATEST`, or
   the client's `api_version` field. The header is no longer a default
   header of `Client::inner`; it is set on each request.
+- **The `memsecurity` feature is removed**, with `key::encrypted` and the
+  `exports::memsecurity` re-export. It could no longer be built without an
+  old lockfile: every `memsecurity` 3.x release is yanked on crates.io. It
+  encrypted the stored key between requests, but each request decrypts it
+  into a header, so the plaintext was in memory regardless; the crate says
+  of itself that it is unaudited. `Key` is as it was without the feature:
+  zeroized on drop, redacted in `Debug`, the header marked sensitive.
+  `Key::read` returns `&[u8]`.
 - **`chat::Stop::Clipped`'s message no longer says `max_tokens`**; it prints
   the stop reason, since the context window clips a turn too.
 

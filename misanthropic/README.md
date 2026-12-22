@@ -194,8 +194,7 @@ element as it's generated.
   feature)
 - [x] JSON Schemas (`schemars`) for the request, response, and batch types,
   for documenting APIs that embed them (`json-schema` feature)
-- [x] API keys zeroized on drop, optionally encrypted in memory
-  (`memsecurity` feature)
+- [x] API keys zeroized on drop
 - [ ] Amazon Bedrock support
 - [ ] Vertex AI support
 
@@ -212,7 +211,6 @@ element as it's generated.
   `reqwest::Client` can be accessed directly to make necessary adjustments to
   headers, etc.
 - **Has this crate been audited?** No, but auditing is welcome. A best effort
-  has been made to ensure security and privacy. The API key is encrypted in
-  memory when using the `memsecurity` feature and any headers containing copies
-  marked as sensitive. `rustls` is an optional feature and is recommended for
+  has been made to ensure security and privacy. The API key is zeroized on drop
+  and any headers containing copies are marked as sensitive. `rustls` is an optional feature and is recommended for
   security. It is on by default.
