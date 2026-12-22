@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_OPTIONS: Options = Options {
     inner: pulldown_cmark::Options::empty(),
     tool_use: false,
+    thinking: false,
     tool_results: false,
     system: false,
     attrs: false,
@@ -23,6 +24,7 @@ pub const DEFAULT_OPTIONS: Options = Options {
 pub const VERBOSE_OPTIONS: Options = Options {
     inner: pulldown_cmark::Options::empty(),
     tool_use: true,
+    thinking: true,
     tool_results: true,
     system: true,
     attrs: true,
@@ -71,6 +73,14 @@ pub struct Options {
     pub system: bool,
     /// Whether to include tool uses.
     pub tool_use: bool,
+    /// Whether to include thinking ([`Block::Thought`], and with
+    /// [`label_thoughts`] the mark where thinking was redacted). Off by
+    /// default: most renderings are for an end user, who wants the answer
+    /// rather than the reasoning.
+    ///
+    /// [`Block::Thought`]: crate::prompt::message::Block::Thought
+    /// [`label_thoughts`]: Options::label_thoughts
+    pub thinking: bool,
     /// Whether to include tool results.
     pub tool_results: bool,
     /// Whether to include attributes. Useful when converting to HTML.
@@ -110,7 +120,9 @@ pub struct Options {
     pub tools: bool,
     /// Label thinking as thinking, and mark where thinking was redacted,
     /// rather than rendering thinking like any text and redacted thinking
-    /// as nothing
+    /// as nothing. Applies where [`thinking`] includes it.
+    ///
+    /// [`thinking`]: Options::thinking
     pub label_thoughts: bool,
     /// Include a [`Prompt`]'s settings (model, `max_tokens`, thinking,
     /// `tool_choice`, `output_config` and the rest: everything but the
@@ -134,6 +146,14 @@ impl Options {
     /// [`tool_use`]: Options::tool_use
     pub fn with_tool_use(mut self) -> Self {
         self.tool_use = true;
+        self
+    }
+
+    /// Set [`thinking`] to true
+    ///
+    /// [`thinking`]: Options::thinking
+    pub fn with_thinking(mut self) -> Self {
+        self.thinking = true;
         self
     }
 
@@ -597,14 +617,66 @@ mod tests {
             },
         ]
         .into();
-        let plain = content.markdown_custom(Options::default()).to_string();
+        // Shown, unlabelled: thinking like any text, redaction as nothing
+        let plain = content
+            .markdown_custom(Options::default().with_thinking())
+            .to_string();
         assert!(!plain.contains("Thinking"), "{plain}");
+        assert!(plain.contains("facts"), "{plain}");
         let labelled = content
-            .markdown_custom(Options::default().label_thoughts().verbatim())
+            .markdown_custom(
+                Options::default()
+                    .with_thinking()
+                    .label_thoughts()
+                    .verbatim(),
+            )
             .to_string();
         assert!(labelled.contains("**Thinking**"), "{labelled}");
         assert!(labelled.contains("First, the *facts*."), "{labelled}");
         assert!(labelled.contains("**Thinking** (redacted)"), "{labelled}");
+    }
+
+    /// #171: thinking is hidden by default, labelled or not, and the
+    /// redaction mark with it; `with_thinking` brings both back.
+    #[test]
+    fn thinking_is_hidden_by_default() {
+        use crate::prompt::message::{Block, Content};
+
+        let content: Content = vec![
+            Block::Thought {
+                thought: "secret plan".into(),
+                signature: "sig".into(),
+            },
+            Block::RedactedThought {
+                signature: "x".into(),
+            },
+            Block::Text {
+                text: "The answer.".into(),
+                cache_control: None,
+                citations: None,
+            },
+        ]
+        .into();
+        for options in [
+            Options::default(),
+            Options::default().label_thoughts(),
+            Options::default().label_thoughts().verbatim(),
+        ] {
+            let md = content.markdown_custom(options).to_string();
+            assert!(md.contains("The answer."), "{md}");
+            assert!(!md.contains("secret plan"), "{md}");
+            assert!(!md.contains("Thinking"), "{md}");
+        }
+        // `Display` renders with the defaults, so it hides thinking too.
+        let shown = content.to_string();
+        assert!(shown.contains("The answer.") && !shown.contains("secret"));
+        let block = content.first().unwrap().to_string();
+        assert!(block.is_empty(), "{block}");
+
+        let md = content
+            .markdown_custom(Options::default().with_thinking())
+            .to_string();
+        assert!(md.contains("secret plan"), "{md}");
     }
 
     #[test]
@@ -618,6 +690,7 @@ mod tests {
         // Builders set exactly their field
         let o = Options::default();
         assert!(o.verbatim().verbatim && !o.verbatim);
+        assert!(o.with_thinking().thinking && !o.thinking);
         assert!(o.readable_tools().readable_tools);
         assert!(o.with_tools().tools);
         assert!(o.label_thoughts().label_thoughts);
@@ -626,6 +699,7 @@ mod tests {
         assert!(t.verbatim && t.readable_tools && t.tools && t.label_thoughts);
         assert!(t.settings && t.separators);
         assert!(t.system && t.tool_use && t.tool_results && !t.attrs);
+        assert!(t.thinking && Options::verbose().thinking);
 
         // Thinking: verbatim alone, labelled alone
         let thought: Content = vec![Block::Thought {
@@ -633,6 +707,7 @@ mod tests {
             signature: "sig".into(),
         }]
         .into();
+        let o = o.with_thinking();
         let verbatim = thought.markdown_custom(o.verbatim()).to_string();
         assert!(
             verbatim.contains("- a *plan*") && !verbatim.contains("Thinking")
