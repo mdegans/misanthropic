@@ -131,7 +131,6 @@ let stream = client
     .stream(json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 4096,
-        "temperature": 0,
         "system": "You are a website generator.",
         "messages": [{
             "role": Role::User,

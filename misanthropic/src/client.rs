@@ -10,7 +10,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 #[allow(unused_imports)] // because lots of conditional compilation
-use crate::{Key, Prompt, key, model::Models, response};
+use crate::{ApiVersion, Key, Prompt, key, model::Models, response};
 
 #[cfg(all(feature = "batch", feature = "client"))]
 use crate::batch::{self, IdentifiedBatchResult, Prompts};
@@ -25,12 +25,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone)]
 #[cfg(feature = "client")]
 pub struct Client {
-    /// Inner [`reqwest::Client`]. Be aware that setting this to a custom client
-    /// without the appropriate headers (such as `anthropic-version`) will
-    /// result in rejected requests. It is **not necessary** to set the API key
-    /// on a custom client.
+    /// Inner [`reqwest::Client`]. It is **not necessary** to set the API key
+    /// or the `anthropic-version` header on a custom client.
     ///
     /// ## Note:
+    /// - The `anthropic-version` header is **set automatically on
+    ///   requests**, from [`Self::api_version`].
     /// - The API [`Key`] is **set automatically on requests**. Set
     ///   [`Self::key`] to change the [`Key`].
     /// - **Do not use** `client.inner.get` directly. Use `Self::get` instead
@@ -53,14 +53,16 @@ pub struct Client {
     /// [`Self::INTERLEAVED_THINKING_BETA`]). Injected on every request via
     /// [`Self::request_raw`]. Set with [`Self::beta`].
     pub beta: Arc<Option<String>>,
+    /// The API version requests ask for, in the `anthropic-version` header.
+    /// Defaults to [`ApiVersion::LATEST`]. A request that sets a parameter
+    /// this version removed is refused before it is sent
+    /// ([`Error::RemovedParameter`]). Set with [`Self::api_version`].
+    pub api_version: ApiVersion,
 }
 
 /// Claude client. Uses the Messages API.
 #[cfg(feature = "client")]
 impl Client {
-    /// Version of the API. This is appended to the header as
-    /// "anthropic-version".
-    pub const ANTHROPIC_VERSION: &'static str = "2023-06-01";
     /// `anthropic-beta` flag enabling interleaved thinking — thinking between
     /// tool calls — on models that still gate it behind a header (older Claude
     /// 4). Opus 4.7+ enable it automatically with adaptive thinking. Pass to
@@ -103,7 +105,7 @@ impl Client {
                 " client..."
             ));
             log::debug!(concat!("Crate version: ", env!("CARGO_PKG_VERSION")));
-            log::debug!("Anthropic version: {}", Self::ANTHROPIC_VERSION);
+            log::debug!("Anthropic version: {}", ApiVersion::LATEST);
         }
 
         // Headers for all requests.
@@ -113,12 +115,6 @@ impl Client {
         headers.insert(
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/json"),
-        );
-
-        // Anthropic version needs to be set.
-        headers.insert(
-            "anthropic-version",
-            reqwest::header::HeaderValue::from_static(Self::ANTHROPIC_VERSION),
         );
 
         Self {
@@ -134,7 +130,28 @@ impl Client {
                 Url::parse(Self::COUNT_TOKENS_URL).unwrap(),
             ),
             beta: Arc::new(None),
+            api_version: ApiVersion::LATEST,
         }
+    }
+
+    /// Ask for another [`ApiVersion`] than the [latest](ApiVersion::LATEST)
+    /// in the `anthropic-version` header of every request.
+    ///
+    /// The latest version removed the sampling parameters, and the client
+    /// refuses a request that sets one ([`Error::RemovedParameter`]). To
+    /// send `temperature`, `top_p` or `top_k`, to an older Claude model or
+    /// to another server that speaks this API, use a version that accepts
+    /// them:
+    ///
+    /// ```rust
+    /// # use misanthropic::{ApiVersion, Client};
+    /// let client = Client::new("x".repeat(108))?
+    ///     .api_version(ApiVersion::V2023_06_01);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn api_version(mut self, version: ApiVersion) -> Self {
+        self.api_version = version;
+        self
     }
 
     /// Set the `anthropic-beta` header sent on every request, replacing any
@@ -224,7 +241,11 @@ impl Client {
                 .unwrap();
         val.set_sensitive(true);
 
-        let builder = self.inner.request(method, url).header("x-api-key", val);
+        let builder = self
+            .inner
+            .request(method, url)
+            .header("x-api-key", val)
+            .header("anthropic-version", self.api_version.as_str());
 
         // Inject the `anthropic-beta` header here — the single chokepoint every
         // GET and POST routes through — so all requests pick it up.
@@ -323,11 +344,17 @@ impl Client {
     /// truncated body snippet — mirroring `Self::get`'s behaviour so
     /// operators get the same diagnostic signal for POST and GET
     /// failures.
+    ///
+    /// Refuses, before sending, a body that sets a parameter the client's
+    /// [`ApiVersion`] removed ([`Error::RemovedParameter`]).
+    /// [`Self::post_raw`] does not check.
     pub async fn post<U, B>(&self, url: U, body: B) -> Result<reqwest::Response>
     where
         U: reqwest::IntoUrl,
         B: serde::Serialize,
     {
+        let body = serde_json::to_value(body)?;
+        self.api_version.check(&body)?;
         let response = self.post_raw(url, body).await?;
 
         if response.status() != reqwest::StatusCode::OK {
@@ -894,6 +921,10 @@ pub enum Error {
     #[error("Unexpected response: {message}")]
     #[allow(missing_docs)]
     UnexpectedResponse { message: &'static str },
+    /// The request sets a parameter that the client's [`ApiVersion`]
+    /// removed. It was not sent.
+    #[error(transparent)]
+    RemovedParameter(#[from] crate::version::RemovedParameter),
 }
 
 /// The serialized shape of an [`Error`], tagged by `type`. The wrapped
@@ -918,6 +949,11 @@ enum ErrorRepr<'a> {
     },
     UnexpectedResponse {
         message: &'static str,
+    },
+    RemovedParameter {
+        message: String,
+        parameter: &'static str,
+        version: &'static str,
     },
 }
 
@@ -949,6 +985,11 @@ impl Serialize for Error {
             Self::UnexpectedResponse { message } => {
                 ErrorRepr::UnexpectedResponse { message }
             }
+            Self::RemovedParameter(removed) => ErrorRepr::RemovedParameter {
+                message: removed.to_string(),
+                parameter: removed.parameter,
+                version: removed.version.as_str(),
+            },
         }
         .serialize(serializer)
     }

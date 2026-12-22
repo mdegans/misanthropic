@@ -60,7 +60,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .stream(json!({
           "model": "claude-3-5-sonnet-latest",
           "max_tokens": args.max_tokens,
-          "temperature": 0,
           "system": args.system,
           "messages": [
             {
