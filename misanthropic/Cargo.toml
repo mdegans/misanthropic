@@ -45,10 +45,6 @@ async-trait = "0.1"
 image = { version = "0.25", optional = true }
 # For logging
 log = { version = "0.4", optional = true }
-# For paranoid people who want to encrypt the key in memory. I have no idea how
-# secure this is, but it would make malware that searches for keys in memory
-# harder to write. This is a mitigation for an already bad situation.
-memsecurity = { version = "3.5", optional = true }
 # For zeroizing keys in memory.
 zeroize = { version = "1", features = ["derive"] }
 # rustls because I am sick of getting Dependabot alerts for OpenSSL.
@@ -292,10 +288,6 @@ html = ["markdown", "xml-rs"]
 partial-eq = []
 # Input and output sanitization
 langsan = ["dep:langsan"]
-# Encrypted key in memory. Without this the key is still zeroed on drop, but is
-# not encrypted. This is a more secure option for the paranoid. Does not build
-# on wasm32.
-memsecurity = ["dep:memsecurity"]
 # Support for parsing chain of thought XML tags.
 cot = []
 # Support for shuttle-runtime crate.

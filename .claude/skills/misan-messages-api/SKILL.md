@@ -53,7 +53,6 @@ Default features: `rustls-tls`, `langsan`, `client`, `batch`, `derive`,
 | `prompt-caching` | no | Anthropic prompt-caching beta headers. |
 | `markdown` | no | `ToMarkdown` trait, markdown rendering. |
 | `image` / `png` / `jpeg` / `gif` / `webp` | no | Image support via the `image` crate. |
-| `memsecurity` | no | Encrypt the API key in memory. |
 
 ## Quick start — single message
 
@@ -62,8 +61,8 @@ use misanthropic::{Client, Prompt};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The key String is consumed, zeroized, and stored encrypted (with
-    // `memsecurity`) or zeroed on drop. `Client::new` takes anything that is
+    // The key String is consumed and zeroized, and the stored key is
+    // zeroed on drop. `Client::new` takes anything that is
     // `TryInto<Key>` (e.g. `String`). The `x-api-key` header is marked
     // sensitive on requests.
     // Read the key from a file (or stdin), never from an environment
@@ -1064,8 +1063,7 @@ your task — they're the most current, compiler-checked usage.
 
 ## Key design notes
 
-- **API keys** are zeroized on drop. With `memsecurity`, they are encrypted in
-  memory. The `x-api-key` header is marked sensitive.
+- **API keys** are zeroized on drop. The `x-api-key` header is marked sensitive.
 - **No `unsafe` code** — the crate uses `#[forbid(unsafe_code)]`.
 - **Rate limiting** is built in (default: 50 req/min, tier 1). Adjust with
   `client.set_rate_limit(quota)`.

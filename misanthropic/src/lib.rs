@@ -116,8 +116,6 @@ pub mod exports {
     pub use langsan;
     #[cfg(feature = "log")]
     pub use log;
-    #[cfg(feature = "memsecurity")]
-    pub use memsecurity;
     #[cfg(feature = "markdown")]
     pub use pulldown_cmark;
     #[cfg(feature = "markdown")]

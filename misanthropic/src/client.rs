@@ -36,7 +36,7 @@ pub struct Client {
     /// - **Do not use** `client.inner.get` directly. Use `Self::get` instead
     ///   to safely set the API [`Key`] as sensitive.
     pub inner: reqwest::Client,
-    /// Encrypted API [`Key`] for convenience. It can be set to a new [`Key`] to
+    /// API [`Key`] for convenience. It can be set to a new [`Key`] to
     /// change the key used for requests.
     pub key: Arc<Key>,
     /// Custom endpoint for the Messages API. Defaults to [`Self::MESSAGES_URL`].
@@ -235,10 +235,8 @@ impl Client {
             }
         }
 
-        #[allow(clippy::useless_asref)] // because conditional compilation
         let mut val =
-            reqwest::header::HeaderValue::from_bytes(self.key.read().as_ref())
-                .unwrap();
+            reqwest::header::HeaderValue::from_bytes(self.key.read()).unwrap();
         val.set_sensitive(true);
 
         let builder = self

@@ -66,8 +66,7 @@ table in `misanthropic/Cargo.toml`.
 - Max line width: 80 characters (`rustfmt.toml`)
 - `unsafe` code is forbidden (`#[forbid(unsafe_code)]`)
 - Uses `rustls` by default (not OpenSSL)
-- API keys are zeroized on drop; optionally encrypted in memory (`memsecurity`
-  feature)
+- API keys are zeroized on drop
 - Warnings are treated as errors
 
 ### Readability above all
@@ -136,7 +135,7 @@ building the old shape silently.
 Default features: `rustls-tls`, `langsan`, `client`, `batch`, `derive`,
 `schema-order`, `schema-inline`, `schema-order-check`.
 
-Notable optional features: `prompt-caching`, `markdown`, `html`, `memsecurity`,
+Notable optional features: `prompt-caching`, `markdown`, `html`,
 `dioxus`, `notepad`, `cot`.
 
 The default tool suite should stay minimal.
