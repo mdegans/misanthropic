@@ -15,6 +15,18 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+### Added
+
+- **`Id` variants for the current Claude 5.x models**: `Opus55`
+  (`claude-opus-5-5`), `Sonnet55` (`claude-sonnet-5-5`), `Haiku55`
+  (`claude-haiku-5-5`), `Fable52` (`claude-fable-5-2`), `Mythos52`
+  (`claude-mythos-5-2`) and `Opus56` (`claude-opus-5-6`), each id as listed
+  on Anthropic's model pages (2026-12-22). Mythos 5.2 is
+  verification-gated and joins `GATED` in the live `test_ids_are_valid`.
+  `Model::supports_system_role` stays `false` for all of them: Anthropic
+  documents mid-conversation system messages on each, but none has been
+  verified live yet (Sonnet 5 taught us why that matters).
+
 ## [1.0.0-alpha.27] — 2026-12-08
 
 ### Breaking
