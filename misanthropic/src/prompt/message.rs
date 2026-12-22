@@ -2342,6 +2342,12 @@ impl crate::markdown::ToMarkdown for Block {
                     Box::new(std::iter::empty())
                 }
             }
+            // Thinking is hidden unless asked for (#171), labelled or not.
+            Block::Thought { .. } | Block::RedactedThought { .. }
+                if !options.thinking =>
+            {
+                Box::new(std::iter::empty())
+            }
             Block::Thought {
                 thought: thinking, ..
             } if options.label_thoughts => {

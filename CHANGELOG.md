@@ -15,6 +15,20 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rendered output hides thinking by default (#171).** A new
+  `markdown::Options::thinking` field (with a `with_thinking()` builder,
+  beside `tool_use` / `with_tool_use()`) is `false` in `DEFAULT_OPTIONS`
+  and `true` in `VERBOSE_OPTIONS` (so `Options::transcript()` keeps it).
+  With it off, a `Block::Thought` renders nothing, and with
+  `label_thoughts` the redaction mark goes too. This changes the default
+  output of `Display` for `Block`, `Content` and the types that render
+  through them, `ToMarkdown::markdown()` and `ToHtml::html()`: callers who
+  want reasoning in a transcript add `.with_thinking()`. A saved `Options`
+  without the field deserializes with thinking hidden. The dioxus renderer
+  has its own options and is unchanged.
+
 ## [1.0.0-alpha.27] — 2026-12-08
 
 ### Breaking
