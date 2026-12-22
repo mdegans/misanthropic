@@ -30,7 +30,7 @@ async-stream = "0.3"
 # `preserve_order`: see `schema-order` above.
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 log = { version = "0.4", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = "0.11"
