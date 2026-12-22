@@ -89,12 +89,19 @@ record; this file aggregates them.
 - **`Id` variants for the current Claude 5.x models**: `Opus55`
   (`claude-opus-5-5`), `Sonnet55` (`claude-sonnet-5-5`), `Haiku55`
   (`claude-haiku-5-5`), `Fable52` (`claude-fable-5-2`), `Mythos52`
-  (`claude-mythos-5-2`) and `Opus56` (`claude-opus-5-6`), each id as listed
-  on Anthropic's model pages (2026-12-22). Mythos 5.2 is
-  verification-gated and joins `GATED` in the live `test_ids_are_valid`.
+  (`claude-mythos-5-2`), `Opus56` (`claude-opus-5-6`), `Sonnet56`
+  (`claude-sonnet-5-6`), `Fable51` (`claude-fable-5-1`) and `Mythos51`
+  (`claude-mythos-5-1`), each id as listed on Anthropic's model pages
+  (2026-12-22). Mythos 5.1 and 5.2 are gated and join `GATED` in the live
+  `test_ids_are_valid`.
   `Model::supports_system_role` stays `false` for all of them: Anthropic
   documents mid-conversation system messages on each, but none has been
   verified live yet (Sonnet 5 taught us why that matters).
+- **`sanitize_for_anthropic` handles keywords that are not JSON Schema**,
+  which models later than Claude 5.5 answer with a 400: OpenAPI's `example`
+  and `x-` extensions are removed, and `nullable: true` is rewritten with
+  its meaning kept (`"null"` joins the `type`, or the schema becomes one
+  branch of an `anyOf` beside `{"type": "null"}`).
 - **`ApiVersion`** (`V2023_06_01`, `V2026_10_21`; `LATEST`),
   `Client::api_version` and `version::RemovedParameter`. See Breaking.
 - **`StopReason::ModelContextWindowExceeded` and
@@ -108,6 +115,16 @@ record; this file aggregates them.
   `Stop::SchemaEnforcementFailed`, seating and running nothing. Not yet
   captured from the live API: both wire names are from Anthropic's "Handling
   stop reasons" page as read on 2026-12-22.
+
+### Fixed
+
+- **`sanitize_for_anthropic` removed properties that were named like a
+  keyword it strips.** A field called `minimum`, `maximum`, `minLength`,
+  `maxLength`, `maxItems`, `uniqueItems` or `multipleOf` vanished from
+  `properties` while staying in `required`, with nothing said; the same walk rewrote data under
+  `default`, `const`, `enum` and `examples`. It now strips keywords only:
+  property names and data are left alone. This reaches every derived
+  schema (`ToolArgs::schema`, `OutputConfig::for_type`, `schema_for`).
 
 ### Security
 
