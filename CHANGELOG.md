@@ -106,6 +106,12 @@ record; this file aggregates them.
 - **`base64` is 0.23** (was 0.22). It is re-exported as `exports::base64`,
   and `base64::DecodeError` is inside a public error, so a downstream that
   names either type must be on the same version.
+- **The `shuttle` feature is removed**, with the
+  `From<InvalidKeyLength> for shuttle_runtime::Error` impl it gated. Its
+  one user, the web chat example, has been a plain axum binary since
+  alpha.27. `shuttle-runtime` was the last thing keeping `chrono`,
+  `proc-macro-error2` (both flagged unmaintained) and a pinned `reqwest`
+  0.12 in the dependency graph.
 - **The `memsecurity` feature is removed**, with `key::encrypted` and the
   `exports::memsecurity` re-export. It could no longer be built without an
   old lockfile: every `memsecurity` 3.x release is yanked on crates.io. It
