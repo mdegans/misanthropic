@@ -47,6 +47,11 @@ test-chat-backend:
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc -p misanthropic --all-features --no-deps --examples
 
+# Known vulnerabilities in Cargo.lock (needs `cargo install cargo-audit`). Also a
+# CI job; not in the pre-commit hook, as it needs the network.
+audit:
+    cargo audit
+
 # Live-API #[ignore]d tests (needs misanthropic/api.key); not in the pre-commit hook.
 test-ignored:
     cargo test -p misanthropic --all-features -- --ignored

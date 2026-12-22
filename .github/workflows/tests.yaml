@@ -34,6 +34,23 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-features --all-targets
 
+  # Known vulnerabilities in the locked dependencies fail the PR. Warnings
+  # (unmaintained, yanked) are printed and do not fail it. The one ignored
+  # advisory, with its reason, is in .cargo/audit.toml.
+  audit:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: cargo audit
+        run: cargo audit
+
   # Merging is releasing (release.yaml publishes when `v<version>` is not
   # tagged yet), so the gate checks both halves before anything merges:
   #

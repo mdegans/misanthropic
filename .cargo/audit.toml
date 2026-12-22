@@ -1,0 +1,10 @@
+# `cargo audit` configuration (`just audit`, and the `audit` job in
+# .github/workflows/tests.yaml).
+[advisories]
+ignore = [
+    # `model`: "`Shared` can cause a data race". A false positive. The
+    # advisory is for the crates.io crate named `model`; ours is the
+    # workspace's own `chat/model`, which is not published and shares only
+    # the name. cargo-audit matches by name.
+    "RUSTSEC-2020-0140",
+]
