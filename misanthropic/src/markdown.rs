@@ -253,7 +253,7 @@ impl From<pulldown_cmark::Options> for Options {
 /// be [`Display`]ed or dereferenced as a [`str`].
 ///
 /// [`Display`]: std::fmt::Display
-#[derive(derive_more::Display)]
+#[derive(Debug, derive_more::Display)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[display("{text}")]
 pub struct Markdown {
@@ -286,18 +286,43 @@ impl std::ops::Deref for Markdown {
     }
 }
 
-impl<'a, T> From<T> for Markdown
-where
-    T: Iterator<Item = pulldown_cmark::Event<'a>>,
-{
-    fn from(events: T) -> Self {
+/// Why a stream of events could not be written as Markdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The stream holds an event that parsing valid Markdown cannot
+    /// produce, such as the end of a link that was never started. The
+    /// events this crate generates do not; a hand-built stream can.
+    #[error(
+        "the events cannot be written as Markdown: one of them is not \
+         something valid Markdown produces"
+    )]
+    UnexpectedEvent,
+    /// The writer returned an error.
+    #[error("writing the Markdown failed")]
+    Write(#[from] std::fmt::Error),
+}
+
+impl From<pulldown_cmark_to_cmark::Error> for Error {
+    fn from(error: pulldown_cmark_to_cmark::Error) -> Self {
+        use pulldown_cmark_to_cmark::Error as Cmark;
+
+        match error {
+            Cmark::FormatFailed(error) => Self::Write(error),
+            Cmark::UnexpectedEvent => Self::UnexpectedEvent,
+        }
+    }
+}
+
+impl Markdown {
+    /// Write `events` as Markdown. Fails with [`Error::UnexpectedEvent`] if
+    /// the stream is not one that parsing Markdown could have produced.
+    pub fn try_from_events<'a>(
+        events: impl Iterator<Item = pulldown_cmark::Event<'a>>,
+    ) -> Result<Self, Error> {
         let mut text = String::new();
-
-        // Unwrap can never panic because the formatter for `String` never
-        // returns an error.
-        let _ = pulldown_cmark_to_cmark::cmark(events, &mut text).unwrap();
-
-        Markdown { text }
+        pulldown_cmark_to_cmark::cmark(events, &mut text)?;
+        Ok(Markdown { text })
     }
 }
 
@@ -360,17 +385,20 @@ pub(crate) fn label_events<'a>(
 /// - Implementers should guarantee tags are properly closed and nested.
 pub trait ToMarkdown {
     /// Render the type to a [`Markdown`] string with [`DEFAULT_OPTIONS`].
-    fn markdown(&self) -> Markdown {
-        self.markdown_events().into()
+    ///
+    /// The [`Error`] is for an implementor whose events are not valid
+    /// Markdown; this crate's own types do not produce it.
+    fn markdown(&self) -> Result<Markdown, Error> {
+        Markdown::try_from_events(self.markdown_events())
     }
 
     /// Render the type to a [`Markdown`] string with custom [`Options`].
-    fn markdown_custom(&self, options: Options) -> Markdown {
-        self.markdown_events_custom(options).into()
+    fn markdown_custom(&self, options: Options) -> Result<Markdown, Error> {
+        Markdown::try_from_events(self.markdown_events_custom(options))
     }
 
     /// Render the type to a [`Markdown`] string with maximum verbosity.
-    fn markdown_verbose(&self) -> Markdown {
+    fn markdown_verbose(&self) -> Result<Markdown, Error> {
         self.markdown_custom(VERBOSE_OPTIONS)
     }
 
@@ -384,7 +412,9 @@ pub trait ToMarkdown {
     }
 
     /// Render the markdown to a type implementing [`std::fmt::Write`] with
-    /// custom [`Options`].
+    /// custom [`Options`]. A [`std::fmt::Error`] cannot say why: events that
+    /// are not valid Markdown ([`Error::UnexpectedEvent`]) come back as one
+    /// too. [`Self::markdown_custom`] tells the two apart.
     fn write_markdown_custom(
         &self,
         writer: &mut dyn std::fmt::Write,
@@ -393,7 +423,7 @@ pub trait ToMarkdown {
         use pulldown_cmark_to_cmark::cmark;
 
         let events = self.markdown_events_custom(options);
-        let _ = cmark(events, writer)?;
+        cmark(events, writer).map_err(|_| std::fmt::Error)?;
         Ok(())
     }
 
@@ -454,11 +484,24 @@ mod tests {
         assert!(options.system);
     }
 
+    /// Events that no Markdown parses to are an error, not a panic: here
+    /// a link ends that never began.
+    #[test]
+    fn events_that_are_not_markdown_are_an_error() {
+        use pulldown_cmark::{Event, TagEnd};
+
+        let stray = [Event::End(TagEnd::Link)];
+        let error = Markdown::try_from_events(stray.into_iter()).err();
+        assert_eq!(error, Some(Error::UnexpectedEvent));
+        let said = Error::UnexpectedEvent.to_string();
+        assert!(said.contains("cannot be written as Markdown"), "{said}");
+    }
+
     #[test]
     fn test_markdown() {
         let expected = "Hello, **world**!";
         let events = pulldown_cmark::Parser::new(expected);
-        let markdown: Markdown = events.into();
+        let markdown = Markdown::try_from_events(events).unwrap();
         let actual: &str = markdown.borrow();
         assert_eq!(actual, expected);
         assert!(&markdown == expected);
@@ -474,7 +517,7 @@ mod tests {
         };
 
         assert_eq!(
-            message.markdown().as_ref(),
+            message.markdown().unwrap().as_ref(),
             "### User\n\nHello, **world**!"
         );
     }
@@ -511,7 +554,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        let md = prompt.markdown_custom(Options::transcript()).to_string();
+        let md = prompt
+            .markdown_custom(Options::transcript())
+            .unwrap()
+            .to_string();
 
         // Text exactly as given, nothing escaped or re-listed
         assert!(md.contains("You are *an agent*.\n- one rule"), "{md}");
@@ -587,7 +633,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        let md = prompt.markdown_custom(Options::transcript()).to_string();
+        let md = prompt
+            .markdown_custom(Options::transcript())
+            .unwrap()
+            .to_string();
         assert!(
             md.contains("### Tool\n") && !md.contains("### Error"),
             "{md}"
@@ -599,7 +648,10 @@ mod tests {
         assert!(md.contains("The end of the system prompt.\n\n"), "{md}");
         assert!(md.contains("\"strict\": true"), "{md}");
         // Without readable tools, an error last still heads the message
-        let plain = prompt.markdown_custom(Options::verbose()).to_string();
+        let plain = prompt
+            .markdown_custom(Options::verbose())
+            .unwrap()
+            .to_string();
         assert!(plain.contains("### Error"), "{plain}");
     }
 
@@ -620,6 +672,7 @@ mod tests {
         // Shown, unlabelled: thinking like any text, redaction as nothing
         let plain = content
             .markdown_custom(Options::default().with_thinking())
+            .unwrap()
             .to_string();
         assert!(!plain.contains("Thinking"), "{plain}");
         assert!(plain.contains("facts"), "{plain}");
@@ -630,6 +683,7 @@ mod tests {
                     .label_thoughts()
                     .verbatim(),
             )
+            .unwrap()
             .to_string();
         assert!(labelled.contains("**Thinking**"), "{labelled}");
         assert!(labelled.contains("First, the *facts*."), "{labelled}");
@@ -662,7 +716,7 @@ mod tests {
             Options::default().label_thoughts(),
             Options::default().label_thoughts().verbatim(),
         ] {
-            let md = content.markdown_custom(options).to_string();
+            let md = content.markdown_custom(options).unwrap().to_string();
             assert!(md.contains("The answer."), "{md}");
             assert!(!md.contains("secret plan"), "{md}");
             assert!(!md.contains("Thinking"), "{md}");
@@ -675,6 +729,7 @@ mod tests {
 
         let md = content
             .markdown_custom(Options::default().with_thinking())
+            .unwrap()
             .to_string();
         assert!(md.contains("secret plan"), "{md}");
     }
@@ -708,11 +763,15 @@ mod tests {
         }]
         .into();
         let o = o.with_thinking();
-        let verbatim = thought.markdown_custom(o.verbatim()).to_string();
+        let verbatim =
+            thought.markdown_custom(o.verbatim()).unwrap().to_string();
         assert!(
             verbatim.contains("- a *plan*") && !verbatim.contains("Thinking")
         );
-        let labelled = thought.markdown_custom(o.label_thoughts()).to_string();
+        let labelled = thought
+            .markdown_custom(o.label_thoughts())
+            .unwrap()
+            .to_string();
         assert!(labelled.contains("**Thinking**") && labelled.contains("plan"));
 
         // An error result says so; readable without tool_results shows nothing
@@ -720,7 +779,10 @@ mod tests {
             is_error: true,
             ..tool::Result::new("toolu_9", "it broke")
         };
-        let shown = error.markdown_custom(Options::transcript()).to_string();
+        let shown = error
+            .markdown_custom(Options::transcript())
+            .unwrap()
+            .to_string();
         assert!(
             shown.contains("**Tool result** for `toolu_9`, an error"),
             "{shown}"
@@ -729,6 +791,7 @@ mod tests {
         assert!(
             error
                 .markdown_custom(o.readable_tools())
+                .unwrap()
                 .to_string()
                 .is_empty()
         );
@@ -740,7 +803,10 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let defs = prompt.markdown_custom(Options::transcript()).to_string();
+        let defs = prompt
+            .markdown_custom(Options::transcript())
+            .unwrap()
+            .to_string();
         assert!(
             defs.contains("### Tools") && defs.contains("```json"),
             "{defs}"
@@ -749,12 +815,14 @@ mod tests {
         assert!(
             !prompt
                 .markdown_custom(Options::verbose())
+                .unwrap()
                 .to_string()
                 .contains("Tools")
         );
         assert!(
             !Prompt::default()
                 .markdown_custom(t)
+                .unwrap()
                 .to_string()
                 .contains("Tools")
         );
@@ -764,7 +832,8 @@ mod tests {
     fn verbatim_text_renders_exactly() {
         let text =
             "- a list [post_id: 1]\n- *not* emphasis_here\n\n## A heading\n";
-        let rendered: Markdown = verbatim_events(text).into();
+        let rendered =
+            Markdown::try_from_events(verbatim_events(text)).unwrap();
         assert_eq!(rendered.as_ref().trim_end(), text.trim_end());
     }
 

@@ -106,6 +106,16 @@ record; this file aggregates them.
 - **`base64` is 0.23** (was 0.22). It is re-exported as `exports::base64`,
   and `base64::DecodeError` is inside a public error, so a downstream that
   names either type must be on the same version.
+- **Rendering Markdown returns a `Result`.** `ToMarkdown::markdown`,
+  `markdown_custom` and `markdown_verbose` return
+  `Result<Markdown, markdown::Error>`, and `Markdown::try_from_events`
+  replaces `impl From<Iterator<Item = Event>> for Markdown`. The writer
+  (`pulldown-cmark-to-cmark` 22, with `pulldown-cmark` 0.13, both
+  re-exported) can now refuse a stream of events that no Markdown parses to
+  (`Error::UnexpectedEvent`); the old conversion unwrapped, and would have
+  panicked. This crate's own types do not produce such a stream, so their
+  calls can `?` or `expect`. `write_markdown` and `Display` still return a
+  `fmt::Error`, which cannot say why.
 - **The `shuttle` feature is removed**, with the
   `From<InvalidKeyLength> for shuttle_runtime::Error` impl it gated. Its
   one user, the web chat example, has been a plain axum binary since
@@ -173,9 +183,10 @@ record; this file aggregates them.
   `itertools`, `strum`, `subprocess`, `rustyline`, `sha2`, `tower-http`,
   `axum-server`, `nix`, `uuid`, `getrandom` and `serde-wasm-bindgen`. Held
   back on purpose: `reqwest` 0.13 (the `shuttle` feature pins 0.12 through
-  `reqwest-middleware`, and 0.13 changes the default TLS roots) and
-  `pulldown-cmark` 0.13 (its `pulldown-cmark-to-cmark` 23 is a rewrite that
-  fails our markdown round-trip tests).
+  `reqwest-middleware`, and 0.13 changes the default TLS roots; the first
+  reason went with the feature) and `pulldown-cmark-to-cmark` 23 (a rewrite
+  that fails our markdown round-trip tests; 22 is taken, with
+  `pulldown-cmark` 0.13).
 
 ### Security
 

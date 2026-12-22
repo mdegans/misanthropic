@@ -1339,7 +1339,7 @@ mod tests {
         };
 
         let expected = "### Assistant\n\nHello, **world**!";
-        let markdown = message.markdown();
+        let markdown = message.markdown().unwrap();
         assert_eq!(markdown.as_ref(), expected);
     }
 
