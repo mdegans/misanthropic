@@ -87,11 +87,11 @@ pub fn handle_tool_call(
         }
 
         // Run the Python script.
-        let mut p = Exec::cmd("python3")
+        let p = Exec::cmd("python3")
             .arg(file.path())
             .stdout(Redirection::Pipe)
             .stderr(Redirection::Pipe)
-            .popen()
+            .start()
             .unwrap();
         if let Ok(Some(status)) = p.wait_timeout(Duration::from_secs(5)) {
             // Read the output to a string.
