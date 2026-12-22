@@ -100,6 +100,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Bash::Error { error_code, .. } => {
                     eprintln!("[bash tool error: {error_code}]");
                 }
+                // `#[non_exhaustive]`: the API may add result shapes.
+                _ => eprintln!("[unrecognized bash tool result]"),
             },
             Block::TextEditorCodeExecutionToolResult { content, .. } => {
                 match content {
@@ -123,6 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Edit::Error { error_code, .. } => {
                         eprintln!("[editor tool error: {error_code}]")
                     }
+                    _ => eprintln!("[unrecognized editor tool result]"),
                 }
             }
             Block::Text { text, .. } => println!("\n{text}"),

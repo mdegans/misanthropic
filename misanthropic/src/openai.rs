@@ -69,6 +69,7 @@ pub struct ChatCompletionRequest {
 /// Reasoning effort level for extended thinking models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ReasoningEffort {
     /// No reasoning/thinking — fastest, lowest quality.
     None,
@@ -97,6 +98,7 @@ pub struct ChatMessage {
 /// Role in the OpenAI chat format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ChatRole {
     System,
     User,
@@ -117,6 +119,7 @@ pub enum ChatContent {
 /// A content part in a multi-part message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ChatContentPart {
     /// Text content part.
     Text { text: String },
@@ -156,6 +159,7 @@ pub struct ChatFunction {
 /// Tool choice constraint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum ChatToolChoice {
     /// A string like "auto", "none", or "required".
     String(String),

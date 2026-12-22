@@ -755,12 +755,14 @@ for block in response.inner.content.iter() {
                 println!("exit {return_code}: {stdout}");
             }
             Bash::Error { error_code, .. } => eprintln!("bash: {error_code}"),
+            _ => {} // #[non_exhaustive]: new result shapes may appear
         },
         Block::TextEditorCodeExecutionToolResult { content, .. } => match content {
             Edit::Create { is_file_update } => println!("created (update={is_file_update})"),
             Edit::View { content, .. } => println!("viewed: {content}"),
             Edit::StrReplace { lines, .. } => println!("edited: {} diff lines", lines.len()),
             Edit::Error { error_code, .. } => eprintln!("editor: {error_code}"),
+            _ => {}
         },
         _ => {}
     }
@@ -919,7 +921,9 @@ match client.message(prompt).await {
 **`AnthropicError` variants:** `InvalidRequest` (400), `Authentication`
 (401), `Permission` (403), `NotFound` (404), `RequestTooLarge` (413),
 `RateLimit` (429), `API` (500), `Overloaded` (529), `Timeout`, `Billing`,
-`Unknown`. Exhaustive `match` (doc-tested drift guard for the prose above):
+`Unknown`. Every variant, as a `match` (the enum is `#[non_exhaustive]`, so
+outside the crate it needs a `_` arm; the drift guard is a unit test,
+`skills::tests`, that fails until every variant is named here):
 
 ```rust
 use misanthropic::client::AnthropicError;
@@ -938,6 +942,7 @@ match err {
     AnthropicError::Timeout { .. } => {}
     AnthropicError::Billing { .. } => {}
     AnthropicError::Unknown { .. } => {}
+    _ => {}                                        // #[non_exhaustive]
 }
 # }
 ```
@@ -1004,8 +1009,9 @@ total += usage.counts;                         // AddAssign<TokenCounts>
 # }
 ```
 
-`StopReason` in full, as an exhaustive `match` (doc-tested drift guard — a new
-variant breaks the build, since the tree above is prose and can't be):
+`StopReason` in full, as a `match` (`#[non_exhaustive]`, so a `_` arm is
+needed outside the crate; `skills::tests` fails until a new variant is named
+here, since the tree above is prose and can't be checked):
 
 ```rust
 use misanthropic::response::StopReason;
@@ -1019,6 +1025,7 @@ match reason {
     StopReason::ToolUse => {}       // wants a tool call — see `tool_use()`
     StopReason::PauseTurn => {}     // server tool paused; resend to continue
     StopReason::Refusal => {}       // model declined (safety)
+    _ => {}                         // #[non_exhaustive]
 }
 # }
 ```

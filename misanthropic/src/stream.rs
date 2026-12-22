@@ -22,6 +22,9 @@ use std::{borrow::Cow, pin::Pin, task::Poll};
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "StreamEvent"))]
+// Test-only: `skills::tests` checks each variant is named in the skill docs.
+#[cfg_attr(test, derive(strum::VariantNames))]
+#[non_exhaustive]
 pub enum Event {
     /// Periodic ping.
     Ping,
@@ -173,6 +176,9 @@ enum ErrorTag {
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "StreamDelta"))]
+// Test-only: `skills::tests` checks each variant is named in the skill docs.
+#[cfg_attr(test, derive(strum::VariantNames))]
+#[non_exhaustive]
 pub enum Delta {
     /// Text delta for a [`Text`] [`Content`] [`Block`].
     ///
@@ -267,6 +273,7 @@ pub struct OutOfBounds {
 /// Error when applying a [`Delta`].
 #[derive(Serialize, thiserror::Error, Debug, derive_more::From)]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum DeltaError {
     #[error("Cannot apply delta because: {error}")]
     ContentMismatch { error: ContentMismatch },
@@ -403,6 +410,9 @@ pub struct MessageDelta {
 
 /// Stream error. This can be JSON parsing errors or errors from the API.
 #[derive(Debug, thiserror::Error)]
+// Test-only: `skills::tests` checks each variant is named in the skill docs.
+#[cfg_attr(test, derive(strum::VariantNames))]
+#[non_exhaustive]
 pub enum Error {
     /// [`eventsource_stream::EventStreamError`] wrapping a [`reqwest::Error`].
     #[error("HTTP error: {error}")]

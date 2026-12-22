@@ -79,6 +79,7 @@ pub enum Command {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(tag = "command", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Known {
     /// Show a file's contents (with line numbers) or list a directory.
     View {
@@ -129,6 +130,7 @@ impl TryFrom<serde_json::Value> for Command {
 /// recover, matching the strings the text editor tool is trained on.
 #[cfg(feature = "text-editor-fs")]
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EditorError {
     /// A path escaped the working directory (traversal / absolute).
     Traversal(String),

@@ -325,6 +325,7 @@ pub struct Meta {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "BatchStatus"))]
+#[non_exhaustive]
 pub enum Status {
     /// Processing is in progress.
     InProgress,
@@ -924,6 +925,7 @@ pub(crate) struct IdentifiedBatchResult {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize, derive_more::IsVariant)]
 #[serde(rename_all = "snake_case", tag = "type")]
+#[non_exhaustive]
 pub enum BatchResult {
     /// The batch was canceled and this prompt was not processed.
     Canceled,

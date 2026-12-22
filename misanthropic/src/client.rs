@@ -868,6 +868,7 @@ fn truncate_body(body: &str) -> std::borrow::Cow<'_, str> {
 
 /// [`Client`] error type.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// HTTP error.
     #[error("HTTP error: {0}")]
@@ -975,6 +976,9 @@ impl Serialize for Error {
 #[serde(rename_all = "snake_case")]
 #[serde(tag = "type")]
 #[allow(missing_docs)]
+// Test-only: `skills::tests` checks each variant is named in the skill docs.
+#[cfg_attr(test, derive(strum::VariantNames))]
+#[non_exhaustive]
 pub enum AnthropicError {
     #[error("invalid request (400): {message}")]
     #[serde(rename = "invalid_request_error")]

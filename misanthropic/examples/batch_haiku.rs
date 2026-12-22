@@ -159,6 +159,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // out for resubmission; here they are only reported.
             Some(BatchResult::Canceled) => println!("(canceled)"),
             Some(BatchResult::Expired) => println!("(expired)"),
+            // `#[non_exhaustive]`: the API may add result kinds.
+            Some(_) => println!("(unrecognized result)"),
             None => println!("(no result returned)"),
         }
     }

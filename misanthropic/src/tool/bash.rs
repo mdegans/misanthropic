@@ -104,6 +104,7 @@ pub enum Command {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Known {
     /// Reset the session — a fresh shell in the default working directory.
     /// `{"restart": true}`.
@@ -256,6 +257,7 @@ pub struct ProtocolError {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq, Eq))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// The requested operation is not implemented by this daemon yet (e.g.
     /// `background`/`poll`/`kill` in the Phase-1 daemon).
@@ -397,6 +399,7 @@ fn push_note(out: &mut String, note: &str) {
 /// Why a bash sandbox operation failed (host-side). [`BashTool`] turns these
 /// into an error [`tool::Result`](crate::tool::Result) for the model.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BashError {
     /// An I/O error talking to the sandbox or daemon.
     #[error("bash sandbox I/O error: {0}")]

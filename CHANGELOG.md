@@ -15,6 +15,52 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **`#[non_exhaustive]` on 62 public types that grow with the API**, so
+  that a new wire value, variant or error case can land in a minor release
+  after 1.0. A downstream exhaustive `match` on any of these enums needs a
+  `_` arm, and the structs can no longer be built with a struct literal
+  (`..Default::default()` included) outside the crate: start from
+  `Default` (or the `From` impl) and set the public fields.
+  - Enums: `model::Id`; `client::Error`, `AnthropicError`;
+    `batch::Status`, `BatchResult`; `stream::Event`, `Delta`,
+    `DeltaError`, `Error`; `response::StopReason`, `JsonError`;
+    `prompt::ExtendError`, `ApplyEventError`, `ServiceTier`,
+    `InferenceGeo`, `ExamplesError`, `Seated`; `Citation`;
+    `prompt::message::Role`, `Thought`, `BashCodeExecutionResultContent`,
+    `TextEditorCodeExecutionResultContent`, `WebSearchToolResultContent`,
+    `WebFetchToolResultContent`, `ToolSearchToolResultContent`,
+    `CacheTtl`, `CacheControl`, `DocumentMediaType`, `PlainTextMediaType`,
+    `DocumentSource`, `Image`, `ImageDecodeError`, `MediaType`;
+    `prompt::thinking::Thinking`, `Display`; `tool::MethodDef`,
+    `ServerMethodDef`, `ToolBuildError`, `KnownCaller`,
+    `KnownAllowedCaller`, `UserInputSource`, `ToolResultSource`,
+    `ServerToolName`, `Choice`; `tool::bash::Known`, `ErrorKind`,
+    `BashError`; `tool::bash::docker::HomeFs`; `tool::memory::Known`,
+    `MemoryError`; `tool::text_editor::Known`, `EditorError`;
+    `openai::ChatRole`, `ChatContentPart`, `ChatToolChoice`,
+    `ReasoningEffort`.
+  - Structs (each has `Default` or a `From` impl): `model::Models`,
+    `Capability`, `Capabilities`, `ContextManagement`, `EffortSupport`,
+    `ThinkingSupport`.
+  - The skill docs' `match` blocks over `AnthropicError`, `StopReason`,
+    `stream::Event`, `Delta` and `Error` were drift guards by being
+    exhaustive; outside the crate they now need a `_` arm, so the guard
+    moved to a unit test (`skills::tests`) that fails until every variant
+    is named in the skill file.
+  - `StopReason` only gains the attribute: its wire behaviour is unchanged
+    (an unknown `stop_reason` still fails to deserialize), and
+    `Disposition` stays deliberately exhaustive.
+  - Not marked, because they are built with struct literals and have no
+    builder yet: the server tool configs (`WebSearch`, `WebFetch`,
+    `UrlSources`, `UserLocation`, `ToolSearch`, `CodeExecution`, `Memory`,
+    `TextEditor`, `Bash`), and response payloads without a constructor
+    (`ModelInfo`, `stream::MessageDelta`, `batch::Meta`, `Stats`,
+    `WebSearchResult`, `FetchedDocument`, …). Enums with an `Unknown`
+    catch-all (`Model`, `tool::Caller`, the tools' `Command`s) are open
+    already.
+
 ### Added
 
 - **`Id` variants for the current Claude 5.x models**: `Opus55`

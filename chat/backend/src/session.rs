@@ -516,6 +516,7 @@ fn describe_choice(choice: Option<&tool::Choice>) -> String {
         Some(tool::Choice::Any { .. }) => "any (must call a tool)".into(),
         Some(tool::Choice::None) => "none (calls forbidden, tools kept)".into(),
         Some(tool::Choice::Method { name, .. }) => format!("must call {name}"),
+        Some(_) => "a tool choice this chat doesn't know".into(),
     }
 }
 

@@ -257,6 +257,7 @@ impl From<&str> for Prompt {
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq, Eq))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum ServiceTier {
     /// Let the API choose the tier (priority when available).
     Auto,
@@ -270,6 +271,7 @@ pub enum ServiceTier {
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq, Eq))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum InferenceGeo {
     /// United States.
     Us,
@@ -394,6 +396,7 @@ static_assertions::assert_impl_all!(TurnOrderError: Send, Sync);
 ///
 /// [turn order]: TurnOrderError
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ExamplesError {
     /// An exemplar could not be serialized to JSON.
     #[error("failed to serialize example to JSON: {0}")]
@@ -407,6 +410,7 @@ static_assertions::assert_impl_all!(ExamplesError: Send, Sync);
 /// What [`Prompt::seat`] did with a message — the seating outcome a driver
 /// branches on instead of diffing [`messages`](Prompt::messages) lengths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Seated {
     /// Placed as a fresh turn (the tail was a different role, or the message
     /// was a [`System`](message::Role::System) note the tail could legally
@@ -2002,6 +2006,7 @@ impl Prompt {
 /// [`extend`]: Prompt::extend
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
+#[non_exhaustive]
 pub enum ExtendError {
     /// Turn Order is incorrect.
     TurnOrder(#[from] TurnOrderError),
@@ -2069,6 +2074,7 @@ where
 
 /// Reason for the error when applying a [`stream::Event`] to a [`Prompt`].
 #[derive(Debug, thiserror::Error, derive_more::IsVariant)]
+#[non_exhaustive]
 pub enum ApplyEventError {
     /// The [`Event`] is not supported by the [`Prompt`]. It cannot logically be
     /// applied to a [`Prompt`] at all (e.g. a [`Ping`] event).

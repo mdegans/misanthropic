@@ -218,9 +218,10 @@ let events = Stream::replay(include_str!(
 
 ## Raw event types (`stream::Event`)
 
-Every `Event` variant, shown as an exhaustive `match` — this block is a
-**drift guard**: it is doc-tested, so adding an `Event` variant upstream (a new
-server event, say) fails the build until this list is updated.
+Every `Event` variant, shown as a `match`. `Event` is `#[non_exhaustive]`, so
+outside the crate a `_` arm is required; the **drift guard** is the unit test
+`skills::tests`, which fails when an `Event` variant (a new server event, say)
+isn't named in this list.
 
 ```rust
 use misanthropic::stream::Event;
@@ -240,15 +241,16 @@ match event {
     Event::ToolUse { tool_use } => {}                  // via with_tool_use(); display only
     Event::ServerToolUse { tool_use } => {}            // via with_tool_use(); server tool (e.g. web_search)
     Event::JsonObject { index, value } => {}           // via with_json(); element of the outermost array
+    _ => {}                                            // #[non_exhaustive]
 }
 # }
 ```
 
 ## Delta types (`stream::Delta`)
 
-Exhaustive `match` over every `Delta` kind — also a doc-tested drift guard, so
-a new delta kind (Anthropic adds these over time) breaks the build until it is
-documented here.
+A `match` over every `Delta` kind (`#[non_exhaustive]`, hence the `_` arm) —
+also drift-guarded by `skills::tests`, so a new delta kind (Anthropic adds
+these over time) fails the tests until it is documented here.
 
 ```rust
 use misanthropic::stream::Delta;
@@ -262,14 +264,16 @@ match delta {
     Delta::RedactedThought { signature } => {}
     Delta::Signature { signature } => {}          // signature of a complete thought
     Delta::CitationsDelta { citation } => {}      // when document citations are enabled
+    _ => {}                                       // #[non_exhaustive]
 }
 # }
 ```
 
 ## Stream error types (`stream::Error`)
 
-Errors carry the offending SSE event for context where applicable. Exhaustive
-`match` (doc-tested drift guard — a new variant breaks the build):
+Errors carry the offending SSE event for context where applicable. Every
+variant, as a `match` (`#[non_exhaustive]`, hence the `_` arm; `skills::tests`
+fails until a new variant is named here):
 
 ```rust
 use misanthropic::stream::Error;
@@ -283,6 +287,7 @@ match error {
     Error::MessageAssembly { message, delta } => {} // e.g. a delta before MessageStart
     Error::Delta { error } => {}                    // a delta could not be applied
     Error::JsonAssembly { message, index } => {}    // with_json(): bad element or truncated block
+    _ => {}                                         // #[non_exhaustive]
 }
 # }
 ```
