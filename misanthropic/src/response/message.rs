@@ -20,6 +20,11 @@ pub enum JsonError {
     /// available to parse.
     #[error("response is a tool_use, not structured output")]
     ToolUse,
+    /// The response has [`StopReason::SchemaEnforcementFailed`]: the output
+    /// never matched the schema, so there is nothing valid to parse. The
+    /// response is billed all the same.
+    #[error("the model's output never matched the schema")]
+    SchemaEnforcementFailed,
     /// The message contains no [`Text`] [`Block`].
     ///
     /// [`Text`]: crate::prompt::message::Block::Text
@@ -167,7 +172,10 @@ impl Message {
     pub fn disposition(&self) -> Disposition {
         match self.stop_reason {
             Some(StopReason::PauseTurn) => Disposition::Paused,
-            Some(StopReason::MaxTokens) => Disposition::Clipped,
+            Some(
+                StopReason::MaxTokens | StopReason::ModelContextWindowExceeded,
+            ) => Disposition::Clipped,
+            Some(StopReason::SchemaEnforcementFailed) => Disposition::Discard,
             Some(StopReason::ToolUse) => Disposition::ToolUse,
             Some(
                 StopReason::EndTurn
@@ -211,6 +219,9 @@ impl Message {
         match self.stop_reason {
             Some(StopReason::Refusal) => return Err(JsonError::Refusal),
             Some(StopReason::ToolUse) => return Err(JsonError::ToolUse),
+            Some(StopReason::SchemaEnforcementFailed) => {
+                return Err(JsonError::SchemaEnforcementFailed);
+            }
             _ => {}
         }
 
@@ -366,6 +377,23 @@ pub enum StopReason {
     /// [`Prompt::output_config`]: crate::Prompt::output_config
     /// [Anthropic docs on invalid outputs]: <https://docs.anthropic.com/en/docs/build-with-claude/structured-outputs#invalid-outputs>
     Refusal,
+    /// The model reached its context window limit, so the turn is cut off
+    /// like a [`MaxTokens`](Self::MaxTokens) one, and raising `max_tokens`
+    /// will not help: the input has to shrink. Returned by Claude 4.5 and
+    /// later models. See [handling stop reasons].
+    ///
+    /// [handling stop reasons]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons>
+    ModelContextWindowExceeded,
+    /// The output never matched the schema of the
+    /// [output format](crate::Prompt::output_config) or of a strict tool.
+    /// The content can be empty or cut short: discard the response and run
+    /// none of its tool calls. It is billed and reports usage. Returned as
+    /// an HTTP 200 by models later than Claude 5.5 (see [structured outputs
+    /// on later models]); a local grammar engine can report it for a
+    /// grammar it could not satisfy.
+    ///
+    /// [structured outputs on later models]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models>
+    SchemaEnforcementFailed,
 }
 
 /// What a driver must do next with a response [`Message`] — the pause / clip /
@@ -412,6 +440,9 @@ pub enum StopReason {
 ///         // dispatch it: hand back, to raise `max_tokens` (or ask for
 ///         // brevity) and resend.
 ///         Disposition::Clipped => break,
+///         // schema_enforcement_failed: the output never matched the output
+///         // format or a strict tool's schema. Discard it whole.
+///         Disposition::Discard => break,
 ///         // tool_use, or pause_turn (a server tool still running; resending
 ///         // resumes it): seat the turn, then answer its client calls, if
 ///         // any, in one user turn (results must lead it). The content's
@@ -472,11 +503,21 @@ pub enum Disposition {
     ///
     /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     Paused,
-    /// [`MaxTokens`](StopReason::MaxTokens): the turn is incomplete. A call
-    /// it clips keeps only its completed arguments — the one in progress is
-    /// dropped whole, leaving valid JSON missing arguments — and, streamed,
-    /// its block never closes. Never seat the turn or dispatch its calls.
+    /// [`MaxTokens`](StopReason::MaxTokens) or
+    /// [`ModelContextWindowExceeded`](StopReason::ModelContextWindowExceeded):
+    /// the turn is incomplete. A call it clips keeps only its completed
+    /// arguments — the one in progress is dropped whole, leaving valid JSON
+    /// missing arguments — and, streamed, its block never closes. Never seat
+    /// the turn or dispatch its calls. Which limit clipped it is in the
+    /// [`stop_reason`](Message::stop_reason): a higher `max_tokens` cures
+    /// the first, only a shorter input the second.
     Clipped,
+    /// [`SchemaEnforcementFailed`](StopReason::SchemaEnforcementFailed): the
+    /// output never matched the schema of the output format or a strict
+    /// tool. The content can be empty or cut short. Never seat the turn,
+    /// parse it or dispatch its calls: discard it whole, and treat it as an
+    /// error.
+    Discard,
     /// A complete turn carrying client tool calls
     /// ([`ToolUse`](StopReason::ToolUse)) — see [`Message::tool_uses`].
     /// Also inferred when a provider reports no stop reason but the turn
@@ -1020,6 +1061,8 @@ mod tests {
             StopReason::StopSequence,
             StopReason::PauseTurn,
             StopReason::Refusal,
+            StopReason::ModelContextWindowExceeded,
+            StopReason::SchemaEnforcementFailed,
         ] {
             message.stop_reason = Some(reason);
             assert!(ids(&message).is_empty(), "{reason:?} dispatched");
@@ -1029,6 +1072,50 @@ mod tests {
 
         message.stop_reason = Some(StopReason::ToolUse);
         assert_eq!(ids(&message), ["a", "b"]);
+    }
+
+    /// The two stop reasons added to the docs after the first six, by their
+    /// wire names (platform.claude.com, "Handling stop reasons", read
+    /// 2026-12-22). A `schema_enforcement_failed` turn is an error to
+    /// [`Message::json`] and dispatches nothing, even carrying a call.
+    #[test]
+    fn later_stop_reasons_parse_and_never_dispatch() {
+        let with_reason = |reason: &str| -> Message {
+            let mut json: serde_json::Value =
+                serde_json::from_str(RESPONSE_JSON).unwrap();
+            json["stop_reason"] = reason.into();
+            let mut message: Message = serde_json::from_value(json).unwrap();
+            message.inner.content.push(
+                crate::tool::Use::new("name", serde_json::json!({}))
+                    .with_id("id"),
+            );
+            message
+        };
+
+        let clipped = with_reason("model_context_window_exceeded");
+        assert_eq!(
+            clipped.stop_reason,
+            Some(StopReason::ModelContextWindowExceeded)
+        );
+        assert_eq!(clipped.disposition(), Disposition::Clipped);
+        assert_eq!(clipped.tool_uses().count(), 0);
+
+        let failed = with_reason("schema_enforcement_failed");
+        assert_eq!(
+            failed.stop_reason,
+            Some(StopReason::SchemaEnforcementFailed)
+        );
+        assert_eq!(failed.disposition(), Disposition::Discard);
+        assert_eq!(failed.tool_uses().count(), 0);
+        assert!(failed.tool_use().is_none());
+        assert!(matches!(
+            failed.json::<serde_json::Value>(),
+            Err(JsonError::SchemaEnforcementFailed)
+        ));
+        assert_eq!(
+            serde_json::to_value(failed.stop_reason).unwrap(),
+            "schema_enforcement_failed"
+        );
     }
 
     #[test]
@@ -1048,7 +1135,11 @@ mod tests {
         for reason in StopReason::iter() {
             let expected = match reason {
                 StopReason::PauseTurn => Disposition::Paused,
-                StopReason::MaxTokens => Disposition::Clipped,
+                StopReason::MaxTokens
+                | StopReason::ModelContextWindowExceeded => {
+                    Disposition::Clipped
+                }
+                StopReason::SchemaEnforcementFailed => Disposition::Discard,
                 StopReason::ToolUse => Disposition::ToolUse,
                 StopReason::EndTurn
                 | StopReason::StopSequence

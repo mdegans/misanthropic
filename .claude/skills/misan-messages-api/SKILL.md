@@ -377,6 +377,9 @@ for _ in 0..8 { // round budget: a model that calls tools forever still stops
         // max_tokens: tool calls may be missing arguments. NEVER seat or
         // dispatch; hand back — raise max_tokens (or ask for brevity), resend.
         Disposition::Clipped => break,
+        // schema_enforcement_failed: the output never matched the output
+        // format or a strict tool's schema. Discard it whole.
+        Disposition::Discard => break,
         // tool_use, or pause_turn (resending resumes the server tool): seat
         // it, answer any client calls in one tool_result-led user turn. Raw
         // calls: the gated `response.tool_uses()` misses a paused turn's.
@@ -1025,6 +1028,11 @@ match reason {
     StopReason::ToolUse => {}       // wants a tool call — see `tool_use()`
     StopReason::PauseTurn => {}     // server tool paused; resend to continue
     StopReason::Refusal => {}       // model declined (safety)
+    // The context window ran out: cut off like MaxTokens; shorten the input.
+    StopReason::ModelContextWindowExceeded => {}
+    // The output never matched the output format's or a strict tool's
+    // schema (models later than Claude 5.5): discard the whole response.
+    StopReason::SchemaEnforcementFailed => {}
     _ => {}                         // #[non_exhaustive]
 }
 # }

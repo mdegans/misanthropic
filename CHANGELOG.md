@@ -60,6 +60,13 @@ record; this file aggregates them.
     `WebSearchResult`, `FetchedDocument`, …). Enums with an `Unknown`
     catch-all (`Model`, `tool::Caller`, the tools' `Command`s) are open
     already.
+- **`response::Disposition` has a new case, `Discard`**, and the enum is
+  exhaustive on purpose, so every `match` on it stops compiling until it
+  handles the case. It classifies `StopReason::SchemaEnforcementFailed`: the
+  output never matched the output format's or a strict tool's schema.
+  Discard the whole response and run none of its tool calls.
+- **`chat::Stop::Clipped`'s message no longer says `max_tokens`**; it prints
+  the stop reason, since the context window clips a turn too.
 
 ### Added
 
@@ -72,6 +79,17 @@ record; this file aggregates them.
   `Model::supports_system_role` stays `false` for all of them: Anthropic
   documents mid-conversation system messages on each, but none has been
   verified live yet (Sonnet 5 taught us why that matters).
+- **`StopReason::ModelContextWindowExceeded` and
+  `StopReason::SchemaEnforcementFailed`.** Both are documented stop reasons
+  that the closed enum did not know, so a response carrying either failed to
+  deserialize whole. The first (Claude 4.5 and later) is classified
+  `Disposition::Clipped`, like `max_tokens`. The second (models later than
+  Claude 5.5, HTTP 200, billed) is `Disposition::Discard`:
+  `Message::json` returns the new `JsonError::SchemaEnforcementFailed`,
+  `Message::tool_uses` stays empty, and `Chat` stops with the new
+  `Stop::SchemaEnforcementFailed`, seating and running nothing. Not yet
+  captured from the live API: both wire names are from Anthropic's "Handling
+  stop reasons" page as read on 2026-12-22.
 
 ### Security
 
