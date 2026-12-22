@@ -694,6 +694,20 @@ pub enum Id {
     /// [`Model::supports_system_role`]).
     #[serde(rename = "claude-opus-5-6")]
     Opus56,
+    /// Sonnet 5.6. 1M context, up to 128k output tokens. Mid-conversation
+    /// system messages: not yet verified live (see
+    /// [`Model::supports_system_role`]).
+    #[serde(rename = "claude-sonnet-5-6")]
+    Sonnet56,
+    /// Fable 5.1. 1M context, up to 128k output tokens. Mid-conversation
+    /// system messages: documented, not yet verified live (see
+    /// [`Model::supports_system_role`]).
+    #[serde(rename = "claude-fable-5-1")]
+    Fable51,
+    /// Mythos 5.1 — Fable 5.1 for approved organizations (account-gated).
+    /// 1M context, up to 128k output tokens.
+    #[serde(rename = "claude-mythos-5-1")]
+    Mythos51,
 }
 
 impl Id {
@@ -738,6 +752,9 @@ impl Id {
             Id::Fable52 => "claude-fable-5-2",
             Id::Mythos52 => "claude-mythos-5-2",
             Id::Opus56 => "claude-opus-5-6",
+            Id::Sonnet56 => "claude-sonnet-5-6",
+            Id::Fable51 => "claude-fable-5-1",
+            Id::Mythos51 => "claude-mythos-5-1",
         }
     }
 }
@@ -1050,6 +1067,9 @@ mod tests {
         assert_eq!(Id::Fable5.name(), "claude-fable-5");
         assert_eq!(Id::Fable52.name(), "claude-fable-5-2");
         assert_eq!(Id::Opus56.name(), "claude-opus-5-6");
+        assert_eq!(Id::Sonnet56.name(), "claude-sonnet-5-6");
+        assert_eq!(Id::Fable51.name(), "claude-fable-5-1");
+        assert_eq!(Id::Mythos51.name(), "claude-mythos-5-1");
         assert_eq!(Id::Haiku55.name(), "claude-haiku-5-5");
 
         // `Model::name` delegates to `Id::name` for known models.
@@ -1153,7 +1173,7 @@ mod tests {
             Id::Sonnet37,
             Id::Sonnet37_20250219,
         ];
-        const GATED: &[Id] = &[Id::Mythos5, Id::Mythos52];
+        const GATED: &[Id] = &[Id::Mythos5, Id::Mythos51, Id::Mythos52];
 
         let key = load_api_key().expect("API key not found");
         let client = Client::new(key).unwrap();
