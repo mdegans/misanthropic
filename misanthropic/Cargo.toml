@@ -227,7 +227,7 @@ itertools = "0.16"
 subprocess = "1"
 tempfile = "3.12"
 # for the memory example REPL
-rustyline = "14"
+rustyline = "19"
 # Compile-fail (UI) tests for the `derive` proc-macros.
 trybuild = "1"
 # Variant enumeration for the wire-coverage gate: `EnumDiscriminants` derives a
