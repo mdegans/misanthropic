@@ -8,7 +8,7 @@ edition = "2021"
 misanthropic = { path = "../../misanthropic", default-features = false }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-derive_more = { version = "1", features = ["display", "unwrap"] }
+derive_more = { version = "2", features = ["display", "unwrap"] }
 
 [dev-dependencies]
 serde_json = "1"
