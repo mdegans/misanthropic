@@ -25,7 +25,7 @@ features = ["chat", "json-schema"]
 # For base64 encoding/decoding, obvs.
 base64 = "0.22"
 # Because I don't like boilerplate.
-derive_more = { version = "1", features = [
+derive_more = { version = "2", features = [
     "as_ref",
     "deref",
     "deref_mut",
