@@ -103,6 +103,9 @@ record; this file aggregates them.
   crate. A timestamp the platform's `SystemTime` cannot hold is a
   deserialization error. `chrono` is no longer a dependency of the crate,
   except through the `shuttle` feature.
+- **`base64` is 0.23** (was 0.22). It is re-exported as `exports::base64`,
+  and `base64::DecodeError` is inside a public error, so a downstream that
+  names either type must be on the same version.
 - **The `memsecurity` feature is removed**, with `key::encrypted` and the
   `exports::memsecurity` re-export. It could no longer be built without an
   old lockfile: every `memsecurity` 3.x release is yanked on crates.io. It
@@ -155,6 +158,18 @@ record; this file aggregates them.
   `default`, `const`, `enum` and `examples`. It now strips keywords only:
   property names and data are left alone. This reaches every derived
   schema (`ToolArgs::schema`, `OutputConfig::for_type`, `schema_for`).
+
+### Changed
+
+- **Dependencies moved to their current major versions**: `thiserror` 2,
+  `derive_more` 2, `base64` 0.23 (see Breaking), `xml-rs` 1.0, `syn` 3 (the
+  derive crate), and, for tests, examples and the unpublished binaries,
+  `itertools`, `strum`, `subprocess`, `rustyline`, `sha2`, `tower-http`,
+  `axum-server`, `nix`, `uuid`, `getrandom` and `serde-wasm-bindgen`. Held
+  back on purpose: `reqwest` 0.13 (the `shuttle` feature pins 0.12 through
+  `reqwest-middleware`, and 0.13 changes the default TLS roots) and
+  `pulldown-cmark` 0.13 (its `pulldown-cmark-to-cmark` 23 is a rewrite that
+  fails our markdown round-trip tests).
 
 ### Security
 
