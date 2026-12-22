@@ -453,6 +453,7 @@ impl Hook {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Clipped,
+    Discarded,
     Unusable,
     Transport,
     Beat,
@@ -465,6 +466,7 @@ impl Kind {
     fn of(stop: &Stop) -> Self {
         match stop {
             Stop::Clipped(_) => Kind::Clipped,
+            Stop::SchemaEnforcementFailed(_) => Kind::Discarded,
             Stop::Unusable(_) => Kind::Unusable,
             Stop::Transport(_) => Kind::Transport,
             Stop::Beat(_) => Kind::Beat,
@@ -1040,6 +1042,19 @@ fn rows() -> Vec<Row> {
         row("refusal_cuts_a_server_tool_short")
             .reply(cut_short(StopReason::Refusal))
             .stops([Kind::Unusable])
+            .requests(1)
+            .roles("U"),
+        // Output that never matched its schema: the whole turn is
+        // discarded, whatever it carries.
+        row("schema_enforcement_failed_discards_the_turn")
+            .reply(cut_short(StopReason::SchemaEnforcementFailed))
+            .stops([Kind::Discarded])
+            .requests(1)
+            .roles("U"),
+        // The context window clips like `max_tokens`: nothing is seated.
+        row("context_window_clips_the_turn")
+            .reply(cut_short(StopReason::ModelContextWindowExceeded))
+            .stops([Kind::Clipped])
             .requests(1)
             .roles("U"),
         row("end_turn_cuts_a_server_tool_short")

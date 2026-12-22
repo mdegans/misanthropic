@@ -20,6 +20,9 @@
 //!
 //! - [`Clipped`](Stop::Clipped) (`max_tokens`): its tool calls can be valid
 //!   JSON missing arguments the model never emitted.
+//! - [`SchemaEnforcementFailed`](Stop::SchemaEnforcementFailed): the output
+//!   never matched the output format's or a strict tool's schema. The whole
+//!   turn is discarded.
 //! - [`Unusable`](Stop::Unusable): a finished turn — a `refusal` above all —
 //!   that still calls client tools or leaves a server tool in flight. A
 //!   refusal can cut either short.
@@ -135,15 +138,30 @@ pub enum BudgetPolicy {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Stop {
-    /// A [`Clipped`](Disposition::Clipped) (`max_tokens`) turn. Its tool calls
+    /// A [`Clipped`](Disposition::Clipped) turn: `max_tokens`, or the model's
+    /// context window (`model_context_window_exceeded`). Its tool calls
     /// may be missing arguments the model never emitted, so nothing was
-    /// seated or run: the prompt is exactly as sent. Raise
-    /// [`max_tokens`](Prompt::max_tokens) (or ask for brevity) and resume.
+    /// seated or run: the prompt is exactly as sent. For `max_tokens`, raise
+    /// [`max_tokens`](Prompt::max_tokens) (or ask for brevity) and resume;
+    /// for the context window, shorten the prompt. The response's
+    /// [`stop_reason`](response::Message::stop_reason) says which.
     #[error(
-        "the model's turn was clipped at max_tokens; nothing was seated \
-         (raise max_tokens and resume)"
+        "the model's turn was clipped ({:?}); nothing was seated (raise \
+         max_tokens for a max_tokens clip, shorten the prompt for a \
+         context-window one, and resume)",
+        .0.stop_reason
     )]
     Clipped(Box<response::Message>),
+    /// A [`Discard`](Disposition::Discard) turn
+    /// (`schema_enforcement_failed`): the output never matched the schema of
+    /// the output format or a strict tool. Nothing was seated or run, and
+    /// the whole turn is dropped (with any paused turn it continued). The
+    /// response was billed. Resume to try again, or change the schema.
+    #[error(
+        "the model's output never matched the schema \
+         (schema_enforcement_failed); nothing was seated or run"
+    )]
+    SchemaEnforcementFailed(Box<response::Message>),
     /// A finished ([`Done`](Disposition::Done)) turn — a `refusal` or a
     /// `stop_sequence` above all — that still calls client tools, or leaves
     /// a server tool in flight (its own, or the paused turn's it continued):
@@ -828,6 +846,9 @@ impl<State, T: Transport> Chat<State, T> {
                     );
                     return Err(Stop::Clipped(Box::new(response)));
                 }
+                Disposition::Discard => {
+                    return Err(self.discard(response, paused_at));
+                }
                 Disposition::Done if self.unusable_done(&response) => {
                     return Err(self.unusable(response, paused_at));
                 }
@@ -999,16 +1020,43 @@ impl<State, T: Transport> Chat<State, T> {
              nothing, handing back without seating it",
             response.stop_reason
         );
+        match self.drop_turn(paused_at) {
+            Ok(()) => Stop::Unusable(Box::new(response)),
+            Err(error) => error,
+        }
+    }
+
+    /// A turn whose output never matched its schema
+    /// ([`Disposition::Discard`]): nothing runs, and the whole turn goes,
+    /// as for [`Self::unusable`].
+    fn discard(
+        &mut self,
+        response: response::Message,
+        paused_at: Option<usize>,
+    ) -> Stop {
+        cold_path();
+        log::warn!(
+            "the model's output never matched the schema \
+             (schema_enforcement_failed): running nothing, handing back \
+             without seating it"
+        );
+        match self.drop_turn(paused_at) {
+            Ok(()) => Stop::SchemaEnforcementFailed(Box::new(response)),
+            Err(error) => error,
+        }
+    }
+
+    /// Drop the paused turn a rejected response continued (from
+    /// `paused_at`), keeping the system notes seated inside it.
+    fn drop_turn(&mut self, paused_at: Option<usize>) -> Result<(), Stop> {
         let notes = self.drop_paused_turn(paused_at);
         self.rebuffer(notes);
         // After the drop the tail is the caller's (a user or system turn), so
         // the rescued notes seat at once.
-        if let Some(note) = self.pending_system.take()
-            && let Err(error) = self.seat(note)
-        {
-            return error;
+        match self.pending_system.take() {
+            Some(note) => self.seat(note).map(drop),
+            None => Ok(()),
         }
-        Stop::Unusable(Box::new(response))
     }
 
     /// Leave a tail the caller's next beat can legally follow when handing
@@ -1232,6 +1280,7 @@ impl<State, T: Transport> Chat<State, T> {
                 log::warn!("final word clipped at max_tokens: handing back");
                 Err(Stop::Clipped(Box::new(response)))
             }
+            Disposition::Discard => Err(self.discard(response, None)),
             Disposition::Done if self.unusable_done(&response) => {
                 Err(self.unusable(response, None))
             }
@@ -2544,6 +2593,60 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty(), "refused calls ran");
         assert_eq!(error.prompt.messages.len(), 1);
         assert_eq!(transport.len(), 1);
+    }
+
+    /// A turn whose output never matched its schema is discarded whole: its
+    /// client call does not run, nothing is seated, and continuing a paused
+    /// turn it drops that too.
+    #[cfg(feature = "mock")]
+    #[test]
+    fn schema_enforcement_failed_runs_nothing() {
+        use crate::mock::{self, MockTransport};
+
+        let failed = || {
+            mock::tool_use("toolbox__Echo__echo", serde_json::json!({}))
+                .stop_reason(StopReason::SchemaEnforcementFailed)
+        };
+
+        let transport = Arc::new(MockTransport::new().then(failed()));
+        let echo = Echo::default();
+        let calls = echo.calls.clone();
+        let chat = Chat::new(
+            transport.clone(),
+            Prompt::default(),
+            ToolBox::new().add(echo),
+        );
+        let error =
+            futures::executor::block_on(chat.run((), beats(vec![user("go")])))
+                .unwrap_err();
+        let Stop::SchemaEnforcementFailed(response) = &error.kind else {
+            panic!("expected SchemaEnforcementFailed, got {error:?}");
+        };
+        assert_eq!(
+            response.stop_reason,
+            Some(StopReason::SchemaEnforcementFailed)
+        );
+        assert!(calls.lock().unwrap().is_empty(), "discarded calls ran");
+        assert_eq!(error.prompt.messages.len(), 1);
+        assert_eq!(transport.len(), 1);
+
+        let transport = Arc::new(
+            MockTransport::new()
+                .then(mock::message(paused_response()))
+                .then(failed()),
+        );
+        let chat = Chat::new(
+            transport,
+            Prompt::default(),
+            ToolBox::new().add(Echo::default()),
+        );
+        let error = futures::executor::block_on(
+            chat.run((), beats(vec![user("search")])),
+        )
+        .unwrap_err();
+        assert!(matches!(error.kind, Stop::SchemaEnforcementFailed(_)));
+        assert_eq!(error.prompt.messages.len(), 1);
+        assert_eq!(error.prompt.messages[0].role, Role::User);
     }
 
     /// A refused continuation drops the whole turn — the paused turn it

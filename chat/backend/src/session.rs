@@ -310,6 +310,13 @@ impl Session {
                     .into(),
             ));
         }
+        if matches!(reply.disposition(), Disposition::Discard) {
+            return Ok(Reply::Dropped(
+                "Claude's reply never matched the required schema, so it \
+                 was discarded and your last message was removed."
+                    .into(),
+            ));
+        }
         // Every client call in the reply, whatever the stop reason says:
         // `tool_uses()` is empty unless it is `tool_use`, but a call left
         // in the transcript unanswered (a stop sequence inside a call, a
