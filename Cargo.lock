@@ -570,7 +570,7 @@ checksum = "d38f2da7a0a2c4ccf0065be06397cc26a81f4e528be095826eee9d4adbb8c60f"
 dependencies = [
  "byteorder",
  "fnv",
- "uuid 1.29.3",
+ "uuid",
 ]
 
 [[package]]
@@ -647,8 +647,7 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen 0.4.5",
  "thiserror 2.0.21",
- "uuid 0.8.2",
- "uuid 1.29.3",
+ "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-logger",
@@ -2957,7 +2956,7 @@ dependencies = [
  "tokio",
  "trybuild",
  "url",
- "uuid 1.29.3",
+ "uuid",
  "wiremock",
  "xml-rs",
  "zeroize",
@@ -5258,15 +5257,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "uuid"
-version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc5cf98d8186244414c848017f0e2676b3fcb46807f6668a97dfe67359a3c4b7"
-dependencies = [
- "getrandom 0.2.17",
-]
 
 [[package]]
 name = "uuid"
