@@ -65,6 +65,22 @@ record; this file aggregates them.
   handles the case. It classifies `StopReason::SchemaEnforcementFailed`: the
   output never matched the output format's or a strict tool's schema.
   Discard the whole response and run none of its tool calls.
+- **The client asks for API version `2026-10-21`** (it sent `2023-06-01`),
+  and **refuses to send `temperature`, `top_p` or `top_k`** on it. That
+  version removed the three: the API answers any of them, even at the
+  default value, with a 400 on every model (`temperature: Extra inputs are
+  not permitted`, captured 2026-12-22). A request that sets one, a message,
+  a stream or a batch, now fails before it is sent with the new
+  `client::Error::RemovedParameter`, naming the parameter and the version.
+  Nothing is stripped. Either unset the parameter, or keep it with
+  `Client::api_version(ApiVersion::V2023_06_01)`: for an older Claude model
+  that still takes it, or another server that speaks this API (blallama).
+  `Client::post` makes the check; `post_raw` does not. The version also
+  rejects a `document` block in an assistant message and a cited `text`
+  block in a user message, which the client leaves to the API's 400.
+- **`Client::ANTHROPIC_VERSION` is removed**: use `ApiVersion::LATEST`, or
+  the client's `api_version` field. The header is no longer a default
+  header of `Client::inner`; it is set on each request.
 - **`chat::Stop::Clipped`'s message no longer says `max_tokens`**; it prints
   the stop reason, since the context window clips a turn too.
 
@@ -79,6 +95,8 @@ record; this file aggregates them.
   `Model::supports_system_role` stays `false` for all of them: Anthropic
   documents mid-conversation system messages on each, but none has been
   verified live yet (Sonnet 5 taught us why that matters).
+- **`ApiVersion`** (`V2023_06_01`, `V2026_10_21`; `LATEST`),
+  `Client::api_version` and `version::RemovedParameter`. See Breaking.
 - **`StopReason::ModelContextWindowExceeded` and
   `StopReason::SchemaEnforcementFailed`.** Both are documented stop reasons
   that the closed enum did not know, so a response carrying either failed to

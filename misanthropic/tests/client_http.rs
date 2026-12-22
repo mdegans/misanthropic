@@ -81,7 +81,10 @@ async fn message_replays_captured_response() {
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .and(header("x-api-key", key().as_str()))
-        .and(header("anthropic-version", Client::ANTHROPIC_VERSION))
+        .and(header(
+            "anthropic-version",
+            misanthropic::ApiVersion::LATEST.as_str(),
+        ))
         .and(header("content-type", "application/json"))
         .and(body_partial_json(json!({ "stream": false })))
         .respond_with(ResponseTemplate::new(200).set_body_string(MESSAGE))
@@ -320,6 +323,55 @@ async fn transport_send_is_a_message() {
     let cached = Transport::send(&client, &cached).await.unwrap();
 
     assert_eq!(plain.id, cached.id);
+}
+
+/// Captured live 2026-12-22 (Haiku 4.5): API version 2026-10-21 answers
+/// `temperature`, even at 1.0, and `top_k` with a 400 ("temperature: Extra
+/// inputs are not permitted"). So the client refuses the request before
+/// sending it, a message, a stream or a batch, and says which parameter
+/// and which version. Nothing is stripped, and nothing reaches the server.
+#[tokio::test]
+async fn the_latest_version_refuses_sampling_parameters_unsent() {
+    let (server, client) = setup().await;
+    let refused = |error: Error, parameter: &str| {
+        let Error::RemovedParameter(removed) = &error else {
+            panic!("expected RemovedParameter, got {error:?}");
+        };
+        assert_eq!(removed.parameter, parameter);
+        assert_eq!(removed.version, misanthropic::ApiVersion::LATEST);
+        let said = error.to_string();
+        assert!(said.contains("2026-10-21"), "{said}");
+        assert!(said.contains("not sent"), "{said}");
+    };
+
+    let message = client.message(prompt().temperature(1.0)).await;
+    refused(message.unwrap_err(), "temperature");
+    let stream = client.stream(prompt().top_p(0.9)).await;
+    refused(stream.err().unwrap(), "top_p");
+    let k = std::num::NonZeroU16::new(40).unwrap();
+    let batch = client.batch([prompt(), prompt().top_k(k)]).await;
+    refused(batch.err().unwrap(), "top_k");
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// A client set to the older version sends that version's header, and the
+/// sampling parameters with it.
+#[tokio::test]
+async fn an_older_version_sends_sampling_parameters() {
+    let (server, client) = setup().await;
+    let client = client.api_version(misanthropic::ApiVersion::V2023_06_01);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(MESSAGE))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client.message(prompt().temperature(0.5)).await.unwrap();
+
+    assert_eq!(sent(&server, 0).await["temperature"], 0.5);
 }
 
 #[tokio::test]

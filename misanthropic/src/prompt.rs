@@ -1003,8 +1003,13 @@ impl Prompt {
     }
 
     /// Set the [`temperature`] — accepts a bare `f32` or [`None`] to use the
-    /// default. Anthropic has deprecated this knob upstream, but third-party
-    /// endpoints still honor it; it is omitted from the wire when unset.
+    /// default. Anthropic removed this knob in API version 2026-10-21, a
+    /// [`Client`]'s default, and such a client refuses to send it
+    /// ([`ApiVersion`]); other servers that speak this API still honor it.
+    /// It is omitted from the wire when unset.
+    ///
+    /// [`Client`]: crate::Client
+    /// [`ApiVersion`]: crate::ApiVersion
     ///
     /// [`temperature`]: Prompt::temperature
     pub fn temperature(mut self, temperature: impl Into<Option<f32>>) -> Self {
@@ -1244,8 +1249,8 @@ impl Prompt {
     // really wants this they can submit a PR.
 
     /// Set the top K tokens to consider for each token — accepts a bare
-    /// [`NonZeroU16`] or `None` for the default. Deprecated upstream like
-    /// [`temperature`], but kept for third-party endpoints.
+    /// [`NonZeroU16`] or `None` for the default. Removed upstream like
+    /// [`temperature`], but kept for other servers.
     ///
     /// [`temperature`]: Prompt::temperature
     pub fn top_k(mut self, top_k: impl Into<Option<NonZeroU16>>) -> Self {
@@ -1254,8 +1259,8 @@ impl Prompt {
     }
 
     /// Set the top P for nucleus sampling — accepts a bare `f32` or [`None`]
-    /// for the default. Deprecated upstream like [`temperature`], but kept
-    /// for third-party endpoints.
+    /// for the default. Removed upstream like [`temperature`], but kept
+    /// for other servers.
     ///
     /// [`temperature`]: Prompt::temperature
     pub fn top_p(mut self, top_p: impl Into<Option<f32>>) -> Self {

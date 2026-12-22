@@ -32,10 +32,13 @@ pub(super) fn target() -> Option<(String, String)> {
     Some((url, model))
 }
 
-/// A [`Client`] for the server at `url`, with a placeholder key.
+/// A [`Client`] for the server at `url`, with a placeholder key. On the
+/// 2023-06-01 API version: the scenarios pin sampling with `top_k`, which a
+/// client on the latest version refuses to send.
 pub(super) fn client(url: &str) -> Client {
     Client::new("x".repeat(108))
         .unwrap()
+        .api_version(crate::ApiVersion::V2023_06_01)
         .base_url(url)
         .expect("BLALLAMA_URL is a URL")
 }

@@ -55,6 +55,9 @@ pub use tool::Tool;
 pub mod response;
 pub use response::Response;
 
+pub mod version;
+pub use version::ApiVersion;
+
 pub mod transport;
 pub use transport::{Quirks, Transport};
 
