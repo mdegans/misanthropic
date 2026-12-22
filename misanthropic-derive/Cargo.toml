@@ -22,6 +22,6 @@ schema-order-check = []
 [dependencies]
 # `full` is required to parse `impl` blocks with function bodies (the `#[tool]`
 # attribute macro); the default `derive`-only feature set can't.
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
