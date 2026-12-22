@@ -73,6 +73,19 @@ record; this file aggregates them.
   documents mid-conversation system messages on each, but none has been
   verified live yet (Sonnet 5 taught us why that matters).
 
+### Security
+
+- **`Cargo.lock` updated** (the workspace's lockfile; a published crate
+  doesn't carry it). Clears RUSTSEC-2026-0382 (`rustls-webpki` 0.103.17),
+  RUSTSEC-2026-0381 (`webpki-roots` 1.0.12) and RUSTSEC-2026-0649, -0650 and
+  -0659 (`serde_json` 1.0.157). `cargo update` as a whole fails, because
+  every `memsecurity` 3.5.x is yanked, so every other package was updated by
+  name and `memsecurity` stays at its locked 3.5.2 (yanked; the optional
+  `memsecurity` feature's fate is the owner's call). Still reported by
+  `cargo audit`: `chrono`, `paste` and `proc-macro-error2` unmaintained;
+  RUSTSEC-2020-0140 against a crate named `model`, which matches the
+  workspace's own `chat/model` by name only.
+
 ## [1.0.0-alpha.27] — 2026-12-08
 
 ### Breaking
