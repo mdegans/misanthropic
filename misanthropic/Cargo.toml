@@ -163,7 +163,7 @@ langsan = { version = "0.0.15", features = [
     "enclosed-ideographic-supplement",
 ], optional = true }
 # For HTML escaping
-xml-rs = { version = "0.8", optional = true }
+xml-rs = { version = "1.0", optional = true }
 # For shuttle-runtime support
 shuttle-runtime = { version = "0.57", optional = true }
 # async/await
