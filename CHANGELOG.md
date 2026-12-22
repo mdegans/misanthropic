@@ -15,6 +15,8 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.28] — 2026-12-22
+
 ### Breaking
 
 - **Rendered output hides thinking by default (#171).** A new
