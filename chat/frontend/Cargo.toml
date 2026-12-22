@@ -21,7 +21,7 @@ misanthropic = { path = "../../misanthropic", default-features = false, features
     "dioxus",
     "html",
 ] }
-uuid = { version = "0.8", features = ["v4"], default-features = false }
+uuid = { version = "1", features = ["v4"], default-features = false }
 getrandom = { version = "0.2", features = ["js"], default-features = false }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
