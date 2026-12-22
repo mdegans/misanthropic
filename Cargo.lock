@@ -638,7 +638,7 @@ dependencies = [
  "dioxus",
  "eventsource-stream",
  "futures",
- "getrandom 0.2.17",
+ "getrandom 0.4.4",
  "js-sys",
  "log",
  "misanthropic",
