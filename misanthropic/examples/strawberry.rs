@@ -136,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // default display also renders markdown, but without system prompt and
         // tool use information.
         chat.push_message(message)?;
-        println!("{}", chat.markdown_verbose());
+        println!("{}", chat.markdown_verbose().unwrap());
     } else {
         // Just print the message content. The response `Message` contains the
         // `request::Message` with a `Role` and `Content`. The message can also

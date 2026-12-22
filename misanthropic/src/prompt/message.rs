@@ -3987,7 +3987,7 @@ pub(crate) mod tests {
             .with_id("tool_123")
             .into();
         assert_eq!(
-            tool_use.markdown_verbose().as_ref(),
+            tool_use.markdown_verbose().unwrap().as_ref(),
             "\n````json\n{\"type\":\"tool_use\",\"id\":\"tool_123\",\"name\":\"tool\",\"input\":{}}\n````"
         );
 
@@ -4033,7 +4033,7 @@ pub(crate) mod tests {
         // by default tool use is hidden
         let opts = crate::markdown::Options::default().with_tool_use();
 
-        let markdown = block.markdown_custom(opts);
+        let markdown = block.markdown_custom(opts).unwrap();
 
         assert_eq!(
             markdown.as_ref(),
@@ -4169,7 +4169,7 @@ pub(crate) mod tests {
 
         json_block.merge_deltas(json_deltas).unwrap();
         assert_eq!(
-            json_block.markdown_verbose().as_ref(),
+            json_block.markdown_verbose().unwrap().as_ref(),
             "\n````json\n{\"type\":\"tool_use\",\"id\":\"tool_123\",\"name\":\"tool\",\"input\":{\"k\":\"v\"}}\n````"
         );
 
@@ -4192,7 +4192,7 @@ pub(crate) mod tests {
             .with_tool_results();
 
         assert_eq!(
-            message.markdown_custom(opts).to_string(),
+            message.markdown_custom(opts).unwrap().to_string(),
             "### User\n\nHello, world!"
         );
 
@@ -4206,7 +4206,7 @@ pub(crate) mod tests {
         };
 
         assert_eq!(
-            message.markdown_custom(opts).to_string(),
+            message.markdown_custom(opts).unwrap().to_string(),
             "### Assistant\n\nHello, world!\n\nHow are you?"
         );
 
@@ -4216,7 +4216,7 @@ pub(crate) mod tests {
                 .into();
 
         assert_eq!(
-            message.markdown_custom(opts).to_string(),
+            message.markdown_custom(opts).unwrap().to_string(),
             "### Tool\n\n````json\n{\"type\":\"tool_result\",\"tool_use_id\":\"tool_123\",\"content\":[{\"type\":\"text\",\"text\":\"Hello, world!\"}],\"is_error\":false}\n````"
         );
 
@@ -4227,7 +4227,7 @@ pub(crate) mod tests {
                 .into();
 
         assert_eq!(
-            message.markdown_custom(opts).to_string(),
+            message.markdown_custom(opts).unwrap().to_string(),
             "### Error\n\n````json\n{\"type\":\"tool_result\",\"tool_use_id\":\"tool_123\",\"content\":[{\"type\":\"text\",\"text\":\"Hello, world!\"}],\"is_error\":true}\n````"
         );
     }

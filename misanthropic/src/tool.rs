@@ -3139,7 +3139,7 @@ mod tests {
         )
         .with_id("test_id");
 
-        let markdown = use_.markdown_verbose();
+        let markdown = use_.markdown_verbose().unwrap();
 
         assert_eq!(
             markdown.as_ref(),

@@ -3849,7 +3849,7 @@ mod tests {
             ])
             .unwrap();
 
-        let markdown: Markdown = request.markdown_verbose();
+        let markdown: Markdown = request.markdown_verbose().unwrap();
 
         // OpenAI format. Anthropic doesn't have a "system" or "tool" role but
         // we generate markdown like this because it's easier to read. The user

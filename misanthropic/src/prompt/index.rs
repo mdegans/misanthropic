@@ -390,7 +390,7 @@ mod test {
 
             // Tool definitions render only when tool use is shown.
             let md = |index: Index, options: Options| {
-                prompt.get(index).unwrap().markdown_custom(options)
+                prompt.get(index).unwrap().markdown_custom(options).unwrap()
             };
             assert!(md(sys1.into(), Options::default()).contains("sys1"));
             assert!(md(custom.into(), Options::default()).is_empty());

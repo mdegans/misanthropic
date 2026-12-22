@@ -248,7 +248,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let message = client.message(&chat).await?;
 
         if args.verbose {
-            println!("Assistant reply:\n\n{}", message.markdown_verbose());
+            println!(
+                "Assistant reply:\n\n{}",
+                message.markdown_verbose().unwrap()
+            );
         }
 
         // Every call in the turn; empty unless it stopped for `tool_use`.
@@ -297,9 +300,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         if args.verbose {
-            chat.markdown_verbose().to_string()
+            chat.markdown_verbose().unwrap().to_string()
         } else {
-            chat.markdown().to_string()
+            chat.markdown().unwrap().to_string()
         }
     );
 

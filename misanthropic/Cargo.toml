@@ -63,10 +63,10 @@ serde_json = "1"
 # I like this for errors.
 thiserror = "2"
 # markdown support
-pulldown-cmark = { version = "0.12", optional = true, features = ["serde"] }
+pulldown-cmark = { version = "0.13", optional = true, features = ["serde"] }
 # Html rendering of markdown. `dioxus` feature is better for this, but it is
 # available for those who want it.
-pulldown-cmark-to-cmark = { version = "19", optional = true }
+pulldown-cmark-to-cmark = { version = "22", optional = true }
 # To enforce certain guarantees at compile time.
 static_assertions = "1"
 # For output sanitization. Currently this is not supported for `Block::thought`
