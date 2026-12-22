@@ -33,7 +33,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors"] }
 log = { version = "0.4", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
-sha2 = "0.10"
+sha2 = "0.11"
 time = { version = "0.3", default-features = false, features = ["std"] }
 
 # This is the model crate, which is shared between the frontend and backend.
