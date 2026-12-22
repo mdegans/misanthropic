@@ -422,6 +422,19 @@ pub fn contains_ref(schema: &serde_json::Value) -> bool {
 /// * Removes string constraints: `minLength`, `maxLength`.
 /// * Removes array constraints other than `minItems: 0 | 1`: `maxItems`,
 ///   `uniqueItems`, and `minItems` when it is outside `{0, 1}`.
+/// * Removes keywords that are not JSON Schema, which models later than
+///   Claude 5.5 answer with a 400 naming the keyword ([later models]):
+///   OpenAPI's `example` and any `x-` extension (`x-order`, …). They are
+///   annotations, so nothing the schema requires is lost.
+/// * Rewrites OpenAPI's `nullable: true` as JSON Schema, keeping its
+///   meaning: `"null"` joins the `type`, or, where the schema has `enum`,
+///   `const` or `allOf` or no `type`, the schema becomes one branch of an
+///   `anyOf` beside `{"type": "null"}`. `nullable: false` is removed.
+///
+/// Only keywords are touched. A property that happens to be *named*
+/// `minimum`, `example` or `nullable` is a property, and the values of
+/// `default`, `const`, `enum` and `examples` are data: both are left as
+/// they are.
 ///
 /// Leaves supported keywords (`required`, `properties`, `items`, `enum`,
 /// `const`, `anyOf`, `allOf`, `$ref`, `$defs`, `description`, `title`,
@@ -438,6 +451,7 @@ pub fn contains_ref(schema: &serde_json::Value) -> bool {
 ///
 /// [`schemars`]: https://docs.rs/schemars
 /// [Anthropic's limits]: <https://docs.anthropic.com/en/docs/build-with-claude/structured-outputs#json-schema-limitations>
+/// [later models]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models>
 pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
     /// Keywords Anthropic rejects on any subschema.
     const UNSUPPORTED: &[&str] = &[
@@ -450,7 +464,15 @@ pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
         "maxLength",
         "maxItems",
         "uniqueItems",
+        // Not JSON Schema (OpenAPI): a 400 on models later than Claude 5.5.
+        "example",
     ];
+    /// Keywords whose value maps *names* to subschemas. The names are not
+    /// keywords: a property called `minimum` must survive.
+    const NAMED_SUBSCHEMAS: &[&str] =
+        &["properties", "patternProperties", "$defs", "definitions"];
+    /// Keywords whose value is data, not a schema.
+    const DATA: &[&str] = &["default", "const", "enum", "examples"];
 
     match value {
         serde_json::Value::Object(map) => {
@@ -464,6 +486,10 @@ pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
                 || map.contains_key("properties");
             let has_additional = map.contains_key("additionalProperties");
             let has_any_of = map.contains_key("anyOf");
+            let nullable = map
+                .get("nullable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
 
             // Rebuilt rather than mutated in place, to preserve key order.
             // `serde_json::Map::remove` is `swap_remove` under the
@@ -479,6 +505,10 @@ pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
             for (key, value) in std::mem::take(map) {
                 match key.as_str() {
                     k if UNSUPPORTED.contains(&k) => {}
+                    // OpenAPI's `nullable` is rewritten below; `x-`
+                    // extensions are annotations.
+                    "nullable" => {}
+                    k if k.starts_with("x-") => {}
                     // `minItems` is only supported for values 0 or 1; drop
                     // it otherwise.
                     "minItems" if value.as_u64().is_some_and(|n| n > 1) => {}
@@ -503,8 +533,49 @@ pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
                     serde_json::Value::Bool(false),
                 );
             }
-            for v in out.values_mut() {
-                sanitize_for_anthropic(v);
+            for (key, value) in out.iter_mut() {
+                match (key.as_str(), value) {
+                    (k, _) if DATA.contains(&k) => {}
+                    (k, serde_json::Value::Object(named))
+                        if NAMED_SUBSCHEMAS.contains(&k) =>
+                    {
+                        named.values_mut().for_each(sanitize_for_anthropic);
+                    }
+                    (_, value) => sanitize_for_anthropic(value),
+                }
+            }
+            if nullable {
+                let null = || serde_json::Value::from("null");
+                let wrap = ["enum", "const", "allOf"]
+                    .iter()
+                    .any(|keyword| out.contains_key(*keyword));
+                match out.get_mut("type") {
+                    Some(serde_json::Value::String(kind)) if !wrap => {
+                        if kind != "null" {
+                            let kind = std::mem::take(kind);
+                            out["type"] = vec![kind.into(), null()].into();
+                        }
+                    }
+                    Some(serde_json::Value::Array(kinds)) if !wrap => {
+                        if !kinds.contains(&null()) {
+                            kinds.push(null());
+                        }
+                    }
+                    _ => {
+                        let mut either = serde_json::Map::new();
+                        let mut none = serde_json::Map::new();
+                        none.insert("type".to_owned(), null());
+                        either.insert(
+                            "anyOf".to_owned(),
+                            vec![
+                                serde_json::Value::Object(out),
+                                serde_json::Value::Object(none),
+                            ]
+                            .into(),
+                        );
+                        out = either;
+                    }
+                }
             }
             *map = out;
         }
@@ -821,6 +892,99 @@ mod tests {
             &serde_json::json!([{"type": "string"}]),
         );
         assert!(schema.get("oneOf").is_none());
+    }
+
+    /// A keyword is stripped; a property with a keyword's name is not, and
+    /// neither is data under `default`, `const`, `enum` or `examples`.
+    /// Before 2026-12-22 the walk made no difference: a field named
+    /// `minimum` vanished from `properties` while staying in `required`.
+    #[test]
+    fn sanitize_strips_keywords_not_property_names_or_data() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "minimum": {"type": "integer", "minimum": 1},
+                "maxItems": {"type": "integer"},
+                "example": {"type": "string", "example": "x"},
+                "nullable": {"type": "boolean"},
+                "x-ray": {"type": "string", "x-order": 2},
+                "range": {
+                    "type": "object",
+                    "properties": {"maximum": {"type": "number"}},
+                    "default": {"maximum": 3, "x-keep": true}
+                }
+            },
+            "required": ["minimum", "maxItems", "example", "nullable"],
+            "$defs": {"uniqueItems": {"type": "string", "maxLength": 4}},
+            "examples": [{"minimum": 1, "example": "kept"}],
+            "x-order": 1
+        });
+        sanitize_for_anthropic(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "minimum": {"type": "integer"},
+                    "maxItems": {"type": "integer"},
+                    "example": {"type": "string"},
+                    "nullable": {"type": "boolean"},
+                    "x-ray": {"type": "string"},
+                    "range": {
+                        "type": "object",
+                        "properties": {"maximum": {"type": "number"}},
+                        "default": {"maximum": 3, "x-keep": true},
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["minimum", "maxItems", "example", "nullable"],
+                "$defs": {"uniqueItems": {"type": "string"}},
+                "examples": [{"minimum": 1, "example": "kept"}],
+                "additionalProperties": false
+            })
+        );
+    }
+
+    /// OpenAPI's `nullable: true` keeps its meaning as JSON Schema, the
+    /// way Anthropic's "Structured outputs on later models" page says to
+    /// write it (read 2026-12-22).
+    #[test]
+    fn sanitize_rewrites_nullable() {
+        let rewritten = |mut schema: serde_json::Value| {
+            sanitize_for_anthropic(&mut schema);
+            let again = {
+                let mut again = schema.clone();
+                sanitize_for_anthropic(&mut again);
+                again
+            };
+            assert_eq!(schema, again, "not idempotent");
+            schema
+        };
+        assert_eq!(
+            rewritten(json!({"type": "string", "nullable": true})),
+            json!({"type": ["string", "null"]})
+        );
+        assert_eq!(
+            rewritten(json!({"type": ["string", "null"], "nullable": true})),
+            json!({"type": ["string", "null"]})
+        );
+        assert_eq!(
+            rewritten(json!({"type": "string", "nullable": false})),
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            rewritten(json!({
+                "type": "string", "enum": ["a", "b"], "nullable": true
+            })),
+            json!({"anyOf": [
+                {"type": "string", "enum": ["a", "b"]},
+                {"type": "null"}
+            ]})
+        );
+        assert_eq!(
+            rewritten(json!({"$ref": "#/$defs/A", "nullable": true})),
+            json!({"anyOf": [{"$ref": "#/$defs/A"}, {"type": "null"}]})
+        );
     }
 
     #[test]
