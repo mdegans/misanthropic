@@ -8,9 +8,9 @@
 //! [`CachedPrompt`]: crate::CachedPrompt
 use std::{collections::HashMap, num::NonZeroU16, str::FromStr};
 
-use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde::{Deserialize, Serialize, ser::SerializeSeq};
+use std::time::SystemTime;
 
 use crate::{client, response};
 
@@ -280,36 +280,43 @@ pub struct Meta {
     /// Statistics for the batch (`request_counts`).
     #[serde(rename = "request_counts")]
     pub stats: Stats,
-    /// Time the batch was created.
+    /// Time the batch was created. An RFC 3339 string on the wire, like
+    /// the other times here; `chrono`, `time` and `jiff` convert from a
+    /// [`SystemTime`].
     #[cfg_attr(
         feature = "json-schema",
         schemars(with = "crate::json_schema::DateTime")
     )]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: SystemTime,
     /// Time the batch expires.
     #[cfg_attr(
         feature = "json-schema",
         schemars(with = "crate::json_schema::DateTime")
     )]
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub expires_at: SystemTime,
     /// Time the batch ended.
     #[cfg_attr(
         feature = "json-schema",
         schemars(with = "Option<crate::json_schema::DateTime>")
     )]
-    pub ended_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub ended_at: Option<SystemTime>,
     /// Time the batch was canceled.
     #[cfg_attr(
         feature = "json-schema",
         schemars(with = "Option<crate::json_schema::DateTime>")
     )]
-    pub cancel_initiated_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub cancel_initiated_at: Option<SystemTime>,
     /// Time the batch was archived.
     #[cfg_attr(
         feature = "json-schema",
         schemars(with = "Option<crate::json_schema::DateTime>")
     )]
-    pub archived_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub archived_at: Option<SystemTime>,
     /// Results URL. Available after processing ends. A `.jsonl` file with
     /// responses.
     #[cfg_attr(
@@ -1204,11 +1211,11 @@ mod tests {
             id: PENDING_ID.into(),
             status: Status::InProgress,
             stats: PENDING_STATS,
-            created_at: Utc::now(),
-            expires_at: Utc::now(),
-            ended_at: Some(Utc::now()),
-            cancel_initiated_at: Some(Utc::now()),
-            archived_at: Some(Utc::now()),
+            created_at: SystemTime::now(),
+            expires_at: SystemTime::now(),
+            ended_at: Some(SystemTime::now()),
+            cancel_initiated_at: Some(SystemTime::now()),
+            archived_at: Some(SystemTime::now()),
             results_url: Some(Url::parse(PENDING_RESULTS_URL).unwrap()),
         };
 
@@ -1263,8 +1270,8 @@ mod tests {
                     id: PENDING_ID.into(),
                     status: Status::Ended,
                     stats: PENDING_STATS,
-                    created_at: Utc::now(),
-                    expires_at: Utc::now(),
+                    created_at: SystemTime::now(),
+                    expires_at: SystemTime::now(),
                     ended_at: None,
                     cancel_initiated_at: None,
                     archived_at: None,

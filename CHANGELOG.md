@@ -92,6 +92,17 @@ record; this file aggregates them.
 - **`Client::ANTHROPIC_VERSION` is removed**: use `ApiVersion::LATEST`, or
   the client's `api_version` field. The header is no longer a default
   header of `Client::inner`; it is set on each request.
+- **Timestamps in the public types are `std::time::SystemTime`, not
+  `chrono::DateTime<Utc>`**: `ModelInfo::created_at`, and the batch
+  metadata's `created_at`, `expires_at`, `ended_at`, `cancel_initiated_at`
+  and `archived_at`. `chrono` is flagged unmaintained (RUSTSEC-2026-0543),
+  and 1.0 should not freeze any date crate into the API. `chrono` and
+  `time` convert with `From`/`Into` (`DateTime::<Utc>::from(info.created_at)`,
+  `created_at: when.into()`), `jiff` with `TryFrom`. The wire is unchanged:
+  RFC 3339 strings, parsed and written by a private module on the `time`
+  crate. A timestamp the platform's `SystemTime` cannot hold is a
+  deserialization error. `chrono` is no longer a dependency of the crate,
+  except through the `shuttle` feature.
 - **The `memsecurity` feature is removed**, with `key::encrypted` and the
   `exports::memsecurity` re-export. It could no longer be built without an
   old lockfile: every `memsecurity` 3.x release is yanked on crates.io. It

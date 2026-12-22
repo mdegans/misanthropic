@@ -119,7 +119,16 @@ impl Dump {
                 .unwrap_or_else(|| "chat".into());
             PathBuf::from(stem)
         });
-        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        let now = time::OffsetDateTime::now_utc();
+        let stamp = format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            now.year(),
+            u8::from(now.month()),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        );
         let mut name = base.into_os_string();
         name.push(format!(".{stamp}.json"));
         Some(name.into())

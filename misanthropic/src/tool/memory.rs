@@ -654,10 +654,8 @@ fn human_size(bytes: u64) -> String {
 /// An RFC3339 modified time for `meta`, if the platform reports one.
 #[cfg(feature = "memory-fs")]
 fn modified_rfc3339(meta: &std::fs::Metadata) -> Option<String> {
-    meta.modified().ok().map(|t| {
-        chrono::DateTime::<chrono::Utc>::from(t)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    })
+    let modified = meta.modified().ok()?;
+    crate::timestamp::format_seconds(modified).ok()
 }
 
 /// The JSON directory listing a memory `view` of a directory returns.
