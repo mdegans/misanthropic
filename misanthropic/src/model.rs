@@ -420,6 +420,13 @@ impl Model {
         // the preceding user message instead. There is no wire signal to
         // detect that, so this gate is the only thing standing between a
         // caller and an instruction that vanishes.
+        //
+        // Fable/Mythos 5.2, Opus 5.5/5.6, Sonnet 5.5 and Haiku 5.5 are
+        // listed as supported by Anthropic's docs
+        // (build-with-claude/mid-conversation-system-messages, 2026-12-22)
+        // but not yet verified live, so they stay out until probed: a false
+        // `true` loses an instruction silently, a false `false` only seats
+        // it as a user turn.
         matches!(
             self,
             Model::Anthropic(Id::Opus48 | Id::Opus5 | Id::Fable5 | Id::Mythos5)
@@ -651,6 +658,35 @@ pub enum Id {
     /// only to approved organizations (account-gated). 1M context default.
     #[serde(rename = "claude-mythos-5")]
     Mythos5,
+    /// Opus 5.5. 1M context, up to 128k output tokens. Mid-conversation
+    /// system messages: documented, not yet verified live (see
+    /// [`Model::supports_system_role`]).
+    #[serde(rename = "claude-opus-5-5")]
+    Opus55,
+    /// Sonnet 5.5. 1M context, up to 128k output tokens. Mid-conversation
+    /// system messages: documented, not yet verified live (see
+    /// [`Model::supports_system_role`]).
+    #[serde(rename = "claude-sonnet-5-5")]
+    Sonnet55,
+    /// Haiku 5.5. 1M context, up to 128k output tokens. Mid-conversation
+    /// system messages: documented, not yet verified live (see
+    /// [`Model::supports_system_role`]).
+    #[serde(rename = "claude-haiku-5-5")]
+    Haiku55,
+    /// Fable 5.2. 1M context, up to 128k output tokens. Mid-conversation
+    /// system messages: documented, not yet verified live (see
+    /// [`Model::supports_system_role`]).
+    #[serde(rename = "claude-fable-5-2")]
+    Fable52,
+    /// Mythos 5.2 — Fable 5.2 for organizations verified through
+    /// Anthropic's verification programs (account-gated). 1M context.
+    #[serde(rename = "claude-mythos-5-2")]
+    Mythos52,
+    /// Opus 5.6. 1M context, up to 128k output tokens. Mid-conversation
+    /// system messages: documented, not yet verified live (see
+    /// [`Model::supports_system_role`]).
+    #[serde(rename = "claude-opus-5-6")]
+    Opus56,
 }
 
 impl Id {
@@ -689,6 +725,12 @@ impl Id {
             Id::Opus5 => "claude-opus-5",
             Id::Fable5 => "claude-fable-5",
             Id::Mythos5 => "claude-mythos-5",
+            Id::Opus55 => "claude-opus-5-5",
+            Id::Sonnet55 => "claude-sonnet-5-5",
+            Id::Haiku55 => "claude-haiku-5-5",
+            Id::Fable52 => "claude-fable-5-2",
+            Id::Mythos52 => "claude-mythos-5-2",
+            Id::Opus56 => "claude-opus-5-6",
         }
     }
 }
@@ -999,6 +1041,9 @@ mod tests {
         assert_eq!(Id::Sonnet5.name(), "claude-sonnet-5");
         assert_eq!(Id::Opus5.name(), "claude-opus-5");
         assert_eq!(Id::Fable5.name(), "claude-fable-5");
+        assert_eq!(Id::Fable52.name(), "claude-fable-5-2");
+        assert_eq!(Id::Opus56.name(), "claude-opus-5-6");
+        assert_eq!(Id::Haiku55.name(), "claude-haiku-5-5");
 
         // `Model::name` delegates to `Id::name` for known models.
         assert_eq!(Model::Anthropic(Id::Opus48).name(), Id::Opus48.name());
@@ -1101,7 +1146,7 @@ mod tests {
             Id::Sonnet37,
             Id::Sonnet37_20250219,
         ];
-        const GATED: &[Id] = &[Id::Mythos5];
+        const GATED: &[Id] = &[Id::Mythos5, Id::Mythos52];
 
         let key = load_api_key().expect("API key not found");
         let client = Client::new(key).unwrap();
