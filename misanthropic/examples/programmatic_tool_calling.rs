@@ -92,8 +92,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let answer = loop {
         let response = client.message(&prompt).await?;
 
-        if let Some(container) = &response.container {
-            prompt.container = Some(container.id.clone());
+        if let Some(container) = response.container.as_deref() {
+            prompt.container = Some(container.into());
         }
 
         if !matches!(response.stop_reason, Some(StopReason::ToolUse)) {

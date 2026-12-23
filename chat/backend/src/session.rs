@@ -317,6 +317,13 @@ impl Session {
                     .into(),
             ));
         }
+        if let Some(StopReason::Other(reason)) = &reply.stop_reason {
+            return Ok(Reply::Dropped(format!(
+                "Claude stopped for a reason this app doesn't know \
+                 ({reason}), so the reply was discarded and your last \
+                 message was removed."
+            )));
+        }
         // Every client call in the reply, whatever the stop reason says:
         // `tool_uses()` is empty unless it is `tool_use`, but a call left
         // in the transcript unanswered (a stop sequence inside a call, a
@@ -419,7 +426,9 @@ impl Session {
         let shown = |block: &&Block| match block {
             Block::Text { .. }
             | Block::Image { .. }
-            | Block::Document { .. } => true,
+            | Block::Document { .. }
+            | Block::SearchResult { .. }
+            | Block::ContainerUpload { .. } => true,
             Block::Thought { .. } | Block::RedactedThought { .. } => {
                 display.thinking
             }
@@ -593,12 +602,7 @@ pub(crate) mod tests {
     /// [`transcript`] with a web_search tool beside its own: the sample a
     /// person can `--load` to try the chat without an agent's dump.
     pub(crate) fn sample() -> Prompt {
-        transcript().add_tool(tool::ServerMethodDef::web_search(
-            tool::WebSearch {
-                max_uses: Some(2),
-                ..Default::default()
-            },
-        ))
+        transcript().add_tool(tool::WebSearch::default().max_uses(2))
     }
 
     /// `data/sample_transcript.json` is [`sample`], saved as Save and the

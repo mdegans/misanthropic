@@ -123,10 +123,12 @@ mod tests {
     use crate::{
         Prompt,
         prompt::{
-            CachedPrompt, Citation, Effort, OutputConfig, Thinking,
+            CachedPrompt, Citation, Container, Diagnostics, Effort,
+            OutputConfig, Skill, Speed, Thinking,
             message::{
-                Block, CacheControl, CitationsConfig, Content, ContentText,
-                DocumentSource, Image, MediaType, Message, Role, UserMessage,
+                Block, CacheControl, CitationsConfig, Content, DocumentChunk,
+                DocumentSource, Image, MediaType, Message, Role, SearchResult,
+                UserMessage,
             },
         },
         response, tool,
@@ -454,7 +456,7 @@ mod tests {
 
     /// The `Ok` events of every wrapped SSE fixture (`*.sse.stream.jsonl`).
     fn stream_events() -> Vec<(String, Value)> {
-        ["", "server_tools", "incremental"]
+        ["", "server_tools", "incremental", "fields"]
             .into_iter()
             .flat_map(|dir| {
                 let dir_path = Path::new(DATA).join(dir);
@@ -504,7 +506,9 @@ mod tests {
     #[test]
     fn captured_responses_match_message_schema() {
         let mut responses = fixtures("stop", |n| n.ends_with(".response.json"));
-        responses.extend(fixtures("", |n| n.ends_with(".response.json")));
+        for dir in ["", "files", "citations"] {
+            responses.extend(fixtures(dir, |n| n.ends_with(".response.json")));
+        }
         assert!(responses.len() >= 4);
         for (name, raw) in responses {
             assert_wire_valid::<response::Message>(&raw, &name);
@@ -572,6 +576,7 @@ mod tests {
                         cited_text: "The grass is green.".into(),
                         document_index: 0,
                         document_title: Some("Facts".into()),
+                        file_id: Some("file_123".into()),
                         start_char_index: 0,
                         end_char_index: 19,
                     },
@@ -579,9 +584,19 @@ mod tests {
                         cited_text: "Water.".into(),
                         document_index: 1,
                         document_title: None,
+                        file_id: None,
                         start_page_number: 2,
                         end_page_number: 3,
                     },
+                    Citation::SearchResultLocation {
+                        cited_text: "A chunk.".into(),
+                        source: "kb://1".into(),
+                        title: None,
+                        search_result_index: 0,
+                        start_block_index: 0,
+                        end_block_index: 1,
+                    },
+                    Citation::Other(json!({"type": "future_location"})),
                 ]),
                 cache_control: Some(CacheControl::one_hour()),
             },
@@ -604,9 +619,10 @@ mod tests {
                 "JVBERi0=",
             )),
             Block::Document {
-                source: DocumentSource::from_content(vec![ContentText {
-                    text: "A chunk.".into(),
-                }]),
+                source: DocumentSource::from_content([
+                    DocumentChunk::from("A chunk."),
+                    Image::from_url("https://example.com/cat.webp").into(),
+                ]),
                 title: Some("Chunks".into()),
                 context: Some("Context.".into()),
                 citations: Some(CitationsConfig { enabled: false }),
@@ -617,6 +633,11 @@ mod tests {
                 "https://example.com/a.pdf",
             )),
             Block::document(DocumentSource::from_file_id("file_123")),
+            Image::from_file_id("file_123").into(),
+            Block::container_upload("file_123"),
+            SearchResult::new("kb://1", "Facts", ["A chunk."])
+                .with_citations()
+                .into(),
             Block::ToolUse {
                 call: tool::Use::new("lookup", json!({"q": "rust"}))
                     .with_id("toolu_1")
@@ -680,27 +701,27 @@ mod tests {
         let mut prompt = Prompt::default()
             .system("Be brief.")
             .add_tool(lookup)
-            .add_tool(tool::ServerMethodDef::web_search(tool::WebSearch {
-                max_uses: Some(2),
-                user_location: Some(tool::UserLocation {
-                    city: Some("Lisbon".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }))
-            .add_tool(tool::ServerMethodDef::web_fetch(Default::default()))
-            .add_tool(tool::ServerMethodDef::web_fetch(tool::WebFetch {
-                url_sources: Some(tool::UrlSources {
-                    user_input: Some(tool::UserInputSource::None),
-                    client_tool_results: Some(tool::ToolResultSource::except(
-                        ["lookup"],
-                    )),
-                    server_tool_results: Some(tool::ToolResultSource::only([
-                        tool::ServerToolName::WebSearch,
-                    ])),
-                }),
-                ..Default::default()
-            }))
+            .add_tool(
+                tool::WebSearch::latest()
+                    .max_uses(2)
+                    .user_location(tool::UserLocation::default().city("Lisbon"))
+                    .response_inclusion(tool::ResponseInclusion::Excluded)
+                    .allowed_callers([tool::AllowedCaller::direct()])
+                    .cache(),
+            )
+            .add_tool(tool::WebFetch::default())
+            .add_tool(
+                tool::WebFetch::latest().use_cache(false).url_sources(
+                    tool::UrlSources::default()
+                        .user_input(tool::UserInputSource::None)
+                        .client_tool_results(tool::ToolResultSource::except([
+                            "lookup",
+                        ]))
+                        .server_tool_results(tool::ToolResultSource::only([
+                            tool::ServerToolName::WebSearch,
+                        ])),
+                ),
+            )
             .add_tool(tool::ServerMethodDef::tool_search_regex())
             .add_tool(tool::ServerMethodDef::tool_search_bm25())
             .add_tool(tool::ServerMethodDef::code_execution())
@@ -715,6 +736,11 @@ mod tests {
         prompt.messages = vec![(Role::User, Content(sample_blocks())).into()];
         prompt.stop_sequences = Some(vec!["STOP".into()]);
         prompt.temperature = Some(0.5);
+        prompt.container = Some(
+            Container::new("container_1").add_skill(Skill::anthropic("xlsx")),
+        );
+        prompt.speed = Some(Speed::Fast);
+        prompt.diagnostics = Some(Diagnostics::default());
         prompt.top_k = Some(5.try_into().unwrap());
         prompt.metadata.insert("user_id".into(), "u1".into());
 
@@ -788,6 +814,16 @@ mod tests {
         let models = json!({"data": [info], "has_more": false});
         assert_wire_valid::<Models>(&models, "models");
 
+        // As captured, and with the nulls the docs allow for a capability.
+        let mut captured: Value = serde_json::from_str(include_str!(
+            "../test/data/models/list.response.json"
+        ))
+        .unwrap();
+        assert_wire_valid::<Models>(&captured, "captured models");
+        captured["data"][0]["line"] = "a_future_line".into();
+        captured["data"][0]["capabilities"]["effort"]["max"] = Value::Null;
+        assert_wire_valid::<Models>(&captured, "future and null");
+
         let mut bad = models;
         bad["data"][0]["capabilities"]["effort"]["high"] = true.into();
         assert_invalid(&deserialize_schema::<Models>(), &bad, "bare bool");
@@ -807,7 +843,7 @@ mod tests {
     #[cfg(feature = "batch")]
     #[test]
     fn batch_request_and_meta_match_schemas() {
-        use crate::batch::{Meta, Prompts};
+        use crate::batch::{Batches, Deleted, Meta, Prompts};
 
         let prompts: Prompts<Prompt> =
             [Prompt::default().add_message((Role::User, "Hi.")).unwrap()]
@@ -837,6 +873,29 @@ mod tests {
             "results_url": "https://api.anthropic.com/v1/messages/batches/msgbatch_01/results",
         });
         assert_wire_valid::<Meta>(&meta, "batch meta");
+
+        let mut future = meta;
+        future["processing_status"] = "a_future_status".into();
+        let batches = json!({"data": [future], "has_more": false});
+        assert_wire_valid::<Batches>(&batches, "batches");
+        let deleted: Value = serde_json::from_str(include_str!(
+            "../test/data/batches/delete.response.json"
+        ))
+        .unwrap();
+        assert_wire_valid::<Deleted>(&deleted, "batch deleted");
+    }
+
+    #[test]
+    fn files_match_schemas() {
+        use crate::files::{Deleted, File, Page};
+
+        let wire = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+        let file = wire(include_str!("../test/data/files/uploaded.json"));
+        assert_wire_valid::<File>(&file, "file");
+        let list = wire(include_str!("../test/data/files/list.json"));
+        assert_wire_valid::<Page>(&list, "file list");
+        let deleted = wire(include_str!("../test/data/files/deleted.json"));
+        assert_wire_valid::<Deleted>(&deleted, "file deleted");
     }
 
     #[test]

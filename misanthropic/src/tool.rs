@@ -191,8 +191,9 @@ impl Choice {
 /// **client-executed**: the API defines it but the model emits an ordinary
 /// [`Use`] you run yourself, exactly like a custom tool.
 ///
-/// Each variant's wire `type` is **versioned** (e.g. `web_search_20250305`);
-/// new versions become new variants.
+/// The wire `type` is **versioned** (e.g. `web_search_20250305`). Tools with
+/// several current versions carry theirs in the config (e.g.
+/// [`WebSearchVersion`]); the rest have one per variant.
 ///
 /// [`Prompt::add_tool`]: crate::Prompt::add_tool
 /// [`Into<MethodDef>`]: MethodDef
@@ -205,26 +206,6 @@ impl Choice {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum ServerMethodDef {
-    /// Anthropic's web search tool (`web_search_20250305`). The model issues
-    /// queries and receives results it can cite via
-    /// [`Citation::WebSearchResultLocation`].
-    ///
-    /// [`Citation::WebSearchResultLocation`]: crate::prompt::Citation::WebSearchResultLocation
-    #[serde(rename = "web_search_20250305")]
-    WebSearch(WebSearch),
-    /// Anthropic's web fetch tool (`web_fetch_20250910`). The model retrieves
-    /// the full text (or, for PDFs, the base64 bytes) of a URL that already
-    /// appeared in the conversation and, when [`citations`] is enabled, cites
-    /// passages on its response [`Text`] blocks via the document
-    /// [`Citation`] locations. The result arrives as a
-    /// [`Block::WebFetchToolResult`].
-    ///
-    /// [`citations`]: WebFetch::citations
-    /// [`Citation`]: crate::prompt::Citation
-    /// [`Text`]: crate::prompt::message::Block::Text
-    /// [`Block::WebFetchToolResult`]: crate::prompt::message::Block::WebFetchToolResult
-    #[serde(rename = "web_fetch_20250910")]
-    WebFetch(WebFetch),
     /// The [tool-search tool], regex variant (`tool_search_tool_regex_20251119`).
     /// The model writes Python-`re`-style patterns to discover tools marked
     /// [`defer_loading`](CustomMethodDef::defer_loading); the matching definitions are
@@ -243,20 +224,6 @@ pub enum ServerMethodDef {
     /// [`tool_search_bm25`]: ServerMethodDef::tool_search_bm25
     #[serde(rename = "tool_search_tool_bm25_20251119")]
     ToolSearchBm25(ToolSearch<ToolSearchBm25Name>),
-    /// Anthropic's [code execution] tool (`code_execution_20260120`). The model
-    /// writes Python and runs it in a sandboxed container; the run's output
-    /// arrives as a [`Block::CodeExecutionToolResult`]. Enabling it also unlocks
-    /// [programmatic tool calling]: any custom [`CustomMethodDef`] whose
-    /// [`allowed_callers`](CustomMethodDef::allowed_callers) includes
-    /// [`code_execution_20260120`] may be invoked from that code, pausing the
-    /// turn with a `tool_use` you fulfill normally.
-    ///
-    /// [code execution]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool>
-    /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
-    /// [`Block::CodeExecutionToolResult`]: crate::prompt::message::Block::CodeExecutionToolResult
-    /// [`code_execution_20260120`]: AllowedCaller::code_execution_20260120
-    #[serde(rename = "code_execution_20260120")]
-    CodeExecution(CodeExecution),
     /// Anthropic's [memory tool] (`memory_20250818`) — a *client-side*
     /// predefined tool. The API defines it but does **not** run it: the model
     /// emits an ordinary [`Use`] (`name: "memory"`) whose input is a
@@ -300,19 +267,51 @@ pub enum ServerMethodDef {
     #[cfg(feature = "bash")]
     #[serde(rename = "bash_20250124")]
     Bash(Bash),
+    // The configs below carry their own versioned `type`. Serde wants untagged
+    // variants last.
+    /// Anthropic's [web search tool] (`web_search_*`, see
+    /// [`WebSearchVersion`]). The model issues queries and receives results it
+    /// can cite via [`Citation::WebSearchResultLocation`].
+    ///
+    /// [web search tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool>
+    /// [`Citation::WebSearchResultLocation`]: crate::prompt::Citation::WebSearchResultLocation
+    #[serde(untagged)]
+    WebSearch(WebSearch),
+    /// Anthropic's [web fetch tool] (`web_fetch_*`, see [`WebFetchVersion`]).
+    /// The model retrieves the text (or, for PDFs, the base64 bytes) of a URL
+    /// that already appeared in the conversation, as a
+    /// [`Block::WebFetchToolResult`].
+    ///
+    /// [web fetch tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool>
+    /// [`Block::WebFetchToolResult`]: crate::prompt::message::Block::WebFetchToolResult
+    #[serde(untagged)]
+    WebFetch(WebFetch),
+    /// Anthropic's [code execution] tool (`code_execution_*`, see
+    /// [`CodeExecutionVersion`]). The model runs code in a sandboxed container;
+    /// the output arrives as a [`Block::CodeExecutionToolResult`] or one of its
+    /// bash and text editor siblings. Enabling it also unlocks [programmatic
+    /// tool calling]: a [`CustomMethodDef`] whose
+    /// [`allowed_callers`](CustomMethodDef::allowed_callers) include
+    /// [`code_execution_20260120`] may be invoked from that code, pausing the
+    /// turn with a `tool_use` you fulfill normally.
+    ///
+    /// [code execution]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool>
+    /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
+    /// [`Block::CodeExecutionToolResult`]: crate::prompt::message::Block::CodeExecutionToolResult
+    /// [`code_execution_20260120`]: AllowedCaller::code_execution_20260120
+    #[serde(untagged)]
+    CodeExecution(CodeExecution),
 }
 
 impl ServerMethodDef {
-    /// A [`WebSearch`] server tool with default configuration. Configure it
-    /// with struct-update syntax, e.g.
-    /// `ServerMethodDef::web_search(WebSearch { max_uses: Some(5), ..Default::default() })`.
+    /// The [`WebSearch`] server tool, e.g.
+    /// `ServerMethodDef::web_search(WebSearch::latest().max_uses(5))`.
     pub fn web_search(config: WebSearch) -> Self {
         Self::WebSearch(config)
     }
 
-    /// A [`WebFetch`] server tool with default configuration. Configure it
-    /// with struct-update syntax, e.g.
-    /// `ServerMethodDef::web_fetch(WebFetch { max_uses: Some(5), ..Default::default() })`.
+    /// The [`WebFetch`] server tool, e.g.
+    /// `ServerMethodDef::web_fetch(WebFetch::latest().max_uses(5))`.
     pub fn web_fetch(config: WebFetch) -> Self {
         Self::WebFetch(config)
     }
@@ -324,17 +323,18 @@ impl ServerMethodDef {
     ///
     /// [`Prompt::defer_tools`]: crate::Prompt::defer_tools
     pub fn tool_search_regex() -> Self {
-        Self::ToolSearchRegex(ToolSearch::default())
+        Self::ToolSearchRegex(ToolSearch::regex())
     }
 
     /// The BM25 [tool-search tool](Self::ToolSearchBm25), the
     /// natural-language counterpart to [`tool_search_regex`](Self::tool_search_regex).
     pub fn tool_search_bm25() -> Self {
-        Self::ToolSearchBm25(ToolSearch::default())
+        Self::ToolSearchBm25(ToolSearch::bm25())
     }
 
     /// The [code execution](Self::CodeExecution) tool with default
-    /// configuration. Required for [programmatic tool calling].
+    /// configuration; see [`CodeExecution::latest`] for the newest version.
+    /// Required for [programmatic tool calling].
     ///
     /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     pub fn code_execution() -> Self {
@@ -428,12 +428,90 @@ impl ServerMethodDef {
     }
 }
 
-/// Configuration for the tool-search server tools
-/// ([`ServerMethodDef::ToolSearchRegex`] / [`ServerMethodDef::ToolSearchBm25`]). The wire
-/// `name` (`tool_search_tool_regex` / `tool_search_tool_bm25`) is fixed by the
-/// marker type `N` and supplied automatically; the only knob is an optional
-/// cache breakpoint. Construct via [`ServerMethodDef::tool_search_regex`] /
-/// [`ServerMethodDef::tool_search_bm25`].
+/// The setters every server tool config shares.
+macro_rules! server_tool_setters {
+    ($config:ident $(<$n:ident>)?) => {
+        impl $(<$n>)? $config $(<$n>)? {
+            /// Set which contexts may call this tool: the model
+            /// ([`AllowedCaller::direct`]) or code it runs
+            /// ([`AllowedCaller::code_execution_20260120`]). An empty iterator
+            /// clears it back to the API's default.
+            pub fn allowed_callers(
+                mut self,
+                callers: impl IntoIterator<Item = AllowedCaller>,
+            ) -> Self {
+                let callers: Vec<_> = callers.into_iter().collect();
+                self.allowed_callers =
+                    (!callers.is_empty()).then_some(callers);
+                self
+            }
+
+            /// Set whether this tool loads only when a [tool
+            /// search](ToolSearch) finds it.
+            pub fn defer_loading(mut self, defer_loading: bool) -> Self {
+                self.defer_loading = Some(defer_loading);
+                self
+            }
+
+            /// Set a 5-minute cache breakpoint on this tool. See
+            /// [`Prompt::cache`](crate::Prompt::cache).
+            pub fn cache(self) -> Self {
+                self.cache_with(
+                    crate::prompt::message::CacheControl::ephemeral(),
+                )
+            }
+
+            /// Set a 1-hour cache breakpoint on this tool.
+            pub fn cache_1h(self) -> Self {
+                self.cache_with(
+                    crate::prompt::message::CacheControl::one_hour(),
+                )
+            }
+
+            /// Set a cache breakpoint on this tool with a caller-provided
+            /// [`CacheControl`](crate::prompt::message::CacheControl).
+            pub fn cache_with(
+                mut self,
+                cache_control: crate::prompt::message::CacheControl,
+            ) -> Self {
+                self.cache_control = Some(cache_control);
+                self
+            }
+        }
+    };
+}
+
+server_tool_setters!(WebSearch);
+server_tool_setters!(WebFetch);
+server_tool_setters!(CodeExecution);
+server_tool_setters!(ToolSearch<N>);
+
+/// Bridge the server tool configs straight into a [`MethodDef`], so
+/// [`Prompt::add_tool`] accepts them (`Into` is not transitive).
+macro_rules! server_tool_method_defs {
+    ($($config:ty),+ $(,)?) => {$(
+        impl From<$config> for MethodDef {
+            fn from(config: $config) -> Self {
+                MethodDef::Server(config.into())
+            }
+        }
+    )+};
+}
+
+server_tool_method_defs!(
+    WebSearch,
+    WebFetch,
+    CodeExecution,
+    ToolSearch<ToolSearchRegexName>,
+    ToolSearch<ToolSearchBm25Name>,
+);
+
+/// Configuration for the [tool-search] server tools
+/// ([`ServerMethodDef::ToolSearchRegex`] / [`ServerMethodDef::ToolSearchBm25`]).
+/// Construct via [`ToolSearch::regex`] or [`ToolSearch::bm25`]; the marker type
+/// `N` fixes the wire `name`.
+///
+/// [tool-search]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -444,12 +522,21 @@ impl ServerMethodDef {
         bound = "N: schemars::JsonSchema + Default + Serialize"
     )
 )]
+#[non_exhaustive]
 pub struct ToolSearch<N> {
     /// The fixed tool `name`, supplied automatically by [`Default`]. Not meant
     /// to be set by hand.
     #[doc(hidden)]
     #[serde(default)]
     pub name: N,
+    /// Which contexts may call this tool. See
+    /// [`Self::allowed_callers`](fn@Self::allowed_callers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_callers: Option<Vec<AllowedCaller>>,
+    /// When `Some(true)`, load this tool only when a [tool
+    /// search](ToolSearch) finds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
     /// Set a cache breakpoint on this tool. See [`Prompt::cache`].
     ///
     /// [`Prompt::cache`]: crate::Prompt::cache
@@ -457,37 +544,220 @@ pub struct ToolSearch<N> {
     pub cache_control: Option<crate::prompt::message::CacheControl>,
 }
 
-/// Configuration for the [`ServerMethodDef::WebSearch`] tool.
+impl ToolSearch<ToolSearchRegexName> {
+    /// The [regex](ServerMethodDef::ToolSearchRegex) tool search.
+    pub fn regex() -> Self {
+        Self::default()
+    }
+}
+
+impl ToolSearch<ToolSearchBm25Name> {
+    /// The [BM25](ServerMethodDef::ToolSearchBm25) tool search.
+    pub fn bm25() -> Self {
+        Self::default()
+    }
+}
+
+/// What the versions of a server tool share: each is its wire `type`, a string
+/// that starts with `$prefix`. Serialized by the enum's derive.
+macro_rules! tool_version {
+    ($version:ident, $prefix:literal, { $($known:ident = $name:literal),+ $(,)? }) => {
+        impl $version {
+            /// Every known version (all variants but
+            /// [`Custom`](Self::Custom)), oldest first.
+            pub const KNOWN: &'static [Self] = &[$(Self::$known),+];
+
+            /// The version as it is on the wire.
+            pub fn name(&self) -> &str {
+                match self {
+                    $(Self::$known => $name,)+
+                    Self::Custom(name) => name,
+                }
+            }
+        }
+
+        impl std::fmt::Display for $version {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(self.name())
+            }
+        }
+
+        /// A string names a known version, or a
+        /// [`Custom`](Self::Custom) one.
+        impl<T> From<T> for $version
+        where
+            T: Into<Cow<'static, str>>,
+        {
+            fn from(name: T) -> Self {
+                let name = name.into();
+                Self::KNOWN
+                    .iter()
+                    .find(|known| known.name() == name)
+                    .cloned()
+                    .unwrap_or(Self::Custom(name))
+            }
+        }
+
+        impl PartialEq for $version {
+            fn eq(&self, other: &Self) -> bool {
+                self.name() == other.name()
+            }
+        }
+
+        impl Eq for $version {}
+
+        impl PartialOrd for $version {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        // The names end in a date, so they sort by age.
+        impl Ord for $version {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.name().cmp(other.name())
+            }
+        }
+
+        impl std::hash::Hash for $version {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.name().hash(state)
+            }
+        }
+
+        // Only this tool's own `type`s: the configs are untagged variants, so
+        // a version that took any string would claim other tools.
+        impl<'de> Deserialize<'de> for $version {
+            fn deserialize<D>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let name = String::deserialize(deserializer)?;
+                if name.starts_with($prefix) {
+                    Ok(name.into())
+                } else {
+                    Err(serde::de::Error::invalid_value(
+                        serde::de::Unexpected::Str(&name),
+                        &concat!("a type starting with `", $prefix, "`"),
+                    ))
+                }
+            }
+        }
+    };
+}
+
+tool_version!(WebSearchVersion, "web_search_", {
+    V20250305 = "web_search_20250305",
+    V20260209 = "web_search_20260209",
+    V20260318 = "web_search_20260318",
+});
+tool_version!(WebFetchVersion, "web_fetch_", {
+    V20250910 = "web_fetch_20250910",
+    V20260209 = "web_fetch_20260209",
+    V20260309 = "web_fetch_20260309",
+    V20260318 = "web_fetch_20260318",
+});
+tool_version!(CodeExecutionVersion, "code_execution_", {
+    V20250825 = "code_execution_20250825",
+    V20260120 = "code_execution_20260120",
+    V20260521 = "code_execution_20260521",
+});
+
+/// A version of the [web search tool], sent as [`WebSearch`]'s `type`. Later
+/// versions compare greater, and a string converts to one.
 ///
-/// All fields are optional; the wire `name` (`"web_search"`) is fixed and
-/// supplied automatically. Use either [`allowed_domains`] or [`blocked_domains`],
-/// not both.
+/// [web search tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool>
+#[derive(Clone, Debug, Default, Serialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum WebSearchVersion {
+    /// `web_search_20250305`: every result enters the context. The only version
+    /// on some [other platforms].
+    ///
+    /// [other platforms]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#feature-availability>
+    #[default]
+    #[serde(rename = "web_search_20250305")]
+    V20250305,
+    /// `web_search_20260209`: adds [dynamic filtering].
+    ///
+    /// [dynamic filtering]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering>
+    #[serde(rename = "web_search_20260209")]
+    V20260209,
+    /// `web_search_20260318`: adds
+    /// [`response_inclusion`](WebSearch::response_inclusion).
+    #[serde(rename = "web_search_20260318")]
+    V20260318,
+    /// Any other version, by its wire `type`. A config loaded with one keeps
+    /// only the parameters this crate knows.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+
+/// Configuration for the [web search tool] ([`ServerMethodDef::WebSearch`]).
 ///
-/// [`allowed_domains`]: WebSearch::allowed_domains
-/// [`blocked_domains`]: WebSearch::blocked_domains
+/// [`Default`] is the basic [version](WebSearchVersion), which every model and
+/// platform takes. [`WebSearch::latest`] has [dynamic filtering]: the model
+/// searches from code and only what the code prints enters the context.
+///
+/// ```
+/// use misanthropic::{Prompt, tool::{UserLocation, WebSearch}};
+///
+/// let prompt = Prompt::default().add_tool(
+///     WebSearch::latest()
+///         .max_uses(5)
+///         .allowed_domains(["anthropic.com", "docs.rs"])
+///         .user_location(UserLocation::default().country("PT")),
+/// );
+/// ```
+///
+/// [web search tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool>
+/// [dynamic filtering]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering>
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WebSearch {
+    /// The tool's version, its wire `type`.
+    #[serde(rename = "type")]
+    pub version: WebSearchVersion,
     /// The fixed tool `name` (`"web_search"`), supplied automatically by
-    /// [`Default`]. Not meant to be set by hand; use `..Default::default()`.
+    /// [`Default`]. Not meant to be set by hand.
     #[doc(hidden)]
     #[serde(default)]
     pub name: WebSearchName,
-    /// Maximum number of searches the model may run per request.
+    /// Maximum number of searches the model may run per turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<u32>,
-    /// Only return results from these domains (bare host, no scheme). Mutually
-    /// exclusive with [`blocked_domains`](WebSearch::blocked_domains).
+    /// Only return results from these domains. See
+    /// [`Self::allowed_domains`](fn@Self::allowed_domains).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_domains: Option<Vec<Cow<'static, str>>>,
-    /// Never return results from these domains (bare host, no scheme). Mutually
-    /// exclusive with [`allowed_domains`](WebSearch::allowed_domains).
+    /// Never return results from these domains. See
+    /// [`Self::blocked_domains`](fn@Self::blocked_domains).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_domains: Option<Vec<Cow<'static, str>>>,
     /// Approximate user location used to bias results.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_location: Option<UserLocation>,
+    /// Whether the response keeps results that code consumed. See
+    /// [`Self::response_inclusion`](fn@Self::response_inclusion).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_inclusion: Option<ResponseInclusion>,
+    /// Which contexts may call this tool. See
+    /// [`Self::allowed_callers`](fn@Self::allowed_callers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_callers: Option<Vec<AllowedCaller>>,
+    /// When `Some(true)`, load this tool only when a [tool
+    /// search](ToolSearch) finds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
+    /// When `Some(true)`, enables [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     /// Set a cache breakpoint on this tool. See [`Prompt::cache`].
     ///
     /// [`Prompt::cache`]: crate::Prompt::cache
@@ -495,48 +765,194 @@ pub struct WebSearch {
     pub cache_control: Option<crate::prompt::message::CacheControl>,
 }
 
-impl WebSearch {}
+impl WebSearch {
+    /// The newest [version](WebSearchVersion) this crate supports
+    /// (`web_search_20260318`); a later release may point it at a newer one.
+    ///
+    /// Its searches run from code by default, so a model without [programmatic
+    /// tool calling] (Claude Haiku 4.5) refuses it, and it is not eligible for
+    /// [zero data retention]. For either, set
+    /// [`allowed_callers`](Self::allowed_callers) to
+    /// [`AllowedCaller::direct`].
+    ///
+    /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
+    /// [zero data retention]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools#zdr-and-allowed-callers>
+    pub fn latest() -> Self {
+        Self::default().version(WebSearchVersion::V20260318)
+    }
 
-/// Configuration for the [`ServerMethodDef::WebFetch`] tool.
+    /// Set the tool's [version](WebSearchVersion).
+    pub fn version(mut self, version: impl Into<WebSearchVersion>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    /// Set the maximum number of [searches per turn].
+    ///
+    /// [searches per turn]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#max-uses>
+    pub fn max_uses(mut self, max_uses: u32) -> Self {
+        self.max_uses = Some(max_uses);
+        self
+    }
+
+    /// Only return results from these domains. Entries are bare hosts, no
+    /// scheme, and cover their subdomains; a path is allowed
+    /// (`example.com/blog`). An empty list is sent as is, and the API refuses
+    /// it. Mutually exclusive with [`blocked_domains`](Self::blocked_domains).
+    pub fn allowed_domains<D>(
+        mut self,
+        domains: impl IntoIterator<Item = D>,
+    ) -> Self
+    where
+        D: Into<Cow<'static, str>>,
+    {
+        self.allowed_domains =
+            Some(domains.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Never return results from these domains, written as for
+    /// [`allowed_domains`](Self::allowed_domains) and mutually exclusive with
+    /// it.
+    pub fn blocked_domains<D>(
+        mut self,
+        domains: impl IntoIterator<Item = D>,
+    ) -> Self
+    where
+        D: Into<Cow<'static, str>>,
+    {
+        self.blocked_domains =
+            Some(domains.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Set the approximate user location used to bias results.
+    pub fn user_location(mut self, location: UserLocation) -> Self {
+        self.user_location = Some(location);
+        self
+    }
+
+    /// Set whether the response keeps the search results that completed code
+    /// consumed. Needs [`WebSearchVersion::V20260318`]; the API refuses it on
+    /// an earlier one.
+    pub fn response_inclusion(mut self, inclusion: ResponseInclusion) -> Self {
+        self.response_inclusion = Some(inclusion);
+        self
+    }
+
+    /// Set [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+}
+
+/// Whether a response keeps the [`WebSearch`] or [`WebFetch`] calls made, and
+/// consumed, by completed [code execution]. Direct calls are always kept, and
+/// tokens are billed the same either way.
 ///
-/// All fields are optional; the wire `name` (`"web_fetch"`) is fixed and
-/// supplied automatically. Use either [`allowed_domains`] or [`blocked_domains`],
-/// not both. Unlike [`WebSearch`], citations are *off* by default — set
-/// [`citations`] to have the model cite passages from the fetched document.
+/// [code execution]: ServerMethodDef::CodeExecution
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum ResponseInclusion {
+    /// Keep the call and its result (the API's default).
+    #[default]
+    Full,
+    /// Drop both, for callers who only need what the code printed.
+    Excluded,
+}
+
+/// A version of the [web fetch tool], sent as [`WebFetch`]'s `type`. Later
+/// versions compare greater, and a string converts to one.
+///
+/// [web fetch tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool>
+#[derive(Clone, Debug, Default, Serialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum WebFetchVersion {
+    /// `web_fetch_20250910`: the whole page enters the context. The only
+    /// version on some other platforms.
+    #[default]
+    #[serde(rename = "web_fetch_20250910")]
+    V20250910,
+    /// `web_fetch_20260209`: adds [dynamic filtering].
+    ///
+    /// [dynamic filtering]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool#dynamic-filtering>
+    #[serde(rename = "web_fetch_20260209")]
+    V20260209,
+    /// `web_fetch_20260309`: adds [`use_cache`](WebFetch::use_cache).
+    #[serde(rename = "web_fetch_20260309")]
+    V20260309,
+    /// `web_fetch_20260318`: adds
+    /// [`response_inclusion`](WebFetch::response_inclusion).
+    #[serde(rename = "web_fetch_20260318")]
+    V20260318,
+    /// Any other version, by its wire `type`. A config loaded with one keeps
+    /// only the parameters this crate knows.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+
+/// Configuration for the [web fetch tool] ([`ServerMethodDef::WebFetch`]).
+///
+/// [`Default`] is the basic [version](WebFetchVersion), which every model and
+/// platform takes. [`WebFetch::latest`] has [dynamic filtering]: the model
+/// fetches from code and only what the code prints enters the context. Unlike
+/// [`WebSearch`], [`citations`](Self::citations) are off by default.
 ///
 /// The model may only fetch a URL that already appeared in the conversation
-/// (a user message, a client tool result, or a prior search/fetch result); it
-/// cannot fetch URLs it invents.
+/// (a user message, a client tool result, or a prior search/fetch result; see
+/// [`UrlSources`]); it cannot fetch URLs it invents.
 ///
-/// [`allowed_domains`]: WebFetch::allowed_domains
-/// [`blocked_domains`]: WebFetch::blocked_domains
-/// [`citations`]: WebFetch::citations
+/// ```
+/// use misanthropic::{Prompt, tool::WebFetch};
+///
+/// let prompt = Prompt::default().add_tool(
+///     WebFetch::latest()
+///         .max_uses(5)
+///         .max_content_tokens(50_000)
+///         .use_cache(false),
+/// );
+/// ```
+///
+/// [web fetch tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool>
+/// [dynamic filtering]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool#dynamic-filtering>
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WebFetch {
+    /// The tool's version, its wire `type`.
+    #[serde(rename = "type")]
+    pub version: WebFetchVersion,
     /// The fixed tool `name` (`"web_fetch"`), supplied automatically by
-    /// [`Default`]. Not meant to be set by hand; use `..Default::default()`.
+    /// [`Default`]. Not meant to be set by hand.
     #[doc(hidden)]
     #[serde(default)]
     pub name: WebFetchName,
-    /// Maximum number of fetches the model may run per request.
+    /// Maximum number of fetches the model may run per turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<u32>,
-    /// Only fetch from these domains (bare host, no scheme). Mutually exclusive
-    /// with [`blocked_domains`](WebFetch::blocked_domains).
+    /// Only fetch from these domains. See
+    /// [`Self::allowed_domains`](fn@Self::allowed_domains).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_domains: Option<Vec<Cow<'static, str>>>,
-    /// Never fetch from these domains (bare host, no scheme). Mutually
-    /// exclusive with [`allowed_domains`](WebFetch::allowed_domains).
+    /// Never fetch from these domains. See
+    /// [`Self::blocked_domains`](fn@Self::blocked_domains).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_domains: Option<Vec<Cow<'static, str>>>,
     /// Enable citations on the fetched document, so the model cites passages on
     /// its response [`Text`](crate::prompt::message::Block::Text) blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub citations: Option<crate::prompt::message::CitationsConfig>,
-    /// Truncate fetched content to roughly this many tokens, to cap the token
-    /// cost of large pages and PDFs.
+    /// Truncate fetched text to roughly this many tokens, to cap the cost of
+    /// large pages. It doesn't apply to PDFs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_content_tokens: Option<u32>,
     /// Which parts of the conversation the model may take URLs from. Unset,
@@ -544,6 +960,27 @@ pub struct WebFetch {
     /// with a `url_not_in_prior_context` error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url_sources: Option<UrlSources>,
+    /// Whether a cached copy of a page will do. See
+    /// [`Self::use_cache`](fn@Self::use_cache).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_cache: Option<bool>,
+    /// Whether the response keeps pages that code consumed. See
+    /// [`Self::response_inclusion`](fn@Self::response_inclusion).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_inclusion: Option<ResponseInclusion>,
+    /// Which contexts may call this tool. See
+    /// [`Self::allowed_callers`](fn@Self::allowed_callers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_callers: Option<Vec<AllowedCaller>>,
+    /// When `Some(true)`, load this tool only when a [tool
+    /// search](ToolSearch) finds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
+    /// When `Some(true)`, enables [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     /// Set a cache breakpoint on this tool. See [`Prompt::cache`].
     ///
     /// [`Prompt::cache`]: crate::Prompt::cache
@@ -551,7 +988,104 @@ pub struct WebFetch {
     pub cache_control: Option<crate::prompt::message::CacheControl>,
 }
 
-impl WebFetch {}
+impl WebFetch {
+    /// The newest [version](WebFetchVersion) this crate supports
+    /// (`web_fetch_20260318`); a later release may point it at a newer one.
+    ///
+    /// Like [`WebSearch::latest`], its fetches run from code by default: see
+    /// there for the models and retention terms that need
+    /// [`AllowedCaller::direct`].
+    pub fn latest() -> Self {
+        Self::default().version(WebFetchVersion::V20260318)
+    }
+
+    /// Set the tool's [version](WebFetchVersion).
+    pub fn version(mut self, version: impl Into<WebFetchVersion>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    /// Set the maximum number of [fetches per turn].
+    ///
+    /// [fetches per turn]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool#max-uses>
+    pub fn max_uses(mut self, max_uses: u32) -> Self {
+        self.max_uses = Some(max_uses);
+        self
+    }
+
+    /// Only fetch from these domains. Entries are bare hosts, no scheme, and
+    /// cover their subdomains. An empty list is sent as is, and the API refuses
+    /// it. Mutually exclusive with [`blocked_domains`](Self::blocked_domains).
+    pub fn allowed_domains<D>(
+        mut self,
+        domains: impl IntoIterator<Item = D>,
+    ) -> Self
+    where
+        D: Into<Cow<'static, str>>,
+    {
+        self.allowed_domains =
+            Some(domains.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Never fetch from these domains, written as for
+    /// [`allowed_domains`](Self::allowed_domains) and mutually exclusive with
+    /// it.
+    pub fn blocked_domains<D>(
+        mut self,
+        domains: impl IntoIterator<Item = D>,
+    ) -> Self
+    where
+        D: Into<Cow<'static, str>>,
+    {
+        self.blocked_domains =
+            Some(domains.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Set whether the model may cite the fetched document.
+    pub fn citations(mut self, enabled: bool) -> Self {
+        self.citations =
+            Some(crate::prompt::message::CitationsConfig { enabled });
+        self
+    }
+
+    /// Truncate fetched text to roughly this many tokens.
+    pub fn max_content_tokens(mut self, max_content_tokens: u32) -> Self {
+        self.max_content_tokens = Some(max_content_tokens);
+        self
+    }
+
+    /// Set which parts of the conversation the model may take URLs from.
+    pub fn url_sources(mut self, url_sources: UrlSources) -> Self {
+        self.url_sources = Some(url_sources);
+        self
+    }
+
+    /// Set whether a cached copy of a page will do; `false` fetches it afresh,
+    /// and slower. Needs [`WebFetchVersion::V20260309`] or later; the API
+    /// refuses it on an earlier one.
+    pub fn use_cache(mut self, use_cache: bool) -> Self {
+        self.use_cache = Some(use_cache);
+        self
+    }
+
+    /// Set whether the response keeps the pages that completed code consumed.
+    /// Needs [`WebFetchVersion::V20260318`]; the API refuses it on an earlier
+    /// one.
+    pub fn response_inclusion(mut self, inclusion: ResponseInclusion) -> Self {
+        self.response_inclusion = Some(inclusion);
+        self
+    }
+
+    /// Set [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+}
 
 /// The [`url_sources`](WebFetch::url_sources) of a [`WebFetch`]: one optional
 /// key per place a URL can come from. An unset key allows that source (the
@@ -561,18 +1095,16 @@ impl WebFetch {}
 /// use misanthropic::tool::{ToolResultSource, UrlSources, WebFetch};
 ///
 /// // Fetch URLs from anywhere but the `run_code` tool's results.
-/// let fetch = WebFetch {
-///     url_sources: Some(UrlSources {
-///         client_tool_results: Some(ToolResultSource::except(["run_code"])),
-///         ..Default::default()
-///     }),
-///     ..Default::default()
-/// };
+/// let fetch = WebFetch::default().url_sources(
+///     UrlSources::default()
+///         .client_tool_results(ToolResultSource::except(["run_code"])),
+/// );
 /// # let _ = fetch;
 /// ```
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct UrlSources {
     /// URLs in user messages.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -587,7 +1119,32 @@ pub struct UrlSources {
     pub server_tool_results: Option<ToolResultSource<ServerToolName>>,
 }
 
-impl UrlSources {}
+impl UrlSources {
+    /// Set whether user messages are a source.
+    pub fn user_input(mut self, source: UserInputSource) -> Self {
+        self.user_input = Some(source);
+        self
+    }
+
+    /// Set which client tools' results are sources. See
+    /// [`ToolResultSource::only`] and [`ToolResultSource::except`].
+    pub fn client_tool_results(
+        mut self,
+        source: ToolResultSource<Cow<'static, str>>,
+    ) -> Self {
+        self.client_tool_results = Some(source);
+        self
+    }
+
+    /// Set which server tools' results are sources, by [`ServerToolName`].
+    pub fn server_tool_results(
+        mut self,
+        source: ToolResultSource<ServerToolName>,
+    ) -> Self {
+        self.server_tool_results = Some(source);
+        self
+    }
+}
 
 /// Whether a [`WebFetch`] may take URLs from user messages. Unlike a
 /// [`ToolResultSource`], it can't be filtered.
@@ -668,6 +1225,7 @@ impl<N> ToolResultSource<N> {
         transform = crate::json_schema::Tag("tool_reference")
     )
 )]
+#[non_exhaustive]
 pub struct SourceTool<N> {
     /// The tool's name, as in the request's tools array.
     pub name: N,
@@ -694,26 +1252,96 @@ pub enum ServerToolName {
     WebFetch,
 }
 
+/// A version of the [code execution] tool, sent as [`CodeExecution`]'s `type`.
+/// Later versions compare greater, and a string converts to one. Every model
+/// that runs code takes them all.
+///
+/// [code execution]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#tool-versions>
+#[derive(Clone, Debug, Default, Serialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum CodeExecutionVersion {
+    /// `code_execution_20250825`: bash and file operations. It can't be used
+    /// beside a [`WebSearch`] or [`WebFetch`] with dynamic filtering.
+    #[serde(rename = "code_execution_20250825")]
+    V20250825,
+    /// `code_execution_20260120`: adds [programmatic tool calling] and an
+    /// interpreter that keeps its state.
+    ///
+    /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
+    #[default]
+    #[serde(rename = "code_execution_20260120")]
+    V20260120,
+    /// `code_execution_20260521`: the same runtime, but the model is told of
+    /// the 90-second limit on each Python cell.
+    #[serde(rename = "code_execution_20260521")]
+    V20260521,
+    /// Any other version, by its wire `type`. A config loaded with one keeps
+    /// only the parameters this crate knows.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+
 /// Configuration for the [code execution] server tool
-/// ([`ServerMethodDef::CodeExecution`]). Construct via
-/// [`ServerMethodDef::code_execution`]; the only knob is an optional cache
-/// breakpoint.
+/// ([`ServerMethodDef::CodeExecution`]). [`Default`] stays at
+/// [`CodeExecutionVersion::V20260120`], so that an upgrade of this crate
+/// doesn't change a cached prefix; [`CodeExecution::latest`] is the newest.
 ///
 /// [code execution]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool>
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct CodeExecution {
+    /// The tool's version, its wire `type`.
+    #[serde(rename = "type")]
+    pub version: CodeExecutionVersion,
     /// The fixed tool `name` (`"code_execution"`), supplied automatically by
-    /// [`Default`]. Not meant to be set by hand; use `..Default::default()`.
+    /// [`Default`]. Not meant to be set by hand.
     #[doc(hidden)]
     #[serde(default)]
     pub name: CodeExecutionName,
+    /// Which contexts may call this tool. See
+    /// [`Self::allowed_callers`](fn@Self::allowed_callers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_callers: Option<Vec<AllowedCaller>>,
+    /// When `Some(true)`, load this tool only when a [tool
+    /// search](ToolSearch) finds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
+    /// When `Some(true)`, enables [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     /// Set a cache breakpoint on this tool. See [`Prompt::cache`].
     ///
     /// [`Prompt::cache`]: crate::Prompt::cache
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<crate::prompt::message::CacheControl>,
+}
+
+impl CodeExecution {
+    /// The newest [version](CodeExecutionVersion) this crate supports
+    /// (`code_execution_20260521`); a later release may point it at a newer
+    /// one.
+    pub fn latest() -> Self {
+        Self::default().version(CodeExecutionVersion::V20260521)
+    }
+
+    /// Set the tool's [version](CodeExecutionVersion).
+    pub fn version(mut self, version: impl Into<CodeExecutionVersion>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    /// Set [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
+    }
 }
 
 /// Configuration for Anthropic's [memory tool] ([`ServerMethodDef::Memory`]) — a
@@ -882,9 +1510,7 @@ impl From<Bash> for MethodDef {
 
 /// Define a zero-sized server-tool `name` marker that always (de)serializes as
 /// one constant string, so the wire `name` can never be set to anything else.
-/// Each is public-but-`#[doc(hidden)]` so the owning config struct supports
-/// `..Default::default()` (a *private* field would hit E0451 under FRU); none
-/// are part of the stable API.
+/// Each is public-but-`#[doc(hidden)]`; none are part of the stable API.
 macro_rules! tool_name_marker {
     ($(#[$meta:meta])* $name:ident => $wire:literal) => {
         $(#[$meta])*
@@ -989,6 +1615,7 @@ tool_name_marker!(
         transform = crate::json_schema::Tag("approximate")
     )
 )]
+#[non_exhaustive]
 pub struct UserLocation {
     /// City name, e.g. `"San Francisco"`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1004,7 +1631,31 @@ pub struct UserLocation {
     pub timezone: Option<Cow<'static, str>>,
 }
 
-impl UserLocation {}
+impl UserLocation {
+    /// Set the city name.
+    pub fn city(mut self, city: impl Into<Cow<'static, str>>) -> Self {
+        self.city = Some(city.into());
+        self
+    }
+
+    /// Set the region or state.
+    pub fn region(mut self, region: impl Into<Cow<'static, str>>) -> Self {
+        self.region = Some(region.into());
+        self
+    }
+
+    /// Set the ISO 3166-1 alpha-2 country code.
+    pub fn country(mut self, country: impl Into<Cow<'static, str>>) -> Self {
+        self.country = Some(country.into());
+        self
+    }
+
+    /// Set the IANA timezone.
+    pub fn timezone(mut self, timezone: impl Into<Cow<'static, str>>) -> Self {
+        self.timezone = Some(timezone.into());
+        self
+    }
+}
 
 /// An entry in a [`Prompt`]'s tools array: either a custom [`CustomMethodDef`] you
 /// execute yourself via [`Tool::call`], or a [`ServerMethodDef`] the API runs
@@ -1291,6 +1942,20 @@ pub struct CustomMethodDef {
     /// with the tool-search tool). Defaults to `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defer_loading: Option<bool>,
+    /// When `Some(true)`, a streamed call's input arrives as it is generated
+    /// ([fine-grained tool streaming]) rather than buffered and validated
+    /// one argument at a time. `Some(false)` always buffers. Needs no beta
+    /// flag.
+    ///
+    /// The API does not check the fragments, so they may not add up to valid
+    /// JSON; assembling such a call ([`FilterExt::with_tool_use`]) is an
+    /// [`Error::MessageAssembly`].
+    ///
+    /// [fine-grained tool streaming]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming>
+    /// [`FilterExt::with_tool_use`]: crate::stream::FilterExt::with_tool_use
+    /// [`Error::MessageAssembly`]: crate::stream::Error::MessageAssembly
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eager_input_streaming: Option<bool>,
     /// Which contexts may invoke this tool — the
     /// [`allowed_callers`](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling)
     /// field. [`None`] (omitted) means the API's default of `["direct"]`. List
@@ -1332,6 +1997,7 @@ impl crate::markdown::ToMarkdown for CustomMethodDef {
                 "cache_control"
                     | "strict"
                     | "defer_loading"
+                    | "eager_input_streaming"
                     | "allowed_callers"
             )
         });
@@ -1474,6 +2140,9 @@ struct Foreign {
     /// Whether the API may defer loading this tool's full definition.
     #[serde(default)]
     defer_loading: Option<bool>,
+    /// Whether a streamed call's input arrives unbuffered and unvalidated.
+    #[serde(default)]
+    eager_input_streaming: Option<bool>,
     /// Which contexts may invoke this tool.
     #[serde(default)]
     allowed_callers: Option<Vec<AllowedCaller>>,
@@ -1493,6 +2162,7 @@ impl<'de> Deserialize<'de> for MethodBuilder {
             cache_control,
             strict,
             defer_loading,
+            eager_input_streaming,
             allowed_callers,
         } = foreign;
 
@@ -1504,6 +2174,7 @@ impl<'de> Deserialize<'de> for MethodBuilder {
                 cache_control,
                 strict,
                 defer_loading,
+                eager_input_streaming,
                 allowed_callers,
             },
         })
@@ -1554,6 +2225,15 @@ impl MethodBuilder {
     /// [`defer_loading`]: CustomMethodDef::defer_loading
     pub fn defer_loading(mut self, defer_loading: bool) -> Self {
         self.tool.defer_loading = Some(defer_loading);
+        self
+    }
+
+    /// Set the [`eager_input_streaming`] flag on the [`CustomMethodDef`], to
+    /// stream a call's input as it is generated.
+    ///
+    /// [`eager_input_streaming`]: CustomMethodDef::eager_input_streaming
+    pub fn eager_input_streaming(mut self, eager: bool) -> Self {
+        self.tool.eager_input_streaming = Some(eager);
         self
     }
 
@@ -1916,6 +2596,7 @@ impl CustomMethodDef {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
                 allowed_callers: None,
             },
         }
@@ -1934,6 +2615,7 @@ impl CustomMethodDef {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            eager_input_streaming: None,
             allowed_callers: None,
         }
     }
@@ -1966,6 +2648,7 @@ impl CustomMethodDef {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            eager_input_streaming: None,
             allowed_callers: None,
         }
     }
@@ -2234,6 +2917,11 @@ pub enum KnownAllowedCaller {
     /// The model may call the tool from a `code_execution_20250825` container.
     #[serde(rename = "code_execution_20250825")]
     CodeExecution20250825,
+    /// Interchangeable with [`Self::CodeExecution20260120`], whichever
+    /// [`CodeExecutionVersion`] the request declares. A [`Caller`] always
+    /// reports `code_execution_20260120`.
+    #[serde(rename = "code_execution_20260521")]
+    CodeExecution20260521,
 }
 
 impl AllowedCaller {
@@ -2257,6 +2945,12 @@ impl AllowedCaller {
     /// See [`KnownAllowedCaller::CodeExecution20250825`].
     pub const fn code_execution_20250825() -> Self {
         Self::Known(KnownAllowedCaller::CodeExecution20250825)
+    }
+
+    /// The model may call the tool from a `code_execution_20260521` container.
+    /// See [`KnownAllowedCaller::CodeExecution20260521`].
+    pub const fn code_execution_20260521() -> Self {
+        Self::Known(KnownAllowedCaller::CodeExecution20260521)
     }
 }
 
@@ -2608,9 +3302,9 @@ mod tests {
     #[test]
     fn code_execution_server_tool_wire_shape() {
         // `{"type":"code_execution_20260120","name":"code_execution"}` — the
-        // shape sent during the live PTC capture. `From` (derive_more) builds
-        // the variant from its config.
-        let tool: ServerMethodDef = CodeExecution::default().into();
+        // shape sent during the live PTC capture, and the default for good:
+        // tools lead the cached prefix.
+        let tool = ServerMethodDef::code_execution();
         let json = serde_json::to_value(&tool).unwrap();
         assert_eq!(json["type"], "code_execution_20260120");
         assert_eq!(json["name"], "code_execution");
@@ -2622,11 +3316,11 @@ mod tests {
 
     #[test]
     fn web_search_server_tool_wire_shape() {
-        let tool = ServerMethodDef::web_search(WebSearch {
-            max_uses: Some(5),
-            allowed_domains: Some(vec!["anthropic.com".into()]),
-            ..Default::default()
-        });
+        let tool = ServerMethodDef::web_search(
+            WebSearch::default()
+                .max_uses(5)
+                .allowed_domains(["anthropic.com"]),
+        );
         let json = serde_json::to_value(&tool).unwrap();
         assert_eq!(json["type"], "web_search_20250305");
         assert_eq!(json["name"], "web_search");
@@ -2644,15 +3338,13 @@ mod tests {
 
     #[test]
     fn web_fetch_server_tool_wire_shape() {
-        use crate::prompt::message::CitationsConfig;
-
-        let tool = ServerMethodDef::web_fetch(WebFetch {
-            max_uses: Some(5),
-            allowed_domains: Some(vec!["docs.rs".into()]),
-            citations: Some(CitationsConfig { enabled: true }),
-            max_content_tokens: Some(50_000),
-            ..Default::default()
-        });
+        let tool = ServerMethodDef::web_fetch(
+            WebFetch::default()
+                .max_uses(5)
+                .allowed_domains(["docs.rs"])
+                .citations(true)
+                .max_content_tokens(50_000),
+        );
         let json = serde_json::to_value(&tool).unwrap();
         assert_eq!(json["type"], "web_fetch_20250910");
         assert_eq!(json["name"], "web_fetch");
@@ -2695,13 +3387,12 @@ mod tests {
             (except, ToolResultSource::except(["run_code"])),
             (none, ToolResultSource::None),
         ] {
-            let built = ServerMethodDef::web_fetch(WebFetch {
-                url_sources: Some(UrlSources {
-                    client_tool_results: Some(client_tool_results),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
+            let built = ServerMethodDef::web_fetch(
+                WebFetch::default().url_sources(
+                    UrlSources::default()
+                        .client_tool_results(client_tool_results),
+                ),
+            );
             assert_eq!(serde_json::to_string(&built).unwrap(), wire);
             let parsed: ServerMethodDef = crate::utils::roundtrip(wire);
             assert_eq!(parsed, built);
@@ -2756,6 +3447,132 @@ mod tests {
                 "accepted {bad}"
             );
         }
+    }
+
+    /// Every setter, on the version that takes it. The API accepted each of
+    /// these bodies (Haiku 4.5, 2026-12-23).
+    #[test]
+    fn server_tool_configs_wire_shape() {
+        let direct = || [AllowedCaller::direct()];
+        for (built, wire) in [
+            (
+                MethodDef::from(
+                    WebSearch::latest()
+                        .allowed_domains(["example.com"])
+                        .user_location(UserLocation::default().country("US"))
+                        .response_inclusion(ResponseInclusion::Full)
+                        .allowed_callers(direct())
+                        .strict(true),
+                ),
+                r#"{"type":"web_search_20260318","name":"web_search","allowed_domains":["example.com"],"user_location":{"type":"approximate","country":"US"},"response_inclusion":"full","allowed_callers":["direct"],"strict":true}"#,
+            ),
+            (
+                WebFetch::latest()
+                    .citations(true)
+                    .max_content_tokens(500)
+                    .url_sources(
+                        UrlSources::default()
+                            .client_tool_results(ToolResultSource::None),
+                    )
+                    .use_cache(true)
+                    .response_inclusion(ResponseInclusion::Full)
+                    .allowed_callers(direct())
+                    .strict(true)
+                    .into(),
+                r#"{"type":"web_fetch_20260318","name":"web_fetch","citations":{"enabled":true},"max_content_tokens":500,"url_sources":{"client_tool_results":{"type":"none"}},"use_cache":true,"response_inclusion":"full","allowed_callers":["direct"],"strict":true}"#,
+            ),
+            (
+                CodeExecution::latest()
+                    .allowed_callers(direct())
+                    .strict(true)
+                    .into(),
+                r#"{"type":"code_execution_20260521","name":"code_execution","allowed_callers":["direct"],"strict":true}"#,
+            ),
+            (
+                WebSearch::default().defer_loading(true).into(),
+                r#"{"type":"web_search_20250305","name":"web_search","defer_loading":true}"#,
+            ),
+            (
+                ToolSearch::regex().cache().into(),
+                r#"{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex","cache_control":{"type":"ephemeral"}}"#,
+            ),
+            (
+                ToolSearch::bm25().into(),
+                r#"{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&built).unwrap(), wire);
+            assert_eq!(crate::utils::roundtrip::<MethodDef>(wire), built);
+        }
+    }
+
+    /// Each version keeps its `type`, one the crate doesn't know included,
+    /// and none takes another tool's.
+    #[test]
+    fn server_tool_versions_round_trip() {
+        for (ty, name) in [
+            ("web_search_20250305", "web_search"),
+            ("web_search_20260209", "web_search"),
+            ("web_search_20260318", "web_search"),
+            ("web_fetch_20250910", "web_fetch"),
+            ("web_fetch_20260209", "web_fetch"),
+            ("web_fetch_20260309", "web_fetch"),
+            ("web_fetch_20260318", "web_fetch"),
+            ("code_execution_20250825", "code_execution"),
+            ("code_execution_20260120", "code_execution"),
+            ("code_execution_20260521", "code_execution"),
+            ("web_search_20990101", "web_search"),
+            ("web_fetch_20990101", "web_fetch"),
+            ("code_execution_20990101", "code_execution"),
+        ] {
+            let def: ServerMethodDef = crate::utils::roundtrip(&format!(
+                r#"{{"type":"{ty}","name":"{name}"}}"#
+            ));
+            assert_eq!(def.name(), name);
+        }
+        for bad in [
+            r#"{"type":"computer_20990101","name":"web_search"}"#,
+            r#"{"type":"web_search_20990101","name":"web_fetch"}"#,
+            r#"{"name":"web_search"}"#,
+        ] {
+            assert!(serde_json::from_str::<MethodDef>(bad).is_err(), "{bad}");
+        }
+        assert!(WebSearchVersion::V20260318 > WebSearchVersion::default());
+        assert_eq!(WebFetch::latest().version, WebFetchVersion::V20260318);
+
+        // `latest` is the last of the known, a string names either kind, and
+        // the names the derive writes are the ones `name` gives.
+        assert_eq!(
+            Some(&CodeExecution::latest().version),
+            CodeExecutionVersion::KNOWN.last()
+        );
+        assert_eq!(
+            WebSearch::default().version("web_search_20260318"),
+            WebSearch::latest()
+        );
+        let future = WebSearch::default().version("web_search_20990101");
+        assert!(matches!(future.version, WebSearchVersion::Custom(_)));
+        assert!(future.version > WebSearch::latest().version);
+        for version in WebSearchVersion::KNOWN {
+            assert_eq!(serde_json::to_value(version).unwrap(), version.name());
+        }
+        for version in WebFetchVersion::KNOWN {
+            assert_eq!(serde_json::to_value(version).unwrap(), version.name());
+        }
+        for version in CodeExecutionVersion::KNOWN {
+            assert_eq!(serde_json::to_value(version).unwrap(), version.name());
+        }
+    }
+
+    #[test]
+    fn allowed_callers_empty_clears() {
+        let search = WebSearch::latest()
+            .allowed_callers([AllowedCaller::code_execution_20260521()]);
+        assert_eq!(
+            serde_json::to_value(&search).unwrap()["allowed_callers"][0],
+            "code_execution_20260521"
+        );
+        assert!(search.allowed_callers([]).allowed_callers.is_none());
     }
 
     #[test]
@@ -3447,6 +4264,22 @@ mod tests {
                 "disable_parallel_tool_use": true,
             })
         );
+    }
+
+    #[test]
+    fn eager_input_streaming_round_trips() {
+        let method = CustomMethodDef::builder("a")
+            .description("b")
+            .schema(serde_json::json!({
+                "type": "object", "properties": {}
+            }))
+            .eager_input_streaming(true)
+            .build()
+            .unwrap();
+        let json = serde_json::to_value(&method).unwrap();
+        assert_eq!(json["eager_input_streaming"], true);
+        let back: CustomMethodDef = serde_json::from_value(json).unwrap();
+        assert_eq!(back, method);
     }
 
     #[test]

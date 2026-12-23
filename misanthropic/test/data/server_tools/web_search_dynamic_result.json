@@ -1,0 +1,24 @@
+{
+  "type": "web_search_tool_result",
+  "tool_use_id": "srvtoolu_01194rH8HhRdmYomgJt6pQSX",
+  "content": [
+    {
+      "type": "web_search_result",
+      "title": "Page Titles: A Guide for SEO - Lumar",
+      "url": "https://www.lumar.io/learn/seo/content/page-titles/",
+      "encrypted_content": "c3ludGhldGlj",
+      "page_age": "1422 days ago"
+    },
+    {
+      "type": "web_search_result",
+      "title": "How to craft great page titles for SEO? • Yoast",
+      "url": "https://yoast.com/page-titles-seo/",
+      "encrypted_content": "c3ludGhldGlj",
+      "page_age": "268 days ago"
+    }
+  ],
+  "caller": {
+    "type": "code_execution_20260120",
+    "tool_id": "srvtoolu_01RwUtLjjTVq7QUWVcTeVxpi"
+  }
+}

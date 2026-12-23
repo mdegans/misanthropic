@@ -162,6 +162,16 @@ pub enum Stop {
          (schema_enforcement_failed); nothing was seated or run"
     )]
     SchemaEnforcementFailed(Box<response::Message>),
+    /// An [`Unknown`](Disposition::Unknown) turn: a
+    /// [`stop_reason`](response::Message::stop_reason) this crate doesn't
+    /// know. Nothing was seated or run, and the whole turn is dropped (with
+    /// any paused turn it continued), as nothing says whether it is whole.
+    #[error(
+        "the model stopped for a reason this crate doesn't know ({:?}); \
+         nothing was seated or run",
+        .0.stop_reason
+    )]
+    UnknownStopReason(Box<response::Message>),
     /// A finished ([`Done`](Disposition::Done)) turn — a `refusal` or a
     /// `stop_sequence` above all — that still calls client tools, or leaves
     /// a server tool in flight (its own, or the paused turn's it continued):
@@ -849,6 +859,9 @@ impl<State, T: Transport> Chat<State, T> {
                 Disposition::Discard => {
                     return Err(self.discard(response, paused_at));
                 }
+                Disposition::Unknown => {
+                    return Err(self.unknown(response, paused_at));
+                }
                 Disposition::Done if self.unusable_done(&response) => {
                     return Err(self.unusable(response, paused_at));
                 }
@@ -1042,6 +1055,26 @@ impl<State, T: Transport> Chat<State, T> {
         );
         match self.drop_turn(paused_at) {
             Ok(()) => Stop::SchemaEnforcementFailed(Box::new(response)),
+            Err(error) => error,
+        }
+    }
+
+    /// A turn that stopped for a reason this crate doesn't know
+    /// ([`Disposition::Unknown`]): nothing runs, and the whole turn goes, as
+    /// for [`Self::unusable`].
+    fn unknown(
+        &mut self,
+        response: response::Message,
+        paused_at: Option<usize>,
+    ) -> Stop {
+        cold_path();
+        log::warn!(
+            "turn stopped for an unknown reason ({:?}): running nothing, \
+             handing back without seating it",
+            response.stop_reason
+        );
+        match self.drop_turn(paused_at) {
+            Ok(()) => Stop::UnknownStopReason(Box::new(response)),
             Err(error) => error,
         }
     }
@@ -1281,6 +1314,7 @@ impl<State, T: Transport> Chat<State, T> {
                 Err(Stop::Clipped(Box::new(response)))
             }
             Disposition::Discard => Err(self.discard(response, None)),
+            Disposition::Unknown => Err(self.unknown(response, None)),
             Disposition::Done if self.unusable_done(&response) => {
                 Err(self.unusable(response, None))
             }
@@ -1418,6 +1452,7 @@ mod tests {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
                 allowed_callers: None,
             })]
         }
