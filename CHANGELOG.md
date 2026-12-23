@@ -15,6 +15,35 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.29] — 2026-12-23
+
+### Breaking
+
+- **`Client::beta` adds a flag where it used to replace the header.** The
+  `anthropic-beta` flags are now a set of typed `Beta`s on the client:
+  `Client::beta` takes `impl Into<Beta>` and adds to it, and the new
+  `Client::betas` adds several. A flag added twice is sent once, and the
+  header lists the flags in a fixed order (by id), comma-separated in one
+  header. A string still works and names a flag by its id; a
+  comma-separated string adds each flag it lists. Code that called
+  `.beta(…)` twice to *switch* flags now sends both: set the public
+  `betas` field to drop one.
+- **`Client::beta` (the field, `Arc<Option<String>>`) is now
+  `Client::betas` (`Arc<BTreeSet<Beta>>`).**
+- **`Client::INTERLEAVED_THINKING_BETA` is removed**: use
+  `Beta::InterleavedThinking`.
+
+### Added
+
+- **`Beta`**, the `anthropic-beta` flag type, shaped like `Model`: known
+  flags are variants (`InterleavedThinking` today), any other id is
+  `Beta::Custom`, and a string converts to whichever it names. It is
+  `#[non_exhaustive]`; `Beta::KNOWN` lists the variants and `Beta::name`
+  gives the id. The client sets no flag on its own, per request or
+  otherwise: the API decides what is allowed, and answers an id it does
+  not know (or one the organization has no access to) with a `400`. For
+  one request under other flags, clone the client (cheap) and add them.
+
 ## [1.0.0-alpha.28] — 2026-12-22
 
 ### Breaking
