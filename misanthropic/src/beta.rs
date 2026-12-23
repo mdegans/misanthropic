@@ -34,20 +34,128 @@ pub enum Beta {
     /// [`Speed::Fast`]: crate::prompt::Speed::Fast
     /// [fast mode]: <https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability>
     FastMode,
+    /// `server-side-fallback-2026-07-01`: [`Prompt::fallbacks`]. Without it
+    /// the API rejects the field, and a [`Block::Fallback`] sent back.
+    ///
+    /// [`Prompt::fallbacks`]: crate::Prompt::fallbacks
+    /// [`Block::Fallback`]: crate::prompt::message::Block::Fallback
+    ServerSideFallback,
+    /// `resumption-2026-10-08`: [`Prompt::resumption`] and
+    /// [`Prompt::server_timeout_minutes`].
+    ///
+    /// [`Prompt::resumption`]: crate::Prompt::resumption
+    /// [`Prompt::server_timeout_minutes`]: crate::Prompt::server_timeout_minutes
+    Resumption,
+    /// `context-management-2025-06-27`: [context editing], for a
+    /// [`Prompt::context_management`] with [`ClearToolUses`] or
+    /// [`ClearThinking`].
+    ///
+    /// [context editing]: <https://platform.claude.com/docs/en/build-with-claude/context-editing>
+    /// [`Prompt::context_management`]: crate::Prompt::context_management
+    /// [`ClearToolUses`]: crate::prompt::ClearToolUses
+    /// [`ClearThinking`]: crate::prompt::ClearThinking
+    ContextManagement,
+    /// `compact-2026-01-12`: [compaction at a token threshold], for a
+    /// [`Prompt::context_management`] with [`Compact`]. It covers
+    /// [`ClearToolUses`] too, but not [`ClearThinking`].
+    ///
+    /// [compaction at a token threshold]: <https://platform.claude.com/docs/en/build-with-claude/compaction-threshold>
+    /// [`Prompt::context_management`]: crate::Prompt::context_management
+    /// [`Compact`]: crate::prompt::Compact
+    /// [`ClearToolUses`]: crate::prompt::ClearToolUses
+    /// [`ClearThinking`]: crate::prompt::ClearThinking
+    CompactThreshold,
+    /// `compact-2026-09-04`: [compaction on demand], for a request that sets
+    /// [`Prompt::compaction`] and for every later one that carries the
+    /// signed [`Block::Compaction`] it returned.
+    ///
+    /// [compaction on demand]: <https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand>
+    /// [`Prompt::compaction`]: crate::Prompt::compaction
+    /// [`Block::Compaction`]: crate::prompt::message::Block::Compaction
+    CompactOnDemand,
+    /// `mid-conversation-output-config-2026-07-01`: a new effort level
+    /// partway through a conversation, with [`SystemMessage::effort`].
+    ///
+    /// [`SystemMessage::effort`]: crate::prompt::SystemMessage::effort
+    MidConversationOutputConfig,
+    /// `mid-conversation-system-clear-at-2026-08-21`: system messages
+    /// that last for one turn, with [`SystemMessage::clear_at`].
+    ///
+    /// [`SystemMessage::clear_at`]: crate::prompt::SystemMessage::clear_at
+    MidConversationSystemClearAt,
+    /// `task-budgets-2026-03-13`: a [`TaskBudget`] for a whole agentic loop.
+    ///
+    /// [`TaskBudget`]: crate::prompt::TaskBudget
+    TaskBudgets,
+    /// `thinking-binding-controls-2026-08-01`: [`Thinking::block_binding`]
+    /// on the request, and [`input_transformations`] on the response.
+    ///
+    /// [`Thinking::block_binding`]: crate::prompt::Thinking::block_binding
+    /// [`input_transformations`]: crate::response::Message::input_transformations
+    ThinkingBindingControls,
+    /// `thinking-display-titles-2026-12-01`: [`ThinkingDisplay::Titles`].
+    ///
+    /// [`ThinkingDisplay::Titles`]: crate::prompt::ThinkingDisplay::Titles
+    ThinkingDisplayTitles,
+    /// `thinking-display-updates-2026-08-18`: [`ThinkingDisplay::Updates`].
+    ///
+    /// [`ThinkingDisplay::Updates`]: crate::prompt::ThinkingDisplay::Updates
+    ThinkingDisplayUpdates,
+    /// `message-threads-2026-08-12`: [message threads], for requests that set
+    /// [`Prompt::thread`]. Send it on every request of a thread, with the
+    /// same set of other flags.
+    ///
+    /// [message threads]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
+    /// [`Prompt::thread`]: crate::Prompt::thread
+    MessageThreads,
     /// Any other flag, by its exact id.
     Custom(Cow<'static, str>),
 }
 
 impl Beta {
     /// Every known flag (all variants but [`Custom`](Self::Custom)).
-    pub const KNOWN: &'static [Self] =
-        &[Self::InterleavedThinking, Self::FastMode];
+    pub const KNOWN: &'static [Self] = &[
+        Self::InterleavedThinking,
+        Self::FastMode,
+        Self::ServerSideFallback,
+        Self::Resumption,
+        Self::ContextManagement,
+        Self::CompactThreshold,
+        Self::CompactOnDemand,
+        Self::MidConversationOutputConfig,
+        Self::MidConversationSystemClearAt,
+        Self::TaskBudgets,
+        Self::ThinkingBindingControls,
+        Self::ThinkingDisplayTitles,
+        Self::ThinkingDisplayUpdates,
+        Self::MessageThreads,
+    ];
 
     /// The flag's id as it is sent in the header.
     pub fn name(&self) -> &str {
         match self {
             Self::InterleavedThinking => "interleaved-thinking-2025-05-14",
             Self::FastMode => "fast-mode-2026-02-01",
+            Self::ServerSideFallback => "server-side-fallback-2026-07-01",
+            Self::Resumption => "resumption-2026-10-08",
+            Self::ContextManagement => "context-management-2025-06-27",
+            Self::CompactThreshold => "compact-2026-01-12",
+            Self::CompactOnDemand => "compact-2026-09-04",
+            Self::MidConversationOutputConfig => {
+                "mid-conversation-output-config-2026-07-01"
+            }
+            Self::MidConversationSystemClearAt => {
+                "mid-conversation-system-clear-at-2026-08-21"
+            }
+            Self::TaskBudgets => "task-budgets-2026-03-13",
+            Self::ThinkingBindingControls => {
+                "thinking-binding-controls-2026-08-01"
+            }
+            Self::ThinkingDisplayTitles => "thinking-display-titles-2026-12-01",
+            Self::ThinkingDisplayUpdates => {
+                "thinking-display-updates-2026-08-18"
+            }
+            Self::MessageThreads => "message-threads-2026-08-12",
             Self::Custom(name) => name,
         }
     }

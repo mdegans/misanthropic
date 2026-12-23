@@ -347,6 +347,9 @@ impl IntoElement for &Block {
                     })
                 }
             },
+            // Never shown: a summary can repeat what the system prompt says to
+            // keep from the user.
+            Block::Compaction { .. } => rsx!(),
             Block::Image {
                 image: image @ message::Image::File { .. },
                 ..
@@ -357,10 +360,7 @@ impl IntoElement for &Block {
                     {image.to_string()}
                 })
             }
-            Block::Image {
-                image,
-                cache_control,
-            } => match &opts.image {
+            Block::Image { image, .. } => match &opts.image {
                 opts::Image::Hidden => rsx!(),
                 opts::Image::Placeholder { class } => {
                     rsx!(div {
@@ -654,7 +654,7 @@ impl IntoElement for &Block {
                 }
             }
             // A `tool_reference` is tool-search plumbing, not user content.
-            Block::ToolReference { .. } => rsx!(),
+            Block::ToolReference { .. } | Block::Fallback { .. } => rsx!(),
         }
     }
 }
@@ -774,28 +774,15 @@ mod tests {
         prompt::Prompt {
             system: Some("Be brief.".into()),
             messages: vec![
-                Message {
-                    role: Role::User,
-                    content: "What's 1?".into(),
-                },
-                Message {
-                    role: Role::Assistant,
-                    content: blocks.clone().into(),
-                },
-                Message {
-                    role: Role::User,
-                    content: blocks.into(),
-                },
-                Message {
-                    role: Role::User,
-                    content: block(json!({ "type": "tool_result",
-                        "tool_use_id": "toolu_1", "content": "1" }))
-                    .into(),
-                },
-                Message {
-                    role: Role::System,
-                    content: "Wrap up.".into(),
-                },
+                Message::new(Role::User, "What's 1?"),
+                Message::new(Role::Assistant, blocks.clone()),
+                Message::new(Role::User, blocks),
+                Message::new(
+                    Role::User,
+                    block(json!({ "type": "tool_result",
+                        "tool_use_id": "toolu_1", "content": "1" })),
+                ),
+                Message::new(Role::System, "Wrap up."),
             ],
             ..Default::default()
         }
@@ -821,6 +808,7 @@ mod tests {
         assert!(html.contains("data:image/png;base64,AAAA"));
         assert!(html.contains("https://example.com/a.png"));
         assert!(html.contains("[Document (text/plain)]"));
+        assert!(!html.contains("recipe app"), "summary is hidden: {html}");
     }
 
     #[test]

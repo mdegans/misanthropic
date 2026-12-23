@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     FileId,
-    prompt::Citation,
+    prompt::{Citation, Effort},
     response,
     stream::{ContentMismatch, Delta, DeltaError},
     tool,
@@ -46,7 +46,9 @@ pub enum Role {
     /// after the cached prefix — does not bust the prompt cache.
     ///
     /// Placement is constrained; see [turn order]. Available on
-    /// [Opus 4.8](crate::model::Id::Opus48) and later.
+    /// [Opus 4.8](crate::model::Id::Opus48) and later. A [`SystemMessage`]
+    /// can also last for one turn only ([`clear_at`]) or change the effort
+    /// level ([`effort`]). See [mid-conversation system messages].
     ///
     /// Never place untrusted content (raw tool output, retrieved documents,
     /// web content) in a system turn — keep it in [`tool::Result`] blocks.
@@ -55,6 +57,9 @@ pub enum Role {
     /// [`Prompt::system`]: crate::Prompt::system
     /// [`tool::Result`]: crate::tool::Result
     /// [turn order]: crate::prompt::TurnOrderError
+    /// [`clear_at`]: SystemMessage::clear_at
+    /// [`effort`]: SystemMessage::effort
+    /// [mid-conversation system messages]: <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages>
     System,
 }
 
@@ -244,6 +249,7 @@ pub mod markers {
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "{R}Message"))]
+#[non_exhaustive]
 pub struct RoleMessage<R> {
     /// Who is the message from.
     pub role: R,
@@ -251,6 +257,14 @@ pub struct RoleMessage<R> {
     #[deref]
     #[deref_mut]
     pub content: Content,
+    /// How long the model sees this message. Only a [`System`](Role::System)
+    /// message takes it — see [`SystemMessage::clear_at`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_at: Option<ClearAt>,
+    /// Output settings from this point on. Only a [`System`](Role::System)
+    /// message takes them — see [`SystemMessage::effort`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<MessageOutputConfig>,
 }
 
 /// A message whose [`Role`] is only known at runtime.
@@ -264,7 +278,115 @@ pub type AssistantMessage = RoleMessage<markers::Assistant>;
 
 /// A message guaranteed to be a mid-conversation system turn. See
 /// [`Role::System`] for semantics and placement rules.
+///
+/// Two extras go with the role, each behind a [`Beta`](crate::Beta) flag:
+/// [`clear_at`](SystemMessage::clear_at) and
+/// [`effort`](SystemMessage::effort).
+///
+/// ```
+/// use misanthropic::{
+///     Prompt,
+///     prompt::{Effort, SystemMessage, message::{ClearAt, Role}},
+/// };
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let prompt = Prompt::user("Draft a status update on the migration.")
+///     // Seen for this turn only, then costs nothing.
+///     .add_message(
+///         SystemMessage::from("The reader is on call: under 50 words.")
+///             .clear_at(ClearAt::NextUserMessage),
+///     )?
+///     .add_message((Role::Assistant, "Migration done; no action needed."))?
+///     // From the next user turn on, spend less.
+///     .add_message(SystemMessage::effort(Effort::Low))?
+///     .add_message((Role::User, "Thanks. Now one for the changelog."))?;
+/// # assert_eq!(prompt.messages.len(), 5);
+/// # Ok(())
+/// # }
+/// ```
 pub type SystemMessage = RoleMessage<markers::System>;
+
+/// How long a [`SystemMessage`] stays in front of the model, set with
+/// [`SystemMessage::clear_at`].
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum ClearAt {
+    /// On every request that includes it. The API default.
+    #[default]
+    Never,
+    /// Until a later [`User`](Role::User) message exists (one of only
+    /// [`tool::Result`]s counts): a [turn-scoped] message. Then it stays in
+    /// the history at no token cost.
+    ///
+    /// [turn-scoped]: <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#turn-scoped-system-messages>
+    NextUserMessage,
+}
+
+/// Output settings a [`SystemMessage`] changes partway through a
+/// conversation: [`OutputConfig`]'s per-message counterpart, which takes only
+/// the effort. Needs [`Beta::MidConversationOutputConfig`].
+///
+/// [`OutputConfig`]: crate::prompt::OutputConfig
+/// [`Beta::MidConversationOutputConfig`]: crate::Beta::MidConversationOutputConfig
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct MessageOutputConfig {
+    /// The new [`Effort`] level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+}
+
+impl From<Effort> for MessageOutputConfig {
+    fn from(effort: Effort) -> Self {
+        Self {
+            effort: Some(effort),
+        }
+    }
+}
+
+impl SystemMessage {
+    /// A message with no content that sets a new [`Effort`] level for the
+    /// turns after it, keeping the cached prefix that changing
+    /// [`Prompt::effort`] would lose. The level starts at the next user turn
+    /// with new input, or at the reply when it directly follows such a turn.
+    ///
+    /// The API takes it at any position (see [turn order]). Needs
+    /// [`Beta::MidConversationOutputConfig`]. See [per-message effort].
+    ///
+    /// [`Prompt::effort`]: crate::Prompt::effort
+    /// [turn order]: crate::prompt::TurnOrderError
+    /// [`Beta::MidConversationOutputConfig`]: crate::Beta::MidConversationOutputConfig
+    /// [per-message effort]: <https://platform.claude.com/docs/en/build-with-claude/effort-per-message>
+    pub fn effort(effort: Effort) -> Self {
+        Self::from(Content(vec![])).with_effort(effort)
+    }
+
+    /// Set a new [`Effort`] level along with the content — see
+    /// [`Self::effort`]. The API rejects it on a message that
+    /// [clears](Self::clear_at).
+    pub fn with_effort(mut self, effort: Effort) -> Self {
+        self.output_config = Some(effort.into());
+        self
+    }
+
+    /// Set how long the model sees this message, e.g. a reminder for one
+    /// turn. A cleared message must stay in the history as it was sent, takes
+    /// only text, and takes no [`cache_control`](CacheControl). Needs
+    /// [`Beta::MidConversationSystemClearAt`]. See [turn-scoped messages].
+    ///
+    /// [`Beta::MidConversationSystemClearAt`]: crate::Beta::MidConversationSystemClearAt
+    /// [turn-scoped messages]: <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#turn-scoped-system-messages>
+    pub fn clear_at(mut self, clear_at: ClearAt) -> Self {
+        self.clear_at = Some(clear_at);
+        self
+    }
+}
 
 #[cfg(not(feature = "markdown"))]
 impl<R> std::fmt::Display for RoleMessage<R>
@@ -289,6 +411,22 @@ impl<R> RoleMessage<R> {
     /// [`Display`]: std::fmt::Display
     #[cfg(not(feature = "markdown"))]
     pub const HEADING: &'static str = "### ";
+
+    /// A message of `content` from `role`.
+    pub fn new(role: R, content: impl Into<Content>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            clear_at: None,
+            output_config: None,
+        }
+    }
+
+    /// Whether this message is [`ClearAt::NextUserMessage`]: shown to the
+    /// model for one turn.
+    pub fn is_turn_scoped(&self) -> bool {
+        self.clear_at == Some(ClearAt::NextUserMessage)
+    }
 
     /// Returns Some([`tool::Use`]) if the final [`Content`] [`Block`] is a
     /// [`Block::ToolUse`].
@@ -332,6 +470,17 @@ impl<R> RoleMessage<R> {
     ///
     /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     pub fn unfinished_server_tool_uses(&self) -> impl Iterator<Item = &str> {
+        // The API skips the calls of a model that declined.
+        self.without_result(self.content.after_fallback())
+    }
+
+    /// Ids of the [`ServerToolUse`](Block::ServerToolUse) calls in `blocks`,
+    /// some of this turn's, that are answered by nothing in the turn and
+    /// wait on no client call they made.
+    fn without_result<'a>(
+        &'a self,
+        blocks: &'a [Block],
+    ) -> impl Iterator<Item = &'a str> {
         let settled: std::collections::BTreeSet<&str> = self
             .content
             .iter()
@@ -341,7 +490,7 @@ impl<R> RoleMessage<R> {
                     .or_else(|| block.tool_use()?.caller.as_ref()?.tool_id())
             })
             .collect();
-        self.content
+        blocks
             .iter()
             .filter_map(|block| match block {
                 Block::ServerToolUse { call } => Some(call.id.as_ref()),
@@ -380,6 +529,29 @@ where
         Content::text(text).into()
     }
 
+    /// Whether this is a [`System`](Role::System) message with no content
+    /// that only changes settings ([`SystemMessage::effort`]). The API takes
+    /// one at any position, so [turn order](crate::prompt::TurnOrderError)
+    /// looks through it.
+    pub fn is_directive(&self) -> bool {
+        self.role.role().is_system()
+            && self.content.is_empty()
+            && self
+                .output_config
+                .as_ref()
+                .is_some_and(|config| config.effort.is_some())
+    }
+
+    /// Whether `next`'s content can join this message: both are
+    /// [`System`](Role::System) turns that last as long, and neither changes
+    /// the effort.
+    pub(crate) fn absorbs(&self, next: &SystemMessage) -> bool {
+        self.role.role().is_system()
+            && self.is_turn_scoped() == next.is_turn_scoped()
+            && self.output_config.is_none()
+            && next.output_config.is_none()
+    }
+
     /// A convenience method to fix an incomplete [`Block::Thought`] in the case
     /// of interruption in a streaming context.
     ///
@@ -410,10 +582,15 @@ impl Message {
     /// first violation. (There is no `bool` coercion in Rust — call
     /// [`is_ok`](Result::is_ok) for a predicate, or `?` to propagate.)
     ///
+    /// A [directive](Self::is_directive) may stand anywhere, so either side
+    /// being one is `Ok`: what it stands between is for
+    /// [`Prompt::check_turn_order`](crate::Prompt::check_turn_order), which
+    /// looks through it.
+    ///
     /// Enforces, in order:
     ///
     /// - the user/assistant role alternation plus the mid-conversation
-    ///   [`System`](Role::System) placement rules, with two content-sensitive
+    ///   [`System`](Role::System) placement rules, with content-sensitive
     ///   exceptions on an [`Assistant`](Role::Assistant) tail — a
     ///   [`BadTransition`] otherwise:
     ///   - two adjacent `Assistant` turns when the first carries a
@@ -425,11 +602,19 @@ impl Message {
     ///     (2026-06-12, pinned by the `count_tokens` placement probes): the
     ///     docs' "ending in server tool use" is wrong, so a *paused* turn
     ///     (ending in the in-flight use) is **not** a legal predecessor.
+    ///   - a [`Compaction`](Block::Compaction) block: `Assistant` →
+    ///     `Assistant` when the first ends in one, and `Assistant` →
+    ///     `System` when the first is nothing else (`[text, compaction]` →
+    ///     `system` is a 400; probed on `count_tokens`, 2026-12-23).
     /// - only an `Assistant` continuation may follow a turn with a server
     ///   tool [still in flight](Self::unfinished_server_tool_uses) — an
     ///   [`UnfinishedServerToolUse`] otherwise. A `server_tool_use` left
     ///   without its result 400s once any other turn follows (verified live);
-    ///   a programmatic call awaiting client results is not in flight.
+    ///   a programmatic call awaiting client results is not in flight. One
+    ///   that a model made before it [declined](Block::Fallback) counts too:
+    ///   take it out with [`Content::drop_declined`], unless the prompt is
+    ///   [`resumable`](crate::Prompt::resumable), whose
+    ///   [`check_turn_order`](crate::Prompt::check_turn_order) allows it.
     /// - every client [`ToolUse`](Block::ToolUse) in this turn is answered by
     ///   a matching leading [`ToolResult`](Block::ToolResult) in `next` — an
     ///   [`UnansweredToolUse`] otherwise (#102).
@@ -445,21 +630,38 @@ impl Message {
         &self,
         next: &Self,
     ) -> Result<(), crate::prompt::TurnOrderError> {
+        self.may_precede_if(next, false)
+    }
+
+    /// [`Self::may_precede`], in a [resumable](crate::Prompt::resumable)
+    /// prompt or not: only there does the API skip the unanswered calls of a
+    /// model that declined.
+    pub(crate) fn may_precede_if(
+        &self,
+        next: &Self,
+        resumable: bool,
+    ) -> Result<(), crate::prompt::TurnOrderError> {
         use crate::prompt::TurnOrderError;
         use Role::{Assistant, System, User};
+
+        if self.is_directive() || next.is_directive() {
+            return Ok(());
+        }
 
         let role_ok = matches!(
             (self.role, next.role),
             (User, Assistant)
                 | (Assistant, User)
                 | (User, System)
+                | (System, System)
                 | (System, Assistant)
         ) || (self.role == Assistant
             && next.role == Assistant
-            && self.has_server_tool_use())
+            && (self.has_server_tool_use() || self.ends_in_compaction()))
             || (self.role == Assistant
                 && next.role == System
-                && self.ends_in_server_tool_result());
+                && (self.ends_in_server_tool_result()
+                    || self.is_only_compaction()));
         if !role_ok {
             return Err(TurnOrderError::BadTransition {
                 first: self.clone(),
@@ -469,10 +671,12 @@ impl Message {
 
         // An in-flight server tool admits only its continuation.
         if next.role != Assistant {
-            let unfinished: Vec<String> = self
-                .unfinished_server_tool_uses()
-                .map(String::from)
-                .collect();
+            let blocks = match resumable {
+                true => self.content.after_fallback(),
+                false => &self.content,
+            };
+            let unfinished: Vec<String> =
+                self.without_result(blocks).map(String::from).collect();
             if !unfinished.is_empty() {
                 return Err(TurnOrderError::UnfinishedServerToolUse {
                     message: self.clone(),
@@ -502,6 +706,46 @@ impl Message {
         Ok(())
     }
 
+    /// Whether this turn may be the first: a user turn, or an assistant turn
+    /// whose [`Compaction`](Block::Compaction) block stands in for the
+    /// messages before it.
+    pub(crate) fn may_open(&self) -> bool {
+        match self.role {
+            Role::User => true,
+            Role::Assistant => self.content.iter().any(Block::is_compaction),
+            Role::System => false,
+        }
+    }
+
+    /// Whether the last block is a [`Compaction`](Block::Compaction), so
+    /// that the reply to it is still to come.
+    fn ends_in_compaction(&self) -> bool {
+        self.content.last().is_some_and(Block::is_compaction)
+    }
+
+    /// Whether this is a turn paused after a [`Compact`] edit's summary, so
+    /// that the model is yet to answer. Not an on-demand summary, which
+    /// (alone) is signed: that one opens a conversation, whose next turn is
+    /// the user's.
+    ///
+    /// [`Compact`]: crate::prompt::Compact
+    #[cfg(feature = "chat")]
+    pub(crate) fn paused_on_compaction(&self) -> bool {
+        matches!(
+            self.content.last(),
+            Some(Block::Compaction {
+                signature: None,
+                ..
+            })
+        )
+    }
+
+    /// Whether this turn is a [`Compaction`](Block::Compaction) block and
+    /// nothing else.
+    fn is_only_compaction(&self) -> bool {
+        matches!(self.content.as_slice(), [block] if block.is_compaction())
+    }
+
     /// Whether every [`Block::ToolResult`] in this turn *leads* — i.e. the
     /// results form a contiguous prefix, with no result after a non-result
     /// block. The wire requires `tool_result` blocks to lead their user
@@ -521,10 +765,7 @@ impl Message {
     /// [`ServerToolUse`](Block::ServerToolUse) is excluded: the API answers
     /// those itself.
     pub(crate) fn client_tool_use_ids(&self) -> impl Iterator<Item = &str> {
-        self.content.iter().filter_map(|b| match b {
-            Block::ToolUse { call } => Some(call.id.as_ref()),
-            _ => None,
-        })
+        self.content.tool_uses().map(|call| call.id.as_ref())
     }
 
     /// Ids answered by the *leading* run of [`Block::ToolResult`] blocks (the
@@ -549,10 +790,7 @@ where
     R: Default,
 {
     fn from(content: Content) -> Self {
-        Self {
-            role: R::default(),
-            content,
-        }
+        Self::new(R::default(), content)
     }
 }
 
@@ -602,6 +840,8 @@ macro_rules! marker_conversions {
                 Self {
                     role: Role::$marker,
                     content: message.content,
+                    clear_at: message.clear_at,
+                    output_config: message.output_config,
                 }
             }
         }
@@ -620,6 +860,8 @@ macro_rules! marker_conversions {
                     Ok(Self {
                         role: markers::$marker,
                         content: message.content,
+                        clear_at: message.clear_at,
+                        output_config: message.output_config,
                     })
                 } else {
                     Err(WrongRole {
@@ -671,28 +913,19 @@ where
     T: Into<Content>,
 {
     fn from((role, content): (Role, T)) -> Self {
-        Self {
-            role,
-            content: content.into(),
-        }
+        Self::new(role, content)
     }
 }
 
 impl From<tool::Use> for Message {
     fn from(call: tool::Use) -> Self {
-        Message {
-            role: Role::Assistant,
-            content: call.into(),
-        }
+        Message::new(Role::Assistant, call)
     }
 }
 
 impl From<tool::Result> for Message {
     fn from(result: tool::Result) -> Self {
-        Message {
-            role: Role::User,
-            content: result.into(),
-        }
+        Message::new(Role::User, result)
     }
 }
 
@@ -920,12 +1153,78 @@ impl Content {
 
     /// Every client [`tool::Use`] ([`Block::ToolUse`]), in order. Server tool
     /// calls ([`Block::ServerToolUse`]) are not included — the API runs those.
+    /// Nor are the calls of a model that declined (before a
+    /// [`Block::Fallback`]): they are never to be run.
     /// Raw: a response's [`tool_uses`] is the stop-reason-gated view, the one
     /// to dispatch from.
     ///
     /// [`tool_uses`]: crate::response::Message::tool_uses
     pub fn tool_uses(&self) -> impl Iterator<Item = &tool::Use> {
-        self.0.iter().filter_map(Block::tool_use)
+        self.after_fallback().iter().filter_map(Block::tool_use)
+    }
+
+    /// Index of the last [`Block::Fallback`].
+    fn last_fallback(&self) -> Option<usize> {
+        self.0.iter().rposition(Block::is_fallback)
+    }
+
+    /// The blocks of the model that produced the turn: those after the last
+    /// [`Block::Fallback`], or all of them if there is none.
+    pub fn after_fallback(&self) -> &[Block] {
+        &self.0[self.last_fallback().map_or(0, |i| i + 1)..]
+    }
+
+    /// Remove, and return, what a model that declined midway through a
+    /// stream left before the last [`Block::Fallback`] that the API [won't
+    /// take back]: its thinking, its client calls, and server calls without
+    /// a result. Its text stays, as the next model continued from it.
+    ///
+    /// A cache breakpoint on one of them moves back to the nearest kept block
+    /// that can hold it. With none before it, it goes with its block.
+    ///
+    /// [`Prompt::seat`] does this. Don't, for a [resumable] turn: that goes
+    /// back whole.
+    ///
+    /// [won't take back]: <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/responses#send-the-turn-back>
+    /// [`Prompt::seat`]: crate::Prompt::seat
+    /// [resumable]: crate::Prompt::resumable
+    pub fn drop_declined(&mut self) -> Vec<Block> {
+        let Some(end) = self.last_fallback() else {
+            return Vec::new();
+        };
+        let answered: std::collections::BTreeSet<String> = self
+            .iter()
+            .filter_map(Block::server_tool_result_id)
+            .map(String::from)
+            .collect();
+        let keep = |block: &Block| match block {
+            Block::Thought { .. }
+            | Block::RedactedThought { .. }
+            | Block::ToolUse { .. } => false,
+            Block::ServerToolUse { call } => {
+                answered.contains(call.id.as_ref())
+            }
+            _ => true,
+        };
+        let mut kept: Vec<Block> = Vec::with_capacity(self.len());
+        let mut dropped = Vec::new();
+        for block in self.0.drain(..end) {
+            if keep(&block) {
+                kept.push(block);
+                continue;
+            }
+            // A breakpoint isn't lost with its block.
+            if let Some(marker) = block.cache_control()
+                && let Some(holder) =
+                    kept.iter_mut().rfind(|b| b.cache_slot().is_some())
+                && !holder.is_cached()
+            {
+                holder.cache_with(marker.clone());
+            }
+            dropped.push(block);
+        }
+        self.0.splice(0..0, kept);
+        dropped
     }
 
     /// Push a [`Delta`] into the final [`Block`]. The types must be compatible
@@ -1166,6 +1465,15 @@ impl TryFrom<Block> for Thought {
 }
 
 impl Content {
+    /// The latest summary among the [`Compaction`](Block::Compaction)
+    /// blocks; `None` when there is no such block, or none with a summary.
+    pub fn compaction_summary(&self) -> Option<&str> {
+        self.iter().rev().find_map(|block| match block {
+            Block::Compaction { content, .. } => content.as_deref(),
+            _ => None,
+        })
+    }
+
     /// The thinking blocks, in order
     pub fn thoughts(&self) -> impl Iterator<Item = Thought> + '_ {
         self.iter()
@@ -1247,12 +1555,57 @@ pub enum Block {
         #[serde(rename = "data")]
         signature: Cow<'static, str>,
     },
+    /// The API's summary of the conversation before it, from a [`Compact`]
+    /// edit (unsigned) or a [`Compaction`] request (signed). Send it back
+    /// exactly as it came: the edit's after the messages it summarizes, which
+    /// the API then ignores, and the request's *first, in place of* them.
+    ///
+    /// Not shown by default, as it can repeat what the system prompt says to
+    /// keep from the user. See [compaction].
+    ///
+    /// [`Compact`]: crate::prompt::Compact
+    /// [`Compaction`]: crate::prompt::Compaction
+    /// [compaction]: <https://platform.claude.com/docs/en/build-with-claude/compaction>
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    Compaction {
+        /// The summary; `None` when the API could not write one, and then it
+        /// ignores the block, so keep the messages.
+        ///
+        /// # Security
+        ///
+        /// As with a [`Thought`](Block::Thought), the `langsan` feature does
+        /// not apply here: the signature covers this text.
+        #[serde(default)]
+        content: Option<Cow<'static, str>>,
+        /// Opaque metadata of the API's, kept to be sent back.
+        #[serde(default)]
+        encrypted_content: Option<Cow<'static, str>>,
+        /// Signature over the summary, on a block from a [`Compaction`]
+        /// request.
+        ///
+        /// [`Compaction`]: crate::prompt::Compaction
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<Cow<'static, str>>,
+        /// The `tool_addition` and `tool_removal` blocks of the summarized
+        /// messages, kept as they came. Sent only with the
+        /// `inline-tools-2026-09-15` flag.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_changes: Option<Vec<serde_json::Value>>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     /// Image content.
     #[cfg_attr(not(feature = "markdown"), display("{}", image))]
     Image {
         #[serde(rename = "source")]
         /// The image: embedded, or a reference to one.
         image: Image,
+        /// What the API may do to the image before the model sees it. See
+        /// [`Block::image_with`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transformations: Option<ImageTransformations>,
         /// Use prompt caching. See [`Block::cache`] for more information.
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
@@ -1474,6 +1827,26 @@ pub enum Block {
         /// the input side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<tool::Caller>,
+    },
+    /// Where one model declined and another took over, with
+    /// [`Prompt::fallbacks`]: the blocks after it are the second model's.
+    /// Send it back where it was, with [`Beta::ServerSideFallback`].
+    ///
+    /// Each model that ran and declined leaves one, so there is none when the
+    /// API went straight to the fallback model: see
+    /// [`response::Message::used_fallback`] for which kind answered.
+    ///
+    /// [`Prompt::fallbacks`]: crate::Prompt::fallbacks
+    /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    Fallback {
+        /// The model that declined.
+        from: super::FallbackInfo,
+        /// The model that took over.
+        to: super::FallbackInfo,
+        /// Why.
+        trigger: super::FallbackTrigger,
     },
 }
 
@@ -2259,6 +2632,26 @@ impl Block {
         }
     }
 
+    /// [`Image`] content block with [`ImageTransformations`]. For the
+    /// defaults, an [`Image`] converts into a [`Block`] by itself.
+    ///
+    /// ```rust
+    /// use misanthropic::prompt::message::{Block, Image, OversizedImage};
+    ///
+    /// let screenshot = Image::from_url("https://example.com/screen.png");
+    /// let block = Block::image_with(screenshot, OversizedImage::Error);
+    /// ```
+    pub fn image_with(
+        image: impl Into<Image>,
+        transformations: impl Into<ImageTransformations>,
+    ) -> Self {
+        Self::Image {
+            image: image.into(),
+            transformations: Some(transformations.into()),
+            cache_control: None,
+        }
+    }
+
     /// [`Document`] content block, from a [`DocumentSource`] or an uploaded
     /// [`File`]. Use [`document_with_citations`] to enable [`Citation`]s.
     ///
@@ -2310,6 +2703,33 @@ impl Block {
         }
     }
 
+    /// An unsigned [`Compaction`](Block::Compaction), as a
+    /// [`Compact`](crate::prompt::Compact) edit writes it. (The API makes
+    /// these: this is for providers and tests.)
+    pub fn compaction(summary: impl Into<Cow<'static, str>>) -> Self {
+        Self::Compaction {
+            content: Some(summary.into()),
+            encrypted_content: None,
+            signature: None,
+            tool_changes: None,
+            cache_control: None,
+        }
+    }
+
+    /// A [`Fallback`](Block::Fallback), where the model `from` declined and
+    /// `to` took over.
+    pub fn fallback(
+        from: impl Into<crate::model::Model>,
+        to: impl Into<crate::model::Model>,
+        trigger: super::FallbackTrigger,
+    ) -> Self {
+        Self::Fallback {
+            from: super::FallbackInfo::new(from),
+            to: super::FallbackInfo::new(to),
+            trigger,
+        }
+    }
+
     /// Is a [`Thought`] and also complete (signature is not empty).
     ///
     /// [`Thought`]: Block::Thought
@@ -2343,6 +2763,7 @@ impl Block {
             Self::Text { .. }
             | Self::Thought { .. }
             | Self::RedactedThought { .. }
+            | Self::Compaction { .. }
             | Self::Image { .. }
             | Self::Document { .. }
             | Self::SearchResult { .. }
@@ -2350,7 +2771,8 @@ impl Block {
             | Self::ToolUse { .. }
             | Self::ToolResult { .. }
             | Self::ServerToolUse { .. }
-            | Self::ToolReference { .. } => None,
+            | Self::ToolReference { .. }
+            | Self::Fallback { .. } => None,
         }
     }
 
@@ -2475,6 +2897,22 @@ impl Block {
                 // Lhs is empty, so we just assign. Thought is now complete.
                 *signature = delta_signature;
             }
+            // The whole summary arrives in one delta. (On demand, it arrives
+            // in the block's start instead.)
+            (
+                Block::Compaction {
+                    content,
+                    encrypted_content,
+                    ..
+                },
+                Delta::Compaction {
+                    content: delta_content,
+                    encrypted_content: delta_encrypted,
+                },
+            ) if content.is_none() => {
+                *content = delta_content;
+                *encrypted_content = delta_encrypted;
+            }
             // A citations delta appends a single citation to a text block.
             (
                 Block::Text { citations, .. },
@@ -2489,6 +2927,7 @@ impl Block {
                     Block::RedactedThought { .. } => {
                         stringify!(Block::RedactedThinking)
                     }
+                    Block::Compaction { .. } => stringify!(Block::Compaction),
                     Block::ToolUse { .. } => stringify!(Block::ToolUse),
                     Block::ToolResult { .. } => stringify!(Block::ToolResult),
                     Block::ServerToolUse { .. } => {
@@ -2515,6 +2954,7 @@ impl Block {
                     Block::ToolReference { .. } => {
                         stringify!(Block::ToolReference)
                     }
+                    Block::Fallback { .. } => stringify!(Block::Fallback),
                     Block::Image { .. } => stringify!(Block::Image),
                     Block::Document { .. } => stringify!(Block::Document),
                     Block::SearchResult { .. } => {
@@ -2649,6 +3089,7 @@ impl Block {
 
         match self {
             Self::Text { cache_control, .. }
+            | Self::Compaction { cache_control, .. }
             | Self::Image { cache_control, .. }
             | Self::Document { cache_control, .. }
             | Self::SearchResult {
@@ -2672,7 +3113,8 @@ impl Block {
             | Self::CodeExecutionToolResult { .. }
             | Self::BashCodeExecutionToolResult { .. }
             | Self::TextEditorCodeExecutionToolResult { .. }
-            | Self::ToolReference { .. } => None,
+            | Self::ToolReference { .. }
+            | Self::Fallback { .. } => None,
         }
     }
 
@@ -2682,6 +3124,7 @@ impl Block {
 
         match self {
             Self::Text { cache_control, .. }
+            | Self::Compaction { cache_control, .. }
             | Self::Image { cache_control, .. }
             | Self::Document { cache_control, .. }
             | Self::SearchResult {
@@ -2705,7 +3148,8 @@ impl Block {
             | Self::CodeExecutionToolResult { .. }
             | Self::BashCodeExecutionToolResult { .. }
             | Self::TextEditorCodeExecutionToolResult { .. }
-            | Self::ToolReference { .. } => None,
+            | Self::ToolReference { .. }
+            | Self::Fallback { .. } => None,
         }
     }
 
@@ -2727,6 +3171,9 @@ impl Block {
             Self::Thought {
                 thought: thinking, ..
             } => thinking.len(),
+            Self::Compaction { content, .. } => {
+                content.as_deref().map_or(0, str::len)
+            }
             Self::Image { image, .. } => image.len(),
             Self::Document { source, .. } => source.len(),
             Self::SearchResult { result } => result.len(),
@@ -2741,7 +3188,8 @@ impl Block {
             | Self::CodeExecutionToolResult { .. }
             | Self::BashCodeExecutionToolResult { .. }
             | Self::TextEditorCodeExecutionToolResult { .. }
-            | Self::ToolReference { .. } => 0,
+            | Self::ToolReference { .. }
+            | Self::Fallback { .. } => 0,
         }
     }
 }
@@ -2837,8 +3285,33 @@ impl crate::markdown::ToMarkdown for Block {
                     " (redacted)",
                 ))
             }
-            Block::RedactedThought { .. } | Block::ToolReference { .. } => {
+            // Nor is a handover: which model answered is metadata.
+            Block::RedactedThought { .. }
+            | Block::ToolReference { .. }
+            | Block::Fallback { .. } => Box::new(std::iter::empty()),
+            Block::Compaction { .. } if !options.compaction => {
                 Box::new(std::iter::empty())
+            }
+            // Always labelled: a summary is nobody's turn.
+            Block::Compaction { content: None, .. } => Box::new(
+                crate::markdown::label_events("Compaction", " (no summary)"),
+            ),
+            Block::Compaction {
+                content: Some(summary),
+                ..
+            } => {
+                let body: Box<dyn Iterator<Item = Event<'_>>> =
+                    if options.verbatim {
+                        Box::new(crate::markdown::verbatim_events(summary))
+                    } else {
+                        Box::new(pulldown_cmark::Parser::new_ext(
+                            summary,
+                            options.inner,
+                        ))
+                    };
+                Box::new(
+                    crate::markdown::label_events("Compaction", "").chain(body),
+                )
             }
             // Readable: the result's own renderer, as for a call
             Block::ToolResult { result } if options.readable_tools => {
@@ -2916,6 +3389,7 @@ impl From<Image> for Block {
     fn from(image: Image) -> Self {
         Self::Image {
             image,
+            transformations: None,
             cache_control: None,
         }
     }
@@ -3253,6 +3727,77 @@ impl std::fmt::Display for SearchResult {
     }
 }
 
+/// Content of a custom-content [`DocumentSource`]: one string, or
+/// [`DocumentChunk`]s that each can be cited. The API cites a string as a
+/// single chunk. Converts from a string, or a `Vec` or array of chunks;
+/// collect any other iterator.
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[serde(untagged)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum DocumentContent {
+    /// The whole content as one string.
+    Text(Cow<'static, str>),
+    /// Chunks of text, citable one by one, and images.
+    Chunks(Vec<DocumentChunk>),
+}
+
+impl From<&'static str> for DocumentContent {
+    fn from(text: &'static str) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+impl From<String> for DocumentContent {
+    fn from(text: String) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+impl<T> From<Vec<T>> for DocumentContent
+where
+    T: Into<DocumentChunk>,
+{
+    fn from(chunks: Vec<T>) -> Self {
+        chunks.into_iter().collect()
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for DocumentContent
+where
+    T: Into<DocumentChunk>,
+{
+    fn from(chunks: [T; N]) -> Self {
+        chunks.into_iter().collect()
+    }
+}
+
+/// [`Chunks`](DocumentContent::Chunks): strings, [`ContentText`]s,
+/// [`Image`]s or [`DocumentChunk`]s.
+impl<T> FromIterator<T> for DocumentContent
+where
+    T: Into<DocumentChunk>,
+{
+    fn from_iter<I>(chunks: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+    {
+        Self::Chunks(chunks.into_iter().map(Into::into).collect())
+    }
+}
+
+impl DocumentContent {
+    /// Returns the number of bytes in the content. See [`Block::len`].
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Chunks(chunks) => chunks.iter().map(DocumentChunk::len).sum(),
+        }
+    }
+}
+
 /// Source of a [`Document`] content block. Analogous to [`Image`] for image
 /// content.
 ///
@@ -3285,8 +3830,8 @@ pub enum DocumentSource {
     },
     /// Custom content blocks (the caller controls citation granularity).
     Content {
-        /// The chunks.
-        content: Vec<DocumentChunk>,
+        /// The content.
+        content: DocumentContent,
     },
     /// Reference to a PDF or plain text file uploaded with the
     /// [Files API](crate::files).
@@ -3318,15 +3863,11 @@ impl DocumentSource {
         }
     }
 
-    /// Create a custom content document source from chunks: strings,
-    /// [`Image`]s or [`DocumentChunk`]s.
-    pub fn from_content<C>(chunks: C) -> Self
-    where
-        C: IntoIterator,
-        C::Item: Into<DocumentChunk>,
-    {
+    /// Create a custom content document source from a string, or from chunks:
+    /// strings, [`Image`]s or [`DocumentChunk`]s.
+    pub fn from_content(content: impl Into<DocumentContent>) -> Self {
         Self::Content {
-            content: chunks.into_iter().map(Into::into).collect(),
+            content: content.into(),
         }
     }
 
@@ -3355,9 +3896,7 @@ impl DocumentSource {
                 data.len()
             }
             Self::Url { url } => url.len(),
-            Self::Content { content } => {
-                content.iter().map(DocumentChunk::len).sum()
-            }
+            Self::Content { content } => content.len(),
             Self::File { file_id } => file_id.as_str().len(),
         }
     }
@@ -3375,8 +3914,15 @@ impl std::fmt::Display for DocumentSource {
             Self::PlainText { .. } => {
                 write!(f, "[Document (text/plain)]")
             }
-            Self::Content { content } => {
-                write!(f, "[Document ({} blocks)]", content.len())
+            Self::Content {
+                content: DocumentContent::Text(_),
+            } => {
+                write!(f, "[Document (text)]")
+            }
+            Self::Content {
+                content: DocumentContent::Chunks(chunks),
+            } => {
+                write!(f, "[Document ({} blocks)]", chunks.len())
             }
             Self::File { file_id } => {
                 write!(f, "[Document (file:{file_id})]")
@@ -3492,6 +4038,44 @@ impl Image {
             Self::File { file_id } => file_id.as_str().len(),
         }
     }
+}
+
+/// What the API may do to an [`Image`] before the model sees it, set with
+/// [`Block::image_with`]. An omitted setting keeps its default.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct ImageTransformations {
+    /// What to do with an image over the model's maximum size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversized_image: Option<OversizedImage>,
+}
+
+impl From<OversizedImage> for ImageTransformations {
+    fn from(oversized_image: OversizedImage) -> Self {
+        Self {
+            oversized_image: Some(oversized_image),
+        }
+    }
+}
+
+/// What the API does with an [`Image`] over the model's [maximum size].
+///
+/// [maximum size]: <https://platform.claude.com/docs/en/build-with-claude/vision#evaluate-image-size>
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq, Eq))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum OversizedImage {
+    /// Scale it down to fit, without telling you: the default.
+    Downsize,
+    /// Refuse the request with a `400` that names the largest size that
+    /// fits, so that [coordinates] always refer to the image you sent.
+    ///
+    /// [coordinates]: <https://platform.claude.com/docs/en/build-with-claude/vision-coordinates>
+    Error,
 }
 
 /// Errors that can occur when decoding an [`Image`].
@@ -3728,6 +4312,7 @@ pub(crate) mod tests {
             json!({ "type": "text", "text": "<thinking>hmm</thinking>Hi!" }),
             json!({ "type": "thinking", "thinking": "hmm", "signature": "s" }),
             json!({ "type": "redacted_thinking", "data": "r" }),
+            json!({ "type": "compaction", "content": null }),
             json!({ "type": "image", "source": {
                 "type": "base64", "media_type": "image/png", "data": "AAAA"
             }}),
@@ -3756,6 +4341,7 @@ pub(crate) mod tests {
         .into_iter()
         .map(|value| serde_json::from_value(value).unwrap());
         let fixtures = [
+            include_str!("../../test/data/context/compaction.json"),
             include_str!("../../test/data/server_tools/server_tool_use.json"),
             include_str!(
                 "../../test/data/server_tools/web_search_result.json"
@@ -3807,6 +4393,88 @@ pub(crate) mod tests {
             );
             let _ = block.len();
         }
+    }
+
+    /// Where a compaction block may stand, as the API has it (probed on
+    /// `count_tokens`, 2026-12-23).
+    #[test]
+    fn a_compaction_block_relaxes_turn_order() {
+        use crate::Prompt;
+
+        let summary: Block = serde_json::from_str(include_str!(
+            "../../test/data/context/compaction.json"
+        ))
+        .unwrap();
+        let alone = || Message::from((Role::Assistant, summary.clone()));
+        let after_text = || {
+            Message::from((
+                Role::Assistant,
+                vec![Block::text("Hm."), summary.clone()],
+            ))
+        };
+        let user = || Message::from((Role::User, "Hi"));
+        let assistant = || Message::from((Role::Assistant, "Hello."));
+        let system = || Message::from((Role::System, "Be brief."));
+
+        for (turns, legal) in [
+            (vec![alone(), user()], true),
+            // The reply that came while the summary was being written.
+            (vec![alone(), assistant(), user()], true),
+            (vec![alone(), system()], true),
+            (vec![user(), alone(), assistant()], true),
+            (vec![after_text(), user()], true),
+            (vec![user(), after_text(), system()], false),
+            (vec![user(), assistant(), system()], false),
+            (vec![user(), assistant(), assistant()], false),
+            (vec![assistant(), user()], false),
+        ] {
+            let checked = Prompt::default().messages(turns.clone());
+            assert_eq!(checked.is_ok(), legal, "{turns:?}");
+            let pushed = turns
+                .into_iter()
+                .try_fold(Prompt::default(), Prompt::add_message);
+            assert_eq!(pushed.is_ok(), legal);
+        }
+    }
+
+    #[test]
+    fn compaction_summary_is_the_latest() {
+        let block = |content: Option<&'static str>| Block::Compaction {
+            content: content.map(Into::into),
+            encrypted_content: None,
+            signature: None,
+            tool_changes: None,
+            cache_control: None,
+        };
+        let content = |blocks: Vec<Block>| Content::from(blocks);
+        assert_eq!(content(vec!["a".into()]).compaction_summary(), None);
+        assert_eq!(content(vec![block(None)]).compaction_summary(), None);
+        assert_eq!(
+            content(vec![block(Some("a")), block(Some("b")), "c".into()])
+                .compaction_summary(),
+            Some("b")
+        );
+        assert_eq!(block(Some("abc")).len(), 3);
+        assert_eq!(block(None).len(), 0);
+    }
+
+    /// The whole summary is one delta: a second does not append.
+    #[test]
+    fn a_compaction_block_takes_one_delta() {
+        let mut block: Block =
+            serde_json::from_value(json!({ "type": "compaction" })).unwrap();
+        let delta = || Delta::Compaction {
+            content: Some("Lamps.".into()),
+            encrypted_content: Some("x".into()),
+        };
+        block.merge_deltas([delta()]).unwrap();
+        assert!(matches!(
+            &block,
+            Block::Compaction { content: Some(c), encrypted_content: Some(e), .. }
+                if c == "Lamps." && e == "x"
+        ));
+        assert!(block.merge_deltas([delta()]).is_err());
+        assert!(delta().merge(delta()).is_err());
     }
 
     #[test]
@@ -3957,10 +4625,10 @@ pub(crate) mod tests {
     #[test]
     fn message_accessors_and_conversions() {
         let call = crate::tool::Use::new("python", json!({})).with_id("t");
-        let asked = Message {
-            role: Role::Assistant,
-            content: vec![Block::text("Running."), call.clone().into()].into(),
-        };
+        let asked = Message::new(
+            Role::Assistant,
+            vec![Block::text("Running."), call.clone().into()],
+        );
         assert_eq!(asked.tool_use().unwrap().id, "t");
         assert!(asked.server_tool_use().is_none());
         assert!(asked.tool_result().is_none());
@@ -3969,10 +4637,7 @@ pub(crate) mod tests {
             "../../test/data/server_tools/server_tool_use.json"
         ))
         .unwrap();
-        let searched = Message {
-            role: Role::Assistant,
-            content: server.into(),
-        };
+        let searched = Message::new(Role::Assistant, server);
         assert!(searched.server_tool_use().is_some());
         assert!(searched.tool_use().is_none());
 
@@ -4068,14 +4733,17 @@ pub(crate) mod tests {
             "../../test/data/requests/content_with_image.json"
         ));
         let Block::Document {
-            source: DocumentSource::Content { content },
+            source:
+                DocumentSource::Content {
+                    content: DocumentContent::Chunks(chunks),
+                },
             ..
         } = &content[0]
         else {
             panic!("expected custom content");
         };
         assert!(matches!(
-            content[..],
+            chunks[..],
             [
                 DocumentChunk::Text { .. },
                 DocumentChunk::Image { .. },
@@ -4203,6 +4871,96 @@ pub(crate) mod tests {
         assert!(matches!(
             Block::tool_reference("python"),
             Block::ToolReference { tool_name } if tool_name == "python"
+        ));
+    }
+
+    /// A breakpoint on a declining model's call outlives the call.
+    #[test]
+    fn dropping_declined_blocks_keeps_the_breakpoint() {
+        use crate::prompt::{FallbackInfo, FallbackTrigger};
+
+        let fallback = || Block::Fallback {
+            from: FallbackInfo::new(crate::Id::Opus56),
+            to: FallbackInfo::new(crate::Id::Opus5),
+            trigger: FallbackTrigger::Refusal { category: None },
+        };
+        let mut call = Block::from(
+            crate::tool::Use::new("f", serde_json::json!({})).with_id("x"),
+        );
+        call.cache_1h();
+
+        let mut turn = Content(vec!["One.".into(), call.clone(), fallback()]);
+        assert_eq!(turn.drop_declined(), [call.clone()]);
+        assert_eq!(turn[0].cache_control(), Some(&CacheControl::one_hour()));
+        assert!(turn[1].is_fallback());
+
+        // One already there stays as it is.
+        let mut marked = Block::from("One.");
+        marked.cache();
+        let mut turn = Content(vec![marked.clone(), call.clone(), fallback()]);
+        turn.drop_declined();
+        assert_eq!(turn[0], marked);
+
+        // Nothing before it can hold one.
+        let mut turn = Content(vec![call, fallback(), "Two.".into()]);
+        turn.drop_declined();
+        assert!(!turn.has_cache());
+    }
+
+    /// Live (Haiku 4.5, 2026-12-23): the API accepts these requests' forms,
+    /// and each is sent back out as it was read.
+    #[test]
+    fn captured_document_and_image_requests_round_trip() {
+        use crate::{Prompt, utils::roundtrip};
+
+        let prompt: Prompt = roundtrip(include_str!(
+            "../../test/data/documents/requests/content_string.json"
+        ));
+        let Block::Document { source, .. } = &prompt.messages[0].content[0]
+        else {
+            panic!("expected a document");
+        };
+        assert_eq!(source.to_string(), "[Document (text)]");
+        assert_eq!(source.len(), 38);
+
+        let prompt: Prompt = roundtrip(include_str!(
+            "../../test/data/images/requests/oversized_error.json"
+        ));
+        assert!(matches!(
+            &prompt.messages[0].content[0],
+            Block::Image {
+                transformations: Some(ImageTransformations {
+                    oversized_image: Some(OversizedImage::Error),
+                }),
+                ..
+            }
+        ));
+
+        // An empty object is the same as none, and stays one.
+        let _: Block = roundtrip(
+            r#"{"type":"image","source":{"type":"url","url":"u"},
+                "transformations":{}}"#,
+        );
+    }
+
+    /// Live (Haiku 4.5, 2026-12-23): string content is cited as one block.
+    #[test]
+    fn captured_string_content_is_one_citable_block() {
+        let reply: crate::response::Message =
+            crate::utils::roundtrip(include_str!(
+                "../../test/data/documents/content_string.response.json"
+            ));
+        assert!(matches!(
+            &reply.inner.content[0],
+            Block::Text { citations: Some(citations), .. }
+                if matches!(
+                    citations[..],
+                    [Citation::ContentBlockLocation {
+                        start_block_index: 0,
+                        end_block_index: 1,
+                        ..
+                    }]
+                )
         ));
     }
 
@@ -4818,10 +5576,7 @@ pub(crate) mod tests {
     fn test_message_is_empty() {
         let message: Message = (Role::User, "Hello, world!").into();
         assert!(!message.is_empty());
-        let message: Message = Message {
-            role: Role::User,
-            content: Content(vec![]),
-        };
+        let message: Message = Message::new(Role::User, Content(vec![]));
         assert!(message.is_empty());
     }
 
@@ -4936,10 +5691,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_message_len() {
-        let mut message = Message {
-            role: Role::User,
-            content: Content::text("Hello, world!"),
-        };
+        let mut message =
+            Message::new(Role::User, Content::text("Hello, world!"));
 
         assert_eq!(message.len(), 1); // one text block
 
@@ -4951,10 +5704,10 @@ pub(crate) mod tests {
     #[test]
     fn test_from_response_message() {
         let response = response::Message {
-            inner: Message {
-                role: Role::Assistant,
-                content: Content::text("Hello, world!"),
-            }
+            inner: Message::new(
+                Role::Assistant,
+                Content::text("Hello, world!"),
+            )
             .try_into()
             .unwrap(),
             id: "msg_123".into(),
@@ -4966,6 +5719,9 @@ pub(crate) mod tests {
             usage: Default::default(),
             container: None,
             diagnostics: None,
+            incomplete_content: None,
+            context_management: None,
+            input_transformations: None,
         };
 
         let message: Message = response.into();
@@ -5050,10 +5806,7 @@ pub(crate) mod tests {
         use crate::markdown::ToMarkdown;
 
         // test user heading, single block
-        let message = Message {
-            role: Role::User,
-            content: Content::text("Hello, world!"),
-        };
+        let message = Message::new(Role::User, Content::text("Hello, world!"));
 
         let opts = crate::markdown::Options::default()
             .with_tool_use()
@@ -5065,13 +5818,10 @@ pub(crate) mod tests {
         );
 
         // test assistant heading, multiple blocks
-        let message = Message {
-            role: Role::Assistant,
-            content: Content(vec![
-                "Hello, world!".into(),
-                "How are you?".into(),
-            ]),
-        };
+        let message = Message::new(
+            Role::Assistant,
+            Content(vec!["Hello, world!".into(), "How are you?".into()]),
+        );
 
         assert_eq!(
             message.markdown_custom(opts).unwrap().to_string(),

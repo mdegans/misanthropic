@@ -479,6 +479,11 @@ required-features = ["client"]
 doc-scrape-examples = true
 
 [[example]]
+name = "message_threads"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
 name = "triage_stream"
 required-features = ["client"]
 doc-scrape-examples = true
@@ -555,6 +560,11 @@ doc-scrape-examples = true
 
 [[example]]
 name = "prompt_caching"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "compaction"
 required-features = ["client"]
 doc-scrape-examples = true
 

@@ -1006,6 +1006,81 @@ fn result_variants_have_constructors() {
     assert_eq!(missed.missed_input_tokens(), Some(7));
 }
 
+/// So are those of context management, fallbacks and resumption.
+#[test]
+fn newer_payloads_have_constructors() {
+    use misanthropic::{
+        Id,
+        prompt::{
+            FallbackTrigger,
+            message::{AssistantMessage, Block, Content},
+        },
+        response::{
+            AppliedEdit, BindingMismatch, ContextManagement, IncompleteBlock,
+            InputTransformation, Iteration, IterationKind,
+            KnownInputTransformation as Transformed, Message, RefusalCategory,
+            ResumptionStatus, StopDetails, StopReason, TokenCounts, Usage,
+        },
+        stream::{Delta, Event, MessageDelta},
+    };
+
+    let details = StopDetails::default()
+        .kind(StopReason::MaxTokens)
+        .recommended_model(Id::Opus5)
+        .fallback_credit("dG9rZW4=", false)
+        .resumption(ResumptionStatus::available("dG9rZW4="));
+    let counts = TokenCounts::new(1, 2);
+    let usage = Usage::from(counts).iterations([
+        Iteration::new(IterationKind::Message, counts).model(Id::Opus56),
+        Iteration::new(IterationKind::FallbackMessage, counts).model(Id::Opus5),
+    ]);
+    let dropped = InputTransformation::from(Transformed::thinking_dropped(
+        "messages.1.content.0",
+        BindingMismatch::Prefix,
+    ));
+    let content = vec![
+        Block::compaction("So far."),
+        Block::fallback(
+            Id::Opus56,
+            Id::Opus5,
+            FallbackTrigger::refusal(RefusalCategory::Bio),
+        ),
+    ];
+    let message =
+        Message::builder(Id::Opus5, AssistantMessage::from(Content(content)))
+            .stop_reason(StopReason::MaxTokens)
+            .stop_details(Box::new(details))
+            .usage(usage)
+            .incomplete_content(vec![IncompleteBlock::text("An ind")])
+            .context_management(Box::new(ContextManagement::new([
+                AppliedEdit::clear_tool_uses(2, 100),
+                AppliedEdit::clear_thinking(1, 10),
+            ])))
+            .input_transformations(vec![dropped])
+            .build();
+    assert!(message.used_fallback());
+    assert!(message.resumption_token().is_some());
+    assert_eq!(message.usage.billed().input_tokens, 2);
+    let back: Message =
+        serde_json::from_value(serde_json::to_value(&message).unwrap())
+            .unwrap();
+    assert_eq!(
+        back.stop_details.unwrap().kind,
+        message.stop_details.unwrap().kind
+    );
+
+    let types = [
+        Event::content_block_delta(0, Delta::compaction("So far.")),
+        Event::content_block_stop(0),
+        Event::message_delta(MessageDelta::default(), Usage::from(counts)),
+    ]
+    .map(|event| json!(event)["type"].as_str().unwrap().to_owned());
+    assert_eq!(
+        types,
+        ["content_block_delta", "content_block_stop", "message_delta"]
+    );
+}
+
 /// Captured 2026-12-23: the id is a path segment, the list's `limit` stays
 /// off, and an unknown model is a `NotFound`.
 #[tokio::test]
@@ -1180,7 +1255,7 @@ async fn one_file_is_found_downloaded_and_deleted() {
 
     let file = client.file(FILE_ID).await.unwrap();
     assert_eq!(client.download_file(&file).await.unwrap(), [0, 159, 146]);
-    let Error::Anthropic(AnthropicError::InvalidRequest { message }) =
+    let Error::Anthropic(AnthropicError::InvalidRequest { message, .. }) =
         client.download_file(&file).await.unwrap_err()
     else {
         panic!("expected the API's refusal");
@@ -1192,4 +1267,56 @@ async fn one_file_is_found_downloaded_and_deleted() {
     client.file("../models").await.unwrap_err();
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.last().unwrap().url.path(), "/v1/files/..%2Fmodels");
+}
+
+#[tokio::test]
+async fn a_lost_thread_is_replayed_in_full() {
+    let (server, client) = setup().await;
+    let client = client.beta(Beta::MessageThreads);
+    let responses = [
+        (
+            200,
+            include_str!("../test/data/threads/create.response.json"),
+        ),
+        (
+            404,
+            include_str!("../test/data/threads/not_found.error.json"),
+        ),
+        (
+            200,
+            include_str!("../test/data/threads/continue.response.json"),
+        ),
+    ];
+    for (status, body) in responses {
+        Mock::given(method("POST"))
+            .and(header("anthropic-beta", "message-threads-2026-08-12"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+
+    let mut conversation = prompt().system("Be brief.");
+    let reply = client.message(conversation.on_thread(None)).await.unwrap();
+    let thread = reply.thread();
+    conversation.push_message(reply).unwrap();
+    conversation
+        .push_message((Role::User, "What is my word?"))
+        .unwrap();
+
+    let error = client
+        .message(conversation.on_thread(thread))
+        .await
+        .unwrap_err();
+    assert!(error.thread_lost(), "{error}");
+    client.message(conversation.on_thread(None)).await.unwrap();
+
+    let continued = sent(&server, 1).await;
+    assert_eq!(continued["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(continued["thread"]["type"], "continue");
+    assert_eq!(continued.get("system"), None);
+    let replayed = sent(&server, 2).await;
+    assert_eq!(replayed["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(replayed["thread"], json!({ "type": "create" }));
+    assert!(replayed.get("system").is_some());
 }

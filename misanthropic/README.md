@@ -186,6 +186,8 @@ element as it's generated.
 - [x] Prompt caching
 - [x] Message Batches — submit, poll, list, cancel, and delete
 - [x] Models API, with each model's capabilities
+- [x] Context editing and compaction, at a threshold or on demand
+- [x] Server-side fallback, resumable turns, and message threads
 - [x] Image support with or without the `image` crate
 - [x] Markdown and HTML formatting of messages, including images
 - [x] Dioxus support

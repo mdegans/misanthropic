@@ -7,10 +7,22 @@ use derive_more::derive::IsVariant;
 mod diagnostics;
 pub use diagnostics::{CacheMissReason, Diagnostics, KnownCacheMissReason};
 
+mod incomplete;
+pub use incomplete::IncompleteBlock;
+
+mod iteration;
+pub use iteration::{Iteration, IterationKind};
+
+mod input_transformation;
+pub use input_transformation::{
+    BindingMismatch, InputTransformation, KnownInputTransformation,
+};
+
 pub(crate) mod message;
 pub use message::{
-    Builder, CacheCreation, Container, Disposition, JsonError, Kind, Message,
-    OutputTokensDetails, ServerToolUsage, StopDetails, StopDetailsKind,
+    AppliedEdit, Builder, CacheCreation, Container, ContextManagement,
+    Disposition, JsonError, Kind, Message, OutputTokensDetails,
+    RefusalCategory, ResumptionStatus, ServerToolUsage, StopDetails,
     StopReason, TokenCounts, Usage,
 };
 
@@ -142,10 +154,10 @@ mod tests {
             message: Message {
                 id: TEST_ID.into(),
                 kind: None,
-                inner: prompt::AssistantMessage {
-                    role: prompt::message::markers::Assistant,
-                    content: CONTENT.into(),
-                },
+                inner: prompt::AssistantMessage::new(
+                    prompt::message::markers::Assistant,
+                    CONTENT,
+                ),
                 model: crate::Id::Sonnet35.into(),
                 stop_reason: None,
                 stop_sequence: None,
@@ -160,6 +172,9 @@ mod tests {
                 .into(),
                 container: None,
                 diagnostics: None,
+                incomplete_content: None,
+                context_management: None,
+                input_transformations: None,
             },
         }
     }

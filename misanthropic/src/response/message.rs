@@ -1,9 +1,12 @@
 use std::borrow::Cow;
 
-use super::{CacheMissReason, Diagnostics};
+use super::{
+    CacheMissReason, Diagnostics, IncompleteBlock, InputTransformation,
+    Iteration, IterationKind,
+};
 use crate::{
     model,
-    prompt::{self, Skill, Speed},
+    prompt::{self, ResumptionToken, Skill, Speed},
     stream::MessageDelta,
 };
 use serde::{Deserialize, Serialize};
@@ -72,11 +75,11 @@ pub struct Message {
     /// [`StopSequence`]: StopReason::StopSequence
     pub stop_sequence: Option<Cow<'static, str>>,
     /// Structured detail about why the model stopped — populated on
-    /// [`Refusal`](StopReason::Refusal), explicitly `null` otherwise. See
-    /// [`StopDetails`].
+    /// [`Refusal`](StopReason::Refusal), and on every stop of a
+    /// [resumable](crate::Prompt::resumable) request, explicitly `null`
+    /// otherwise. See [`StopDetails`].
     ///
-    /// Boxed because it is absent on the vast majority of turns (only
-    /// refusals populate it), keeping [`Message`] small.
+    /// Boxed because it is absent on the vast majority of turns, keeping [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details: Option<Box<StopDetails>>,
     /// Usage statistics for the message.
@@ -104,6 +107,121 @@ pub struct Message {
     /// [`Prompt::diagnostics`]: crate::Prompt::diagnostics
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Box<Diagnostics>>,
+    /// The block the response stopped inside, which is not in the content.
+    /// Only a [resumable] request's response has this, and it's empty when
+    /// the response stopped between blocks. A stream's is assembled by
+    /// [`FilterExt::with_message`].
+    ///
+    /// [resumable]: crate::Prompt::resumable
+    /// [`FilterExt::with_message`]: crate::stream::FilterExt::with_message
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_content: Option<Vec<IncompleteBlock>>,
+    /// What the request's [`context_management`] edits did: empty when none
+    /// applied, `None` when the request had none (and in
+    /// [`MessageStart`](crate::stream::Event::MessageStart)).
+    ///
+    /// [`context_management`]: crate::Prompt::context_management
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_management: Option<Box<ContextManagement>>,
+    /// The request's thinking blocks that failed a check, one entry each.
+    /// `Some` (empty when none did) only with
+    /// [`Beta::ThinkingBindingControls`] — see [`InputTransformation`].
+    ///
+    /// [`Beta::ThinkingBindingControls`]: crate::Beta::ThinkingBindingControls
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_transformations: Option<Vec<InputTransformation>>,
+}
+
+/// The [context edits] applied to a request, on
+/// [`Message::context_management`]. A compaction is not among them: it is a
+/// [`Block::Compaction`](crate::prompt::message::Block::Compaction).
+///
+/// [context edits]: <https://platform.claude.com/docs/en/build-with-claude/context-editing#context-editing-response>
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[non_exhaustive]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(rename = "ContextManagementResult")
+)]
+pub struct ContextManagement {
+    /// The edits that cleared something.
+    #[serde(default)]
+    pub applied_edits: Vec<AppliedEdit>,
+}
+
+/// What one [`ContextEdit`](crate::prompt::ContextEdit) cleared.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[serde(tag = "type")]
+#[non_exhaustive]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub enum AppliedEdit {
+    /// By [`ClearToolUses`](crate::prompt::ClearToolUses).
+    #[serde(rename = "clear_tool_uses_20250919")]
+    #[non_exhaustive]
+    ClearToolUses {
+        /// Tool uses whose results were cleared.
+        cleared_tool_uses: u64,
+        /// Input tokens cleared.
+        cleared_input_tokens: u64,
+    },
+    /// By [`ClearThinking`](crate::prompt::ClearThinking).
+    #[serde(rename = "clear_thinking_20251015")]
+    #[non_exhaustive]
+    ClearThinking {
+        /// Assistant turns whose thinking was cleared.
+        cleared_thinking_turns: u64,
+        /// Input tokens cleared.
+        cleared_input_tokens: u64,
+    },
+    /// By a strategy not yet modeled, preserved verbatim.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+impl ContextManagement {
+    /// These edits, for providers (see [`Message::builder`]) and tests.
+    pub fn new(applied_edits: impl IntoIterator<Item = AppliedEdit>) -> Self {
+        Self {
+            applied_edits: applied_edits.into_iter().collect(),
+        }
+    }
+}
+
+impl AppliedEdit {
+    /// A [`ClearToolUses`](Self::ClearToolUses) that cleared this much.
+    pub fn clear_tool_uses(tool_uses: u64, input_tokens: u64) -> Self {
+        Self::ClearToolUses {
+            cleared_tool_uses: tool_uses,
+            cleared_input_tokens: input_tokens,
+        }
+    }
+
+    /// A [`ClearThinking`](Self::ClearThinking) that cleared this much.
+    pub fn clear_thinking(turns: u64, input_tokens: u64) -> Self {
+        Self::ClearThinking {
+            cleared_thinking_turns: turns,
+            cleared_input_tokens: input_tokens,
+        }
+    }
+
+    /// Input tokens this edit cleared; `None` if an unmodeled edit reports
+    /// none.
+    pub fn cleared_input_tokens(&self) -> Option<u64> {
+        match self {
+            Self::ClearToolUses {
+                cleared_input_tokens,
+                ..
+            }
+            | Self::ClearThinking {
+                cleared_input_tokens,
+                ..
+            } => Some(*cleared_input_tokens),
+            Self::Other(raw) => raw.get("cleared_input_tokens")?.as_u64(),
+        }
+    }
 }
 
 /// The [code execution] container backing a response turn (the `container`
@@ -209,12 +327,57 @@ impl Message {
         self.diagnostics.as_ref()?.cache_miss_reason.as_ref()
     }
 
+    /// Whether a [fallback model](crate::Prompt::fallbacks) answered, in
+    /// place of the one requested. [`Self::model`] names it. False for a
+    /// [`Refusal`](StopReason::Refusal), as then none did.
+    pub fn used_fallback(&self) -> bool {
+        !matches!(self.stop_reason, Some(StopReason::Refusal))
+            && self
+                .usage
+                .iterations
+                .iter()
+                .flatten()
+                .any(|step| step.kind == IterationKind::FallbackMessage)
+    }
+
+    /// The token to continue this turn with on the same model, if it paused
+    /// with one. [`Prompt::resume`] uses it.
+    ///
+    /// [`Prompt::resume`]: crate::Prompt::resume
+    pub fn resumption_token(&self) -> Option<&ResumptionToken> {
+        match self.stop_details.as_ref()?.resumption.as_ref()? {
+            ResumptionStatus::Available { token } => Some(token),
+            _ => None,
+        }
+    }
+
     /// What a driver must do next with this turn — see [`Disposition`].
     pub fn disposition(&self) -> Disposition {
+        use prompt::message::Block;
+
+        // A compaction to resend nothing after: signed, so asked for on its
+        // own, or without a summary.
+        let dead_end = matches!(
+            self.inner.content.last(),
+            Some(
+                Block::Compaction {
+                    signature: Some(_),
+                    ..
+                } | Block::Compaction { content: None, .. }
+            )
+        );
         match &self.stop_reason {
             Some(StopReason::PauseTurn) => Disposition::Paused,
+            // A refused or failed summary stops the turn too, and leaves the
+            // block without one: resending would only try it again.
+            Some(StopReason::Compaction | StopReason::Refusal) if dead_end => {
+                Disposition::Compaction
+            }
+            Some(StopReason::Compaction) => Disposition::Paused,
             Some(
-                StopReason::MaxTokens | StopReason::ModelContextWindowExceeded,
+                StopReason::MaxTokens
+                | StopReason::ServerTimeout
+                | StopReason::ModelContextWindowExceeded,
             ) => Disposition::Clipped,
             Some(StopReason::SchemaEnforcementFailed) => Disposition::Discard,
             Some(StopReason::ToolUse) => Disposition::ToolUse,
@@ -231,6 +394,49 @@ impl Message {
             }
             None => Disposition::Done,
         }
+    }
+
+    /// This response as the latest of its [message thread], for the next
+    /// [`Prompt::on_thread`]. Push the response onto the prompt first (or
+    /// [`resume`] from it).
+    ///
+    /// `None` where the next turn should start a new thread from the full
+    /// conversation: after a [`Refusal`] (drop or rephrase the refused turn),
+    /// a response to [`Discard`] or [clipped] (the thread may hold a turn the
+    /// prompt doesn't; one with a [`resumption_token`] continues), one the
+    /// API does not store (a [fallback model] wrote it, or it holds a
+    /// [compaction]), or a stream that ended before its stop reason.
+    ///
+    /// [message thread]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
+    /// [`Prompt::on_thread`]: crate::Prompt::on_thread
+    /// [`resume`]: crate::Prompt::resume
+    /// [`Refusal`]: StopReason::Refusal
+    /// [`Discard`]: Disposition::Discard
+    /// [clipped]: Disposition::Clipped
+    /// [`resumption_token`]: Self::resumption_token
+    /// [fallback model]: Self::used_fallback
+    /// [compaction]: crate::prompt::message::Block::Compaction
+    pub fn thread(&self) -> Option<prompt::ThreadId> {
+        let content = &self.inner.content;
+        let continues = match self.stop_reason.as_ref()? {
+            StopReason::EndTurn
+            | StopReason::StopSequence
+            | StopReason::ToolUse
+            | StopReason::PauseTurn => true,
+            // The token goes on from where it stopped. With no whole block
+            // the prompt has no turn to name, so all of it is sent.
+            StopReason::MaxTokens | StopReason::ServerTimeout => {
+                self.resumption_token().is_some() && !content.is_empty()
+            }
+            StopReason::Refusal
+            | StopReason::ModelContextWindowExceeded
+            | StopReason::SchemaEnforcementFailed
+            | StopReason::Compaction
+            | StopReason::Other(_) => false,
+        };
+        let stored =
+            !self.used_fallback() && !content.iter().any(|b| b.is_compaction());
+        (continues && stored).then(|| self.id.clone().into())
     }
 
     /// Parse the first [`Text`] [`Block`] as JSON into `T`, skipping any
@@ -316,6 +522,9 @@ impl Message {
                 usage: Usage::default(),
                 container: None,
                 diagnostics: None,
+                incomplete_content: None,
+                context_management: None,
+                input_transformations: None,
             },
         }
     }
@@ -389,6 +598,35 @@ impl Builder {
         self
     }
 
+    /// What the request's context edits did — see [`ContextManagement`].
+    pub fn context_management(
+        mut self,
+        context_management: impl Into<Option<Box<ContextManagement>>>,
+    ) -> Self {
+        self.message.context_management = context_management.into();
+        self
+    }
+
+    /// What became of the request's thinking blocks — see
+    /// [`InputTransformation`].
+    pub fn input_transformations(
+        mut self,
+        entries: impl Into<Option<Vec<InputTransformation>>>,
+    ) -> Self {
+        self.message.input_transformations = entries.into();
+        self
+    }
+
+    /// The block a [resumable](crate::Prompt::resumable) response stopped
+    /// inside — see [`IncompleteBlock`].
+    pub fn incomplete_content(
+        mut self,
+        blocks: impl Into<Option<Vec<IncompleteBlock>>>,
+    ) -> Self {
+        self.message.incomplete_content = blocks.into();
+        self
+    }
+
     /// Finish. Infallible — every field has a sane provider-side default.
     pub fn build(self) -> Message {
         self.message
@@ -448,6 +686,21 @@ pub enum StopReason {
     ///
     /// [structured outputs on later models]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models>
     SchemaEnforcementFailed,
+    /// The request ran into the [server timeout], so the turn is cut off
+    /// like a [`MaxTokens`](Self::MaxTokens) one. Only a [resumable] request
+    /// stops so; any other gets an error.
+    ///
+    /// [server timeout]: <https://platform.claude.com/docs/en/build-with-claude/resumption-requests#server-timeout>
+    /// [resumable]: crate::Prompt::resumable
+    ServerTimeout,
+    /// The turn stopped after a [`Block::Compaction`]: a [`Compact`] edit that
+    /// [pauses], or a [`Compaction`] request, whose whole answer this is.
+    ///
+    /// [`Block::Compaction`]: crate::prompt::message::Block::Compaction
+    /// [`Compact`]: crate::prompt::Compact
+    /// [pauses]: crate::prompt::Compact::pause
+    /// [`Compaction`]: crate::prompt::Compaction
+    Compaction,
     /// A reason this crate doesn't know, by its wire name — e.g. one
     /// Anthropic adds after this release. Never treated as a clean finish:
     /// see [`Disposition::Unknown`].
@@ -487,7 +740,7 @@ pub enum StopReason {
 ///     .system("You are a careful CI assistant.");
 /// toolbox.prepare(&mut prompt).await?;
 /// // `seat`'s pending-system buffer is caller-owned; it outlives rounds.
-/// let mut pending: Option<SystemMessage> = None;
+/// let mut pending: Vec<SystemMessage> = vec![];
 ///
 /// // A round budget, so a model that calls tools forever stops.
 /// for _ in 0..8 {
@@ -505,6 +758,9 @@ pub enum StopReason {
 ///         // A stop reason newer than this crate: hand back rather than
 ///         // guess.
 ///         Disposition::Unknown => break,
+///         // A summary (or a failed one), which only a prompt that asks for
+///         // compaction gets: not a turn.
+///         Disposition::Compaction => break,
 ///         // tool_use, or pause_turn (a server tool still running; resending
 ///         // resumes it): seat the turn, then answer its client calls, if
 ///         // any, in one user turn (results must lead it). The content's
@@ -563,12 +819,24 @@ pub enum Disposition {
     /// tool calling]) and resend to resume it; abandoning it means dropping
     /// the whole paused turn.
     ///
+    /// Or [`Compaction`](StopReason::Compaction), at a
+    /// [`Compact`](crate::prompt::Compact) edit's threshold: seat the turn
+    /// and resend, likewise.
+    ///
+    /// On a [resumable](crate::Prompt::resumable) prompt, continue with
+    /// [`Prompt::resume`](crate::Prompt::resume) instead of seating the turn:
+    /// the API refuses to go on from it without its token. Don't answer its
+    /// client calls yet, but all of the turn's once it stops at
+    /// [`ToolUse`](Self::ToolUse).
+    ///
     /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     Paused,
-    /// [`MaxTokens`](StopReason::MaxTokens) or
+    /// [`MaxTokens`](StopReason::MaxTokens),
+    /// [`ServerTimeout`](StopReason::ServerTimeout) or
     /// [`ModelContextWindowExceeded`](StopReason::ModelContextWindowExceeded):
-    /// the turn is incomplete. A call it clips keeps only its completed
-    /// arguments — the one in progress is dropped whole, leaving valid JSON
+    /// the turn is incomplete. A [resumable](crate::Prompt::resumable) one
+    /// may go on: try [`Prompt::resume`](crate::Prompt::resume) first.
+    /// A call it clips keeps only its completed arguments — the one in progress is dropped whole, leaving valid JSON
     /// missing arguments — and, streamed, its block never closes. Never seat
     /// the turn or dispatch its calls. Which limit clipped it is in the
     /// [`stop_reason`](Message::stop_reason): a higher `max_tokens` cures
@@ -585,6 +853,21 @@ pub enum Disposition {
     /// dispatch its calls unless you know the reason by its
     /// [`stop_reason`](Message::stop_reason).
     Unknown,
+    /// The API stopped at a [compaction], and the response is not a turn to
+    /// go on from. Never seat it and resend, which would only compact again:
+    ///
+    /// - The answer to a [`Compaction`](crate::prompt::Compaction) request:
+    ///   replace the messages it summarizes with it.
+    /// - A [`Compact`](crate::prompt::Compact) edit that wrote no summary
+    ///   (its block's `content` is `None`; the
+    ///   [`stop_reason`](Message::stop_reason) is a `refusal` if safeguards
+    ///   blocked it): nothing was compacted, so keep the messages.
+    ///
+    /// [`Content::compaction_summary`] tells them apart.
+    ///
+    /// [compaction]: crate::prompt::context
+    /// [`Content::compaction_summary`]: crate::prompt::message::Content::compaction_summary
+    Compaction,
     /// A complete turn carrying client tool calls
     /// ([`ToolUse`](StopReason::ToolUse)) — see [`Message::tool_uses`].
     /// Also inferred when a provider reports no stop reason but the turn
@@ -627,45 +910,79 @@ pub enum Kind {
 
 /// Structured detail about why a [`Message`] stopped — the `stop_details`
 /// field, populated when [`Message::stop_reason`] is
-/// [`Refusal`](StopReason::Refusal). See [refusals].
+/// [`Refusal`](StopReason::Refusal) (see [refusals]), and on every stop of a
+/// [resumable](crate::Prompt::resumable) request.
 ///
 /// [refusals]: <https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/handle-streaming-refusals>
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[non_exhaustive]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct StopDetails {
-    /// What the details are of. Always a refusal today, and the default.
-    #[serde(rename = "type", default)]
-    pub kind: StopDetailsKind,
-    /// Refusal category, e.g. `"cyber"` or `"bio"`; `null` when the API
-    /// doesn't classify the refusal.
+    /// Repeats [`Message::stop_reason`]. `None` in details that were made
+    /// here, or saved before the crate kept it.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<StopReason>,
+    /// What was refused; `null` when the refusal maps to no named category.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<Cow<'static, str>>,
+    pub category: Option<RefusalCategory>,
     /// Human-readable explanation of the refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<Cow<'static, str>>,
+    /// A model to retry the refused request on, when one of its
+    /// [`fallbacks`](crate::Prompt::fallbacks) could not run. A hint: the
+    /// request might not be valid for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_model: Option<model::Model>,
+    /// Token for a [fallback credit]: a retry of the refused request on
+    /// another model that doesn't pay to cache the prompt again.
+    ///
+    /// [fallback credit]: <https://platform.claude.com/docs/en/build-with-claude/fallback-credit>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_credit_token: Option<Cow<'static, str>>,
+    /// Whether the retry may continue the refused response, by sending its
+    /// content back too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_has_prefill_claim: Option<bool>,
+    /// Whether the turn can be resumed. See
+    /// [`Message::resumption_token`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumption: Option<ResumptionStatus>,
 }
 
-/// What a [`StopDetails`] describes: its wire `type`.
-#[derive(
-    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
-)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[non_exhaustive]
-pub enum StopDetailsKind {
-    /// A [`StopReason::Refusal`].
-    #[default]
-    Refusal,
-    /// A kind this crate doesn't know, kept so it round-trips.
-    #[serde(untagged)]
-    Other(Cow<'static, str>),
+/// Shows only the length of the
+/// [`fallback_credit_token`](StopDetails::fallback_credit_token), as
+/// [`ResumptionToken`] does of its own.
+impl std::fmt::Debug for StopDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            kind,
+            category,
+            explanation,
+            recommended_model,
+            fallback_credit_token,
+            fallback_has_prefill_claim,
+            resumption,
+        } = self;
+        let token = fallback_credit_token.as_ref().map(|t| t.len());
+        f.debug_struct("StopDetails")
+            .field("kind", kind)
+            .field("category", category)
+            .field("explanation", explanation)
+            .field("recommended_model", recommended_model)
+            .field(
+                "fallback_credit_token",
+                &token.map(|len| format!("<{len} bytes>")),
+            )
+            .field("fallback_has_prefill_claim", fallback_has_prefill_claim)
+            .field("resumption", resumption)
+            .finish()
+    }
 }
 
 impl StopDetails {
     /// Set the refusal [`category`](Self::category).
-    pub fn category(mut self, category: impl Into<Cow<'static, str>>) -> Self {
+    pub fn category(mut self, category: impl Into<RefusalCategory>) -> Self {
         self.category = Some(category.into());
         self
     }
@@ -677,6 +994,156 @@ impl StopDetails {
     ) -> Self {
         self.explanation = Some(explanation.into());
         self
+    }
+
+    /// Set the [`kind`](Self::kind): the message's stop reason.
+    pub fn kind(mut self, stop_reason: StopReason) -> Self {
+        self.kind = Some(stop_reason);
+        self
+    }
+
+    /// Set the [`recommended_model`](Self::recommended_model).
+    pub fn recommended_model(mut self, model: impl Into<model::Model>) -> Self {
+        self.recommended_model = Some(model.into());
+        self
+    }
+
+    /// Set the [`fallback_credit_token`](Self::fallback_credit_token), and
+    /// whether it [covers the content](Self::fallback_has_prefill_claim).
+    pub fn fallback_credit(
+        mut self,
+        token: impl Into<Cow<'static, str>>,
+        has_prefill_claim: bool,
+    ) -> Self {
+        self.fallback_credit_token = Some(token.into());
+        self.fallback_has_prefill_claim = Some(has_prefill_claim);
+        self
+    }
+
+    /// Set whether the turn can be [resumed](Self::resumption).
+    pub fn resumption(mut self, status: ResumptionStatus) -> Self {
+        self.resumption = Some(status);
+        self
+    }
+}
+
+/// What a [`Refusal`](StopReason::Refusal) is about. How to [handle each]
+/// depends on it, and benign requests can trigger any of them.
+///
+/// [handle each]: <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/categories>
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum RefusalCategory {
+    /// Cyber harm.
+    Cyber,
+    /// Biological harm.
+    Bio,
+    /// Work that could speed up frontier AI development.
+    FrontierLlm,
+    /// Asking the model to put its reasoning in the output. Change the
+    /// prompt, and use [`Prompt::thinking`](crate::Prompt::thinking).
+    ReasoningExtraction,
+    /// An area determined to be harmful.
+    GeneralHarms,
+    /// Breaking cryptography in wide use.
+    Cryptanalysis,
+    /// A category this crate doesn't know, by its wire name.
+    #[serde(untagged)]
+    Other(Cow<'static, str>),
+}
+
+impl RefusalCategory {
+    /// The category's name on the wire.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Cyber => "cyber",
+            Self::Bio => "bio",
+            Self::FrontierLlm => "frontier_llm",
+            Self::ReasoningExtraction => "reasoning_extraction",
+            Self::GeneralHarms => "general_harms",
+            Self::Cryptanalysis => "cryptanalysis",
+            Self::Other(name) => name,
+        }
+    }
+}
+
+impl std::fmt::Display for RefusalCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The category a wire name stands for.
+impl<T> From<T> for RefusalCategory
+where
+    T: Into<Cow<'static, str>>,
+{
+    fn from(name: T) -> Self {
+        let name = name.into();
+        match name.as_ref() {
+            "cyber" => Self::Cyber,
+            "bio" => Self::Bio,
+            "frontier_llm" => Self::FrontierLlm,
+            "reasoning_extraction" => Self::ReasoningExtraction,
+            "general_harms" => Self::GeneralHarms,
+            "cryptanalysis" => Self::Cryptanalysis,
+            _ => Self::Other(name),
+        }
+    }
+}
+
+/// Whether a [resumable](crate::Prompt::resumable) turn can go on after it
+/// stopped, in [`StopDetails::resumption`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum ResumptionStatus {
+    /// Yes: see [`Prompt::resume`](crate::Prompt::resume).
+    #[non_exhaustive]
+    Available {
+        /// The token to continue with.
+        token: ResumptionToken,
+    },
+    /// It was refused, and [another model] can take it over within five
+    /// minutes: send the token with [`Prompt::resumption`], another
+    /// [`model`](crate::Prompt::model) and no
+    /// [`fallbacks`](crate::Prompt::fallbacks).
+    ///
+    /// [another model]: <https://platform.claude.com/docs/en/build-with-claude/resumption-refusals#retry-on-another-model>
+    /// [`Prompt::resumption`]: crate::Prompt::resumption
+    #[non_exhaustive]
+    AvailableOnOtherModel {
+        /// The token to hand over with.
+        token: ResumptionToken,
+    },
+    /// No. [Common causes] are a short response, a strict tool, an output
+    /// format, or an older model.
+    ///
+    /// [Common causes]: <https://platform.claude.com/docs/en/build-with-claude/resumption-requests#stops-with-no-token>
+    Unavailable,
+    /// A status this crate doesn't know, kept so it round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+impl ResumptionStatus {
+    /// [`Available`](Self::Available), with this token.
+    pub fn available(token: impl Into<ResumptionToken>) -> Self {
+        Self::Available {
+            token: token.into(),
+        }
+    }
+
+    /// [`AvailableOnOtherModel`](Self::AvailableOnOtherModel), with this
+    /// token.
+    pub fn available_on_other_model(token: impl Into<ResumptionToken>) -> Self {
+        Self::AvailableOnOtherModel {
+            token: token.into(),
+        }
     }
 }
 
@@ -727,6 +1194,14 @@ pub struct Usage {
     /// runs at [`Speed::Standard`], and says so here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<Speed>,
+    /// The usage of each attempt or step, when the API breaks it down: with
+    /// [`Prompt::fallbacks`](crate::Prompt::fallbacks), a [compaction] flag,
+    /// and more. The [`counts`](Self::counts) leave some of them out;
+    /// [`Self::billed`] adds those.
+    ///
+    /// [compaction]: crate::prompt::context
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<Vec<Iteration>>,
 }
 
 /// The numeric token counters of [`Usage`], flattened on the wire and
@@ -995,19 +1470,72 @@ impl Usage {
         self
     }
 
+    /// Set the usage of each attempt or step, its
+    /// [`iterations`](Self#structfield.iterations).
+    pub fn iterations(
+        mut self,
+        steps: impl IntoIterator<Item = Iteration>,
+    ) -> Self {
+        self.iterations = Some(steps.into_iter().collect());
+        self
+    }
+
     /// Set the [`speed`](Self#structfield.speed) the request ran at.
     pub fn speed(mut self, speed: Speed) -> Self {
         self.speed = Some(speed);
         self
     }
 
-    /// `TokenCounts::apply_delta`, keeping the tier, geo and speed the
-    /// delta omits.
+    /// Every token the request used: the [`counts`](Self::counts), plus the
+    /// steps in [`iterations`](Self::iterations) that the API leaves out of
+    /// them:
+    ///
+    /// - [`Compaction`](IterationKind::Compaction)s,
+    /// - [`AdvisorMessage`](IterationKind::AdvisorMessage)s,
+    /// - with [fallbacks], the attempts of the models that declined.
+    ///
+    /// For cost, not for the length of the context. An upper bound: a model
+    /// that declined [before any output] is not billed in every category,
+    /// and its tokens are reported (and counted here) all the same. And one
+    /// total, though each model has its own prices: to price a turn that more
+    /// than one ran, go by the [`model`](Iteration::model) of each step.
+    ///
+    /// [fallbacks]: crate::Prompt::fallbacks
+    /// [before any output]: <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing#rates>
+    pub fn billed(&self) -> TokenCounts {
+        let steps = || self.iterations.iter().flatten();
+        let fell_back =
+            steps().any(|step| step.kind == IterationKind::FallbackMessage);
+        steps()
+            .filter(|step| match step.kind {
+                IterationKind::Compaction | IterationKind::AdvisorMessage => {
+                    true
+                }
+                // Before a fallback, an attempt that declined, which names
+                // its model. (Usages can be added up: a step without one is
+                // of another request, already in its counts.)
+                IterationKind::Message => fell_back && step.model.is_some(),
+                IterationKind::FallbackMessage | IterationKind::Other(_) => {
+                    false
+                }
+            })
+            .fold(self.counts, |total, step| total + step.counts)
+    }
+
+    /// `TokenCounts::apply_delta`, keeping what else the delta omits.
     pub(crate) fn apply_delta(&mut self, delta: Self) {
-        self.counts.apply_delta(delta.counts);
+        let counts = delta.counts;
+        self.counts.apply_delta(counts);
+        // With a breakdown to vouch for it, a zero is a count: a turn that is
+        // only a compaction replaces the start's tokens with none.
+        if delta.iterations.is_some() {
+            self.counts.input_tokens = counts.input_tokens;
+            self.counts.output_tokens = counts.output_tokens;
+        }
+        self.iterations = delta.iterations.or(self.iterations.take());
+        self.speed = delta.speed.or(self.speed.take());
         self.service_tier = delta.service_tier.or(self.service_tier.take());
         self.inference_geo = delta.inference_geo.or(self.inference_geo.take());
-        self.speed = delta.speed.or(self.speed.take());
     }
 }
 
@@ -1021,6 +1549,10 @@ impl std::ops::Add<Usage> for Usage {
             service_tier: rhs.service_tier.or(self.service_tier),
             inference_geo: rhs.inference_geo.or(self.inference_geo),
             speed: rhs.speed.or(self.speed),
+            iterations: match (self.iterations, rhs.iterations) {
+                (Some(a), Some(b)) => Some([a, b].concat()),
+                (a, b) => a.or(b),
+            },
         }
     }
 }
@@ -1169,16 +1701,30 @@ mod tests {
     /// `type` survives, and one this crate doesn't know does too.
     #[test]
     fn stop_details_keep_their_type() {
-        for kind in ["refusal", "future_details"] {
-            crate::utils::roundtrip::<StopDetails>(&format!(
+        for (kind, expected) in [
+            ("refusal", StopReason::Refusal),
+            // Every stop of a resumable request has details.
+            ("end_turn", StopReason::EndTurn),
+            ("future_details", StopReason::Other("future_details".into())),
+        ] {
+            let details = crate::utils::roundtrip::<StopDetails>(&format!(
                 r#"{{"type":"{kind}","category":"bio","explanation":"No."}}"#
             ));
+            assert_eq!(details.kind, Some(expected));
         }
         // Saved before the crate kept the type.
         let old: StopDetails =
             serde_json::from_str(r#"{"category":"bio"}"#).unwrap();
         assert_eq!(old, StopDetails::default().category("bio"));
-        assert_eq!(old.kind, StopDetailsKind::Refusal);
+        assert_eq!(old.kind, None);
+    }
+
+    #[test]
+    fn debug_hides_the_fallback_credit_token() {
+        let details = StopDetails::default().fallback_credit("c2VjcmV0", true);
+        let debug = format!("{details:?}");
+        assert!(!debug.contains("c2VjcmV0"), "{debug}");
+        assert!(debug.contains("<8 bytes>"), "{debug}");
     }
 
     /// Live (Opus 5.5, 2026-12-23): fast mode, reported in the usage.
@@ -1190,6 +1736,174 @@ mod tests {
         assert_eq!(message.usage.speed, Some(Speed::Fast));
         let sum = message.usage + Usage::default();
         assert_eq!(sum.speed, Some(Speed::Fast));
+    }
+
+    /// Live (2026-12-23): every context-editing and compaction response
+    /// round-trips exactly, and its stream assembles into the same shape.
+    #[test]
+    fn captured_context_responses() {
+        use crate::{
+            prompt::message::Block, stream::tests::assembled, utils::roundtrip,
+        };
+
+        macro_rules! twins {
+            ($name:literal) => {
+                [
+                    roundtrip::<Message>(include_str!(concat!(
+                        "../../test/data/context/",
+                        $name,
+                        ".response.json"
+                    ))),
+                    assembled(include_str!(concat!(
+                        "../../test/data/context/",
+                        $name,
+                        ".sse.stream.jsonl"
+                    ))),
+                ]
+            };
+        }
+
+        for message in twins!("clear_tools") {
+            let context = message.context_management.unwrap();
+            assert_eq!(
+                context.applied_edits,
+                [AppliedEdit::ClearToolUses {
+                    cleared_tool_uses: 2,
+                    cleared_input_tokens: 66,
+                }]
+            );
+            assert!(message.usage.iterations.is_none());
+        }
+
+        for message in twins!("clear_thinking") {
+            let context = message.context_management.unwrap();
+            assert_eq!(
+                context.applied_edits,
+                [AppliedEdit::ClearThinking {
+                    cleared_thinking_turns: 2,
+                    cleared_input_tokens: 46,
+                }]
+            );
+            assert_eq!(
+                context.applied_edits[0].cleared_input_tokens(),
+                Some(46)
+            );
+        }
+
+        // On demand: a lone signed block, whole in its start event.
+        for message in twins!("compact_on_demand") {
+            assert_eq!(message.stop_reason, Some(StopReason::Compaction));
+            let [
+                Block::Compaction {
+                    content: Some(_),
+                    signature: Some(_),
+                    ..
+                },
+            ] = message.inner.content.as_slice()
+            else {
+                panic!("{message:?}");
+            };
+            assert!(message.context_management.is_none());
+            assert_eq!(message.usage.input_tokens, 0);
+            assert_eq!(message.usage.billed().input_tokens, 120);
+        }
+
+        // At a threshold: an unsigned block, then the reply.
+        for message in twins!("compact_threshold") {
+            assert_eq!(message.stop_reason, Some(StopReason::EndTurn));
+            assert!(message.inner.content.compaction_summary().is_some());
+            let [
+                Block::Compaction {
+                    signature: None, ..
+                },
+                Block::Thought { .. },
+                Block::Text { .. },
+            ] = message.inner.content.as_slice()
+            else {
+                panic!("{message:?}");
+            };
+            let context = message.context_management.unwrap();
+            assert!(context.applied_edits.is_empty());
+            let steps = message.usage.iterations.clone().unwrap();
+            assert_eq!(steps[0].kind, IterationKind::Compaction);
+            assert_eq!(steps[1].kind, IterationKind::Message);
+            assert_eq!(steps[1].input_tokens, message.usage.input_tokens);
+            assert_eq!(
+                message.usage.billed().input_tokens,
+                steps[0].input_tokens + steps[1].input_tokens
+            );
+        }
+
+        // Paused there. The stream starts by reporting the input before it
+        // was compacted; the turn's own is none, as unstreamed.
+        for message in twins!("compact_threshold_pause") {
+            assert_eq!(message.disposition(), Disposition::Paused);
+            assert_eq!(message.inner.content.len(), 1);
+            assert_eq!(message.usage.input_tokens, 0);
+            assert_eq!(message.usage.output_tokens, 0);
+            assert_eq!(message.usage.billed().input_tokens, 79_703);
+        }
+
+        // `tool_changes` are kept for the block's next trip.
+        let message: Message = roundtrip(include_str!(
+            "../../test/data/context/compact_tool_changes.response.json"
+        ));
+        assert!(matches!(
+            message.inner.content.as_slice(),
+            [Block::Compaction { tool_changes: Some(changes), .. }]
+                if changes.len() == 1
+        ));
+
+        // No summary: an empty turn with the summarization's stop reason.
+        let message: Message = roundtrip(include_str!(
+            "../../test/data/context/compact_clipped.response.json"
+        ));
+        assert_eq!(message.disposition(), Disposition::Clipped);
+        assert!(message.inner.content.is_empty());
+        assert_eq!(message.usage.billed().output_tokens, 10);
+
+        // The reply to a conversation opening with the block.
+        let _: Message = roundtrip(include_str!(
+            "../../test/data/context/compact_replay.response.json"
+        ));
+    }
+
+    /// The advisor tool's documented example (2026-12-23): its tokens are
+    /// billed, at its own model's rate, and not in the top-level counts.
+    #[test]
+    fn an_advisor_is_billed() {
+        let usage: Usage = crate::utils::roundtrip(
+            r#"{"input_tokens":1760,"output_tokens":531,"iterations":[
+                {"type":"message","input_tokens":412,"output_tokens":89},
+                {"type":"advisor_message","model":"claude-opus-5-6",
+                 "input_tokens":823,"output_tokens":1612},
+                {"type":"message","input_tokens":1348,"output_tokens":442}]}"#,
+        );
+        assert_eq!(usage.billed(), TokenCounts::new(2583, 2143));
+    }
+
+    #[test]
+    fn unmodeled_edits_and_iterations_round_trip() {
+        use crate::utils::roundtrip;
+
+        let context: ContextManagement = roundtrip(
+            r#"{"applied_edits":[{"type":"new_20990101","cleared_input_tokens":7}]}"#,
+        );
+        assert!(matches!(context.applied_edits[0], AppliedEdit::Other(_)));
+        assert_eq!(context.applied_edits[0].cleared_input_tokens(), Some(7));
+
+        let a: Usage = roundtrip(
+            r#"{"input_tokens":1,"output_tokens":2,"iterations":[
+                {"type":"compaction","input_tokens":10,"output_tokens":20},
+                {"type":"new_kind","model":"claude-haiku-5-5",
+                 "input_tokens":1,"output_tokens":2}]}"#,
+        );
+        let steps = a.iterations.as_ref().unwrap();
+        assert_eq!(steps[1].kind, IterationKind::Other("new_kind".into()));
+        // Summed requests keep every compaction's bill, whichever had one.
+        let sum = a.clone() + Usage::from(TokenCounts::new(100, 200)) + a;
+        assert_eq!(sum.billed(), TokenCounts::new(122, 244));
+        assert_eq!(sum.counts, TokenCounts::new(102, 204));
     }
 
     /// Live (Haiku 4.5, 2026-09-30): turns that stop with a client call in
@@ -1330,6 +2044,8 @@ mod tests {
             StopReason::Refusal,
             StopReason::ModelContextWindowExceeded,
             StopReason::SchemaEnforcementFailed,
+            StopReason::Compaction,
+            StopReason::ServerTimeout,
             StopReason::Other("new".into()),
         ] {
             message.stop_reason = Some(reason.clone());
@@ -1388,18 +2104,17 @@ mod tests {
 
     /// A stop reason this crate doesn't know no longer fails the response:
     /// it round-trips, dispatches nothing and is never a clean finish.
-    /// (`server_timeout` is real, from the resumable-messages beta.)
     #[test]
     fn an_unknown_stop_reason_round_trips_and_never_finishes() {
-        let json = RESPONSE_JSON.replace("end_turn", "server_timeout");
+        let json = RESPONSE_JSON.replace("end_turn", "a_new_reason");
         let mut message: Message = crate::utils::roundtrip(&json);
-        let reason = StopReason::Other("server_timeout".into());
+        let reason = StopReason::Other("a_new_reason".into());
         assert_eq!(message.stop_reason, Some(reason));
         assert_eq!(message.disposition(), Disposition::Unknown);
         assert!(matches!(
             message.json::<serde_json::Value>(),
             Err(JsonError::UnknownStopReason(reason))
-                if reason == "server_timeout"
+                if reason == "a_new_reason"
         ));
         message.inner.content.push(
             crate::tool::Use::new("name", serde_json::json!({})).with_id("id"),
@@ -1424,8 +2139,11 @@ mod tests {
         // visits every variant, so none escapes the assertion.
         for reason in StopReason::iter() {
             let expected = match reason {
-                StopReason::PauseTurn => Disposition::Paused,
+                StopReason::PauseTurn | StopReason::Compaction => {
+                    Disposition::Paused
+                }
                 StopReason::MaxTokens
+                | StopReason::ServerTimeout
                 | StopReason::ModelContextWindowExceeded => {
                     Disposition::Clipped
                 }
@@ -1437,6 +2155,31 @@ mod tests {
                 | StopReason::Refusal => Disposition::Done,
             };
             assert_eq!(classify(&message, Some(reason)), expected);
+        }
+
+        // A compaction goes on from an unsigned summary only: signed, it is
+        // the answer; without a summary, resending would compact again.
+        for (content, signature, expected) in [
+            (Some("So far."), None, Disposition::Paused),
+            (Some("So far."), Some("c2ln"), Disposition::Compaction),
+            (None, None, Disposition::Compaction),
+        ] {
+            let mut message = message.clone();
+            message.inner.content = vec![prompt::message::Block::Compaction {
+                content: content.map(Into::into),
+                encrypted_content: None,
+                signature: signature.map(Into::into),
+                tool_changes: None,
+                cache_control: None,
+            }]
+            .into();
+            let reason = Some(StopReason::Compaction);
+            assert_eq!(classify(&message, reason), expected);
+            let refused = classify(&message, Some(StopReason::Refusal));
+            assert_eq!(
+                refused == Disposition::Compaction,
+                expected == Disposition::Compaction
+            );
         }
 
         // No stop reason: inferred from the content.
@@ -1490,10 +2233,10 @@ mod tests {
         Message {
             id: "id".into(),
             kind: None,
-            inner: prompt::AssistantMessage {
-                role: prompt::message::markers::Assistant,
+            inner: prompt::AssistantMessage::new(
+                prompt::message::markers::Assistant,
                 content,
-            },
+            ),
             model: crate::Id::Sonnet35.into(),
             stop_reason,
             stop_sequence: None,
@@ -1501,6 +2244,9 @@ mod tests {
             usage: Usage::default(),
             container: None,
             diagnostics: None,
+            incomplete_content: None,
+            context_management: None,
+            input_transformations: None,
         }
     }
 
@@ -1611,10 +2357,10 @@ mod tests {
         let message = Message {
             id: "id".into(),
             kind: None,
-            inner: prompt::AssistantMessage {
-                role: prompt::message::markers::Assistant,
-                content: prompt::message::Content::text("Hello, **world**!"),
-            },
+            inner: prompt::AssistantMessage::new(
+                prompt::message::markers::Assistant,
+                prompt::message::Content::text("Hello, **world**!"),
+            ),
             model: crate::Id::Sonnet35.into(),
             stop_reason: None,
             stop_sequence: None,
@@ -1629,6 +2375,9 @@ mod tests {
             .into(),
             container: None,
             diagnostics: None,
+            incomplete_content: None,
+            context_management: None,
+            input_transformations: None,
         };
 
         let expected = "### Assistant\n\nHello, **world**!";
@@ -1669,5 +2418,150 @@ mod tests {
         let json = serde_json::to_string(&built).unwrap();
         let round: Message = serde_json::from_str(&json).unwrap();
         assert_eq!(round, built);
+    }
+
+    /// Live (2026-12-23; only the token is replaced): every resumable
+    /// response, whole. A stop always has details, and only a paused one a
+    /// token.
+    #[test]
+    fn captured_resumable_responses() {
+        let paused: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/resumption/pause_turn.response.json"
+        ));
+        assert_eq!(paused.resumption_token(), Some(&"TOKEN".into()));
+        assert_eq!(paused.disposition(), Disposition::Paused);
+
+        let resumed: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/resumption/resumed.response.json"
+        ));
+        assert_eq!(resumed.resumption_token(), None);
+        let details = resumed.stop_details.as_ref().unwrap();
+        assert_eq!(details.kind, Some(StopReason::EndTurn));
+        assert!(details.resumption.is_none());
+
+        let text: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/resumption/clip_text.response.json"
+        ));
+        assert!(matches!(
+            text.incomplete_content.as_deref(),
+            Some([IncompleteBlock::Text { .. }])
+        ));
+        assert_eq!(text.disposition(), Disposition::Clipped);
+
+        let tool: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/resumption/clip_tool.response.json"
+        ));
+        assert!(matches!(
+            tool.incomplete_content.as_deref(),
+            Some([IncompleteBlock::ToolUse { .. }])
+        ));
+    }
+
+    /// Live (2026-12-23): fallbacks set and not used.
+    #[test]
+    fn captured_unused_fallback() {
+        let message: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/fallback/unused.response.json"
+        ));
+        assert!(!message.used_fallback());
+        let [step] = message.usage.iterations.as_deref().unwrap() else {
+            panic!("{:?}", message.usage);
+        };
+        assert_eq!(step.kind, IterationKind::Message);
+        assert_eq!(step.model, None);
+        assert_eq!(step.input_tokens, message.usage.input_tokens);
+
+        let sum = message.usage.clone() + message.usage;
+        assert_eq!(sum.iterations.unwrap().len(), 2);
+    }
+
+    /// The docs' example of an answered fallback: not a capture.
+    #[test]
+    fn documented_fallback() {
+        let message: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/fallback/answered.docs.json"
+        ));
+        assert!(message.used_fallback());
+        assert_eq!(message.model, crate::Id::Opus48);
+        let prompt::message::Block::Fallback { from, to, trigger } =
+            &message.inner.content[0]
+        else {
+            panic!("{:?}", message.inner.content);
+        };
+        assert_eq!(from.model, crate::Id::Fable5);
+        assert_eq!(to.model, crate::Id::Opus48);
+        assert_eq!(
+            trigger,
+            &prompt::FallbackTrigger::Refusal {
+                category: Some(RefusalCategory::Cyber)
+            }
+        );
+
+        // The answer's tokens, and those of the model that declined.
+        let usage = &message.usage;
+        assert_eq!((usage.input_tokens, usage.output_tokens), (412, 264));
+        let billed = usage.billed();
+        assert_eq!((billed.input_tokens, billed.output_tokens), (947, 264));
+        // Added to a request that kept to one model, nothing counts twice.
+        let plain = Usage {
+            iterations: Some(vec![Iteration::new(
+                IterationKind::Message,
+                TokenCounts::new(100, 10),
+            )]),
+            ..TokenCounts::new(100, 10).into()
+        };
+        let billed = (plain + usage.clone()).billed();
+        assert_eq!((billed.input_tokens, billed.output_tokens), (1047, 274));
+
+        // Every model declined: a fallback ran, and none answered.
+        let mut refused = message;
+        refused.stop_reason = Some(StopReason::Refusal);
+        assert!(!refused.used_fallback());
+    }
+
+    /// A refusal's details, by the docs: not a capture.
+    #[test]
+    fn refusal_details() {
+        let details: StopDetails = crate::utils::roundtrip(
+            r#"{"type":"refusal","category":"cyber","explanation":"No.",
+                "recommended_model":"claude-opus-5",
+                "fallback_credit_token":"t","fallback_has_prefill_claim":true,
+                "resumption":{"type":"available_on_other_model","token":"r"}}"#,
+        );
+        assert_eq!(details.category, Some(RefusalCategory::Cyber));
+        // Not a token for the same model.
+        let mut message: Message = serde_json::from_str(RESPONSE_JSON).unwrap();
+        message.stop_details = Some(details.into());
+        assert_eq!(message.resumption_token(), None);
+
+        // Values the docs say may come.
+        let details: StopDetails = crate::utils::roundtrip(
+            r#"{"type":"refusal","category":"new_harm",
+                "resumption":{"type":"later","after":5}}"#,
+        );
+        assert_eq!(details.category.unwrap().name(), "new_harm");
+        assert!(matches!(
+            details.resumption,
+            Some(ResumptionStatus::Other(_))
+        ));
+        crate::utils::roundtrip::<IncompleteBlock>(
+            r#"{"type":"incomplete_connector_text","connector_text":"x"}"#,
+        );
+    }
+
+    #[test]
+    fn refusal_category_names() {
+        for name in [
+            "cyber",
+            "bio",
+            "frontier_llm",
+            "reasoning_extraction",
+            "general_harms",
+            "cryptanalysis",
+        ] {
+            let category = RefusalCategory::from(name);
+            assert!(!matches!(category, RefusalCategory::Other(_)), "{name}");
+            assert_eq!(serde_json::to_value(&category).unwrap(), name);
+        }
     }
 }

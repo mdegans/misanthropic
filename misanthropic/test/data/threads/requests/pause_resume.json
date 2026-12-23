@@ -1,0 +1,9 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 4096,
+  "messages": [],
+  "thread": {
+    "type": "continue",
+    "previous_message_id": "msg_011CiK8QdoNmwJgKgCG3jaAR"
+  }
+}

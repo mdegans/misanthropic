@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 /// Extended thinking configuration, set on a [`Prompt`] via
 /// [`Prompt::thinking`].
 ///
+/// ```
+/// use misanthropic::{Prompt, prompt::{Thinking, ThinkingDisplay}};
+///
+/// let prompt = Prompt::user("Plan a no-downtime move of a 2 TB table.")
+///     .stream()
+///     .thinking(Thinking::adaptive().display(ThinkingDisplay::Titles));
+/// ```
+///
 /// [`Adaptive`] is recommended on Claude 4 and *required* on Opus 4.7 and
 /// newer; the fixed-budget [`Enabled`] mode is deprecated and rejected by
 /// those models.
@@ -24,16 +32,22 @@ pub enum Thinking {
     /// The model decides when and how much to think per request. Recommended
     /// on Claude 4 and required on Opus 4.7 and newer. Interleaved thinking
     /// between tool calls is enabled automatically.
+    #[non_exhaustive]
     Adaptive {
         /// How thinking content is returned. `None` uses the model default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display: Option<Display>,
+        /// What the API does with thinking blocks that no longer fit the
+        /// conversation. `None` uses the model default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_binding: Option<BlockBinding>,
     },
     /// Fixed token budget. **Deprecated** by the API and rejected by Opus 4.7
     /// and newer — prefer [`Adaptive`]. Still valid on Sonnet 3.7 and older
     /// Claude 4 models.
     ///
     /// [`Adaptive`]: Self::Adaptive
+    #[non_exhaustive]
     Enabled {
         /// Maximum tokens for internal reasoning. At least 1024, and normally
         /// less than `max_tokens` (it may exceed it with interleaved
@@ -42,6 +56,10 @@ pub enum Thinking {
         /// How thinking content is returned. `None` uses the model default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display: Option<Display>,
+        /// What the API does with thinking blocks that no longer fit the
+        /// conversation. `None` uses the model default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_binding: Option<BlockBinding>,
     },
     /// Extended thinking explicitly disabled. Models that always think
     /// reject it, and Sonnet 5.5 takes [`BetweenTools`](Self::BetweenTools)
@@ -66,7 +84,10 @@ impl Thinking {
     ///
     /// [`Adaptive`]: Self::Adaptive
     pub const fn adaptive() -> Self {
-        Self::Adaptive { display: None }
+        Self::Adaptive {
+            display: None,
+            block_binding: None,
+        }
     }
 
     /// [`Enabled`] thinking with a fixed token budget and the model's default
@@ -77,8 +98,93 @@ impl Thinking {
         Self::Enabled {
             budget_tokens,
             display: None,
+            block_binding: None,
         }
     }
+
+    /// Set how thinking is returned. Without thinking there is nothing to
+    /// return, and the API rejects the setting, so on a mode without it
+    /// ([`Disabled`](Self::Disabled)) this changes nothing.
+    pub const fn display(mut self, display: Display) -> Self {
+        if let Self::Adaptive { display: slot, .. }
+        | Self::Enabled { display: slot, .. } = &mut self
+        {
+            *slot = Some(display);
+        }
+        self
+    }
+
+    /// Set what the API does with a thinking block, sent back from an earlier
+    /// turn, that no longer fits the conversation. Needs
+    /// [`Beta::ThinkingBindingControls`]. Like [`display`](Self::display), it
+    /// changes nothing on a mode without thinking.
+    ///
+    /// ```
+    /// use misanthropic::prompt::{PrefixMismatchBehavior, Thinking};
+    ///
+    /// let thinking = Thinking::adaptive()
+    ///     .block_binding(PrefixMismatchBehavior::DropBlock);
+    /// ```
+    ///
+    /// [`Beta::ThinkingBindingControls`]: crate::Beta::ThinkingBindingControls
+    pub fn block_binding(mut self, binding: impl Into<BlockBinding>) -> Self {
+        if let Self::Adaptive {
+            block_binding: slot,
+            ..
+        }
+        | Self::Enabled {
+            block_binding: slot,
+            ..
+        } = &mut self
+        {
+            *slot = Some(binding.into());
+        }
+        self
+    }
+}
+
+/// Controls for [preserved thinking], set with [`Thinking::block_binding`].
+/// What the API did is in the response's [`input_transformations`].
+///
+/// [preserved thinking]: <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking>
+/// [`input_transformations`]: crate::response::Message::input_transformations
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct BlockBinding {
+    /// What happens to a block that fails the [prefix check]. `None` leaves
+    /// it to the model: newer ones reject the request, older ones may let
+    /// the block through.
+    ///
+    /// [prefix check]: <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_mismatch_behavior: Option<PrefixMismatchBehavior>,
+}
+
+impl From<PrefixMismatchBehavior> for BlockBinding {
+    fn from(behavior: PrefixMismatchBehavior) -> Self {
+        Self {
+            prefix_mismatch_behavior: Some(behavior),
+        }
+    }
+}
+
+/// What the API does with a thinking block that fails the [prefix check]:
+/// `system`, `tools` or an earlier message changed after the model wrote it.
+///
+/// [prefix check]: <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum PrefixMismatchBehavior {
+    /// Reject the request with a 400 naming the first such block.
+    Error,
+    /// Leave such blocks out, unbilled, and answer. The model then works
+    /// without that reasoning, and the cache misses from there on.
+    DropBlock,
 }
 
 /// How thinking content is returned in the response, set on [`Thinking`].
@@ -95,6 +201,22 @@ pub enum Display {
     /// Empty thinking with an encrypted signature for multi-turn continuity.
     /// Default on Opus 4.7 and newer.
     Omitted,
+    /// Text only in the blocks that are [progress updates]: short notes for
+    /// the user, each right before a tool call. Reasoning stays empty. Needs
+    /// [`Beta::ThinkingDisplayUpdates`].
+    ///
+    /// [progress updates]: <https://platform.claude.com/docs/en/build-with-claude/thinking/progress-updates>
+    /// [`Beta::ThinkingDisplayUpdates`]: crate::Beta::ThinkingDisplayUpdates
+    Updates,
+    /// Short [titles] of what the model is working on, in place of the
+    /// summary: each is one thinking delta ending in a newline, among empty
+    /// ones. Only when [streaming](crate::Prompt::stream); otherwise the
+    /// same as [`Omitted`](Self::Omitted). Needs
+    /// [`Beta::ThinkingDisplayTitles`].
+    ///
+    /// [titles]: <https://platform.claude.com/docs/en/build-with-claude/thinking/titles>
+    /// [`Beta::ThinkingDisplayTitles`]: crate::Beta::ThinkingDisplayTitles
+    Titles,
 }
 
 #[cfg(test)]
@@ -144,12 +266,47 @@ mod tests {
 
     #[test]
     fn display_serializes_when_set() {
-        let thinking = Thinking::Adaptive {
-            display: Some(Display::Omitted),
+        for (display, wire) in [
+            (Display::Summarized, "summarized"),
+            (Display::Omitted, "omitted"),
+            (Display::Updates, "updates"),
+            (Display::Titles, "titles"),
+        ] {
+            let thinking = Thinking::adaptive().display(display);
+            let json = serde_json::to_value(thinking).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"type": "adaptive", "display": wire})
+            );
+            assert_eq!(
+                serde_json::from_value::<Thinking>(json).unwrap(),
+                thinking
+            );
+        }
+    }
+
+    /// Both settings reach either thinking mode, together, and neither
+    /// reaches `disabled`, where the API answers a 400.
+    #[test]
+    fn settings_go_where_there_is_thinking() {
+        let set = |thinking: Thinking| {
+            thinking
+                .display(Display::Omitted)
+                .block_binding(PrefixMismatchBehavior::DropBlock)
         };
-        assert_eq!(
-            serde_json::to_value(thinking).unwrap(),
-            serde_json::json!({"type": "adaptive", "display": "omitted"})
-        );
+        let enabled = Thinking::enabled(1024.try_into().unwrap());
+        for thinking in [Thinking::adaptive(), enabled] {
+            let mut expected = serde_json::to_value(thinking).unwrap();
+            expected["display"] = "omitted".into();
+            expected["block_binding"] =
+                serde_json::json!({"prefix_mismatch_behavior": "drop_block"});
+            let json = serde_json::to_value(set(thinking)).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(
+                serde_json::from_value::<Thinking>(json).unwrap(),
+                set(thinking)
+            );
+        }
+        assert_eq!(set(Thinking::Disabled), Thinking::Disabled);
     }
 }

@@ -23,6 +23,9 @@
 //! - [`SchemaEnforcementFailed`](Stop::SchemaEnforcementFailed): the output
 //!   never matched the output format's or a strict tool's schema. The whole
 //!   turn is discarded.
+//! - [`Compaction`](Stop::Compaction): a summary, not a turn.
+//! - [`NoResumptionToken`](Stop::NoResumptionToken): a paused turn of a
+//!   [`resumable`](Prompt::resumable) prompt that can't be continued.
 //! - [`Unusable`](Stop::Unusable): a finished turn — a `refusal` above all —
 //!   that still calls client tools or leaves a server tool in flight. A
 //!   refusal can cut either short.
@@ -93,7 +96,7 @@ use crate::{
             SystemMessage,
         },
     },
-    response::{self, Disposition, TokenCounts},
+    response::{self, Disposition, StopReason, TokenCounts},
     tool::{self, Notification, Notifications, Tool, ToolBox, Use},
     utils::cold_path,
 };
@@ -145,6 +148,10 @@ pub enum Stop {
     /// [`max_tokens`](Prompt::max_tokens) (or ask for brevity) and resume;
     /// for the context window, shorten the prompt. The response's
     /// [`stop_reason`](response::Message::stop_reason) says which.
+    ///
+    /// A turn of a [`resumable`](Prompt::resumable) prompt may go on from
+    /// where it stopped: call [`Prompt::resume`] on the handed-back prompt
+    /// with this response, and [`resume`](Error::resume) the run.
     #[error(
         "the model's turn was clipped ({:?}); nothing was seated (raise \
          max_tokens for a max_tokens clip, shorten the prompt for a \
@@ -172,6 +179,49 @@ pub enum Stop {
         .0.stop_reason
     )]
     UnknownStopReason(Box<response::Message>),
+    /// A [`Compaction`](Disposition::Compaction), not a turn: the summary a
+    /// [`Prompt::compaction`] asked for, or a [`Compact`] edit that wrote
+    /// none. Nothing was seated: the prompt is exactly as sent, and resuming
+    /// it as it is asks for the summary again. To go on from the summary,
+    /// swap it in:
+    ///
+    /// ```
+    /// # use misanthropic::chat::{Error, Stop};
+    /// # fn compacted(mut error: Error) {
+    /// if let Stop::Compaction(summary) = error.kind {
+    ///     error.prompt.compaction = None;
+    ///     error.prompt.messages = vec![(*summary).into()];
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// Without a summary ([`compaction_summary`] is `None`), keep the
+    /// messages and drop the edit, or write a summary yourself.
+    ///
+    /// [`Prompt::compaction`]: Prompt#structfield.compaction
+    /// [`Compact`]: crate::prompt::Compact
+    /// [`compaction_summary`]: Content::compaction_summary
+    #[error(
+        "the API answered with a compaction ({:?}), not a turn; nothing was \
+         seated",
+        .0.stop_reason
+    )]
+    Compaction(Box<response::Message>),
+    /// A [`Paused`](Disposition::Paused) turn of a [`resumable`] prompt that
+    /// came without a token ([`Message::resumption_token`]): the API
+    /// refuses to go on from it. The whole turn is dropped, for a resume to
+    /// start it again. See [the response has no token] for the other ways
+    /// on.
+    ///
+    /// [`resumable`]: Prompt::resumable
+    /// [`Message::resumption_token`]: response::Message::resumption_token
+    /// [the response has no token]: <https://platform.claude.com/docs/en/build-with-claude/resumption-troubleshooting#the-response-has-no-token>
+    #[error(
+        "the turn paused ({:?}) without a resumption token, so it can't be \
+         continued; it was dropped",
+        .0.stop_reason
+    )]
+    NoResumptionToken(Box<response::Message>),
     /// A finished ([`Done`](Disposition::Done)) turn — a `refusal` or a
     /// `stop_sequence` above all — that still calls client tools, or leaves
     /// a server tool in flight (its own, or the paused turn's it continued):
@@ -235,7 +285,7 @@ pub struct Parts<State = ()> {
     pub prompt: Prompt,
     /// System content the tail doesn't admit yet (see the module-level
     /// notes). A `Chat` from these parts seats it after the next beat.
-    pub pending: Option<SystemMessage>,
+    pub pending: Vec<SystemMessage>,
     /// The tools, torn down. A `Chat` from these parts prepares them again —
     /// a reload, so [`on_init`](Tool::on_init) runs once per run — and
     /// delivers the notifications they pushed in between.
@@ -305,7 +355,7 @@ pub struct Error<State = ()> {
     /// anything) was dropped.
     pub prompt: Prompt,
     /// See [`Parts::pending`].
-    pub pending: Option<SystemMessage>,
+    pub pending: Vec<SystemMessage>,
     /// The caller's state, as the driver last left it.
     pub state: State,
     /// The rest of the [`Parts`]. A `Mutex` — never locked — only so an
@@ -392,7 +442,7 @@ static_assertions::assert_impl_all!(Error<()>: Send, Sync);
 struct Checkpoint {
     len: usize,
     tail: Option<Message>,
-    pending: Option<SystemMessage>,
+    pending: Vec<SystemMessage>,
 }
 
 /// What the round's `select!` produced — computed first, acted on after, so
@@ -415,7 +465,7 @@ pub struct Chat<State, T: Transport> {
     prompt: Prompt,
     /// Pending-system buffer threaded into [`Prompt::seat`] — see the
     /// module-level notes on system messages.
-    pending_system: Option<SystemMessage>,
+    pending_system: Vec<SystemMessage>,
     toolbox: ToolBox,
     config: Config<State>,
 }
@@ -458,7 +508,7 @@ impl<State, T: Transport> Chat<State, T> {
         Self {
             transport,
             prompt,
-            pending_system: None,
+            pending_system: vec![],
             toolbox,
             config: Config::default(),
         }
@@ -509,7 +559,8 @@ impl<State, T: Transport> Chat<State, T> {
     }
 
     /// Accumulate every model round's token usage into `sink`. The driver
-    /// adds each response's counts as it arrives — including tool-dispatch
+    /// adds each response's [`Usage::billed`](response::Usage::billed) as it
+    /// arrives — including tool-dispatch
     /// rounds the caller never sees — so the sink is the true per-seat cost.
     /// Keep a clone of the `Arc` and read it whenever; [`TokenCounts`] is
     /// `Copy` + `AddAssign` precisely for cheap accumulation.
@@ -532,6 +583,9 @@ impl<State, T: Transport> Chat<State, T> {
     /// — never reaches the hook.) A returned [`System`](Role::System) message
     /// goes through [`Prompt::seat`] like any other — seated when the tail
     /// permits, otherwise buffered — never re-attributed to the user role.
+    ///
+    /// Return a paused turn of a [`resumable`](Prompt::resumable) prompt
+    /// unchanged: the API refuses to continue one that was edited.
     ///
     /// Without a hook the response is seated unchanged.
     pub fn on_assistant<I>(
@@ -660,7 +714,7 @@ impl<State, T: Transport> Chat<State, T> {
             // (see `check_cache`). Only the prefix breaks it wherever the
             // turns land.
             return self.prompt.check_window_prefix(&cache_control);
-        } else if self.prompt.messages.last().is_some_and(awaits_model) {
+        } else if awaits_model(&self.prompt) {
             // Canonical Anthropic: the server places the breakpoint on the
             // last cacheable block at request time — for a resume, of the
             // prompt as it is.
@@ -689,7 +743,7 @@ impl<State, T: Transport> Chat<State, T> {
         // A seeded prompt awaiting the model (a resume) is answered before
         // the first beat — once: a later user tail (a budget hand-back's
         // synthetic results) waits for the caller.
-        let mut resume = self.prompt.messages.last().is_some_and(awaits_model);
+        let mut resume = awaits_model(&self.prompt);
         loop {
             // Tools see the turn first — a push-only tool may drop a
             // notification into its mailbox here, which the `select!` below can
@@ -838,6 +892,7 @@ impl<State, T: Transport> Chat<State, T> {
         // paused — a hand-back must drop it whole. A resumed prompt may start
         // on one.
         let mut paused_at = self.paused_tail_start();
+        let resumable = self.prompt.is_resumable();
         loop {
             log::trace!("quiesce round {rounds}: calling the model");
             // A pending system note was already seated by `seat` the moment a
@@ -862,12 +917,32 @@ impl<State, T: Transport> Chat<State, T> {
                 Disposition::Unknown => {
                     return Err(self.unknown(response, paused_at));
                 }
+                Disposition::Compaction => {
+                    cold_path();
+                    log::warn!(
+                        "the API answered with a compaction: handing it back \
+                         without seating it"
+                    );
+                    return Err(Stop::Compaction(Box::new(response)));
+                }
                 Disposition::Done if self.unusable_done(&response) => {
                     return Err(self.unusable(response, paused_at));
+                }
+                Disposition::Paused
+                    if resumable
+                        && response.resumption_token().is_none()
+                        && matches!(
+                            response.stop_reason,
+                            Some(StopReason::PauseTurn)
+                        ) =>
+                {
+                    return Err(self.unresumable(response, paused_at));
                 }
                 Disposition::Paused => true,
                 Disposition::ToolUse | Disposition::Done => false,
             };
+            let token = response.resumption_token().cloned();
+            let container = response.container.map(|c| c.id);
 
             // This round's turn starts here: a continuation merges into an
             // assistant tail; anything else appends.
@@ -878,7 +953,23 @@ impl<State, T: Transport> Chat<State, T> {
                         .last()
                         .is_some_and(|m| m.role == Role::Assistant),
                 );
-            let calls = self.seat_assistant(state, response.inner)?;
+            let mut calls = self.seat_assistant(state, response.inner)?;
+            // As `Prompt::resume` does, once the turn is seated: the token
+            // goes with exactly its blocks.
+            match token {
+                Some(token) => self.prompt.continue_with(token, container),
+                None => self.prompt.forget_resumption_token(),
+            }
+            if resumable {
+                // A resumable turn's calls wait until it is over, and are
+                // then answered together, whichever response made them.
+                calls = match self.prompt.last_turn() {
+                    Some(turn) if !paused => {
+                        turn.tool_uses().cloned().collect()
+                    }
+                    _ => vec![],
+                };
+            }
             if calls.is_empty() && !paused {
                 // The assistant is done; back to the caller.
                 self.settle(paused_at);
@@ -888,8 +979,14 @@ impl<State, T: Transport> Chat<State, T> {
             // The paused turn starts where it was first seated — a later
             // continuation (a separate turn after a flushed note) doesn't
             // move it — and only this round's seating counts, so a hook that
-            // redacts the turn can't point it at an earlier beat.
-            paused_at = paused
+            // redacts the turn can't point it at an earlier beat. One paused
+            // on a compaction stays whatever comes next: a paid summary, that
+            // any turn may follow.
+            let compacted = self
+                .prompt
+                .last_turn()
+                .is_some_and(Message::paused_on_compaction);
+            paused_at = (paused && !compacted)
                 .then(|| {
                     paused_at.or_else(|| {
                         self.prompt
@@ -912,11 +1009,14 @@ impl<State, T: Transport> Chat<State, T> {
                     // to drop the paused turn entirely; with it go any
                     // continuations merged into it. The policy doesn't get a
                     // FinalWord here — a fresh call could just pause again.
-                    log::warn!(
-                        "budget exhausted mid-pause: dropping the in-flight \
-                         server-tool turn (the wire forbids abandoning it \
-                         in place)"
-                    );
+                    // (A compaction leaves nothing in flight: it is kept.)
+                    if paused_at.is_some() {
+                        log::warn!(
+                            "budget exhausted mid-pause: dropping the \
+                             in-flight server-tool turn (the wire forbids \
+                             abandoning it in place)"
+                        );
+                    }
                     self.restore_tail(paused_at);
                     return Ok(());
                 }
@@ -942,9 +1042,10 @@ impl<State, T: Transport> Chat<State, T> {
     /// flushed mid-pause may split it).
     fn paused_tail_start(&self) -> Option<usize> {
         let messages = &self.prompt.messages;
-        let tail = messages.last()?;
+        let tail = self.prompt.last_turn()?;
         if tail.role != Role::Assistant
-            || tail.unfinished_server_tool_uses().next().is_none()
+            || (tail.unfinished_server_tool_uses().next().is_none()
+                && self.prompt.resumption_token().is_none())
         {
             return None;
         }
@@ -990,11 +1091,12 @@ impl<State, T: Transport> Chat<State, T> {
         }
     }
 
-    /// Add `response`'s counts to the [`track_usage`](Chat::track_usage)
+    /// Add what `response` is billed to the [`track_usage`](Chat::track_usage)
     /// sink, if one is installed.
     fn record_usage(&self, response: &response::Message) {
         if let Some(sink) = &self.config.usage {
-            *sink.lock().expect("usage sink poisoned") += response.usage.counts;
+            *sink.lock().expect("usage sink poisoned") +=
+                response.usage.billed();
         }
     }
 
@@ -1005,8 +1107,7 @@ impl<State, T: Transport> Chat<State, T> {
     fn unusable_done(&self, response: &response::Message) -> bool {
         let tail = self
             .prompt
-            .messages
-            .last()
+            .last_turn()
             .filter(|tail| tail.role == Role::Assistant);
         let blocks = tail
             .into_iter()
@@ -1014,8 +1115,11 @@ impl<State, T: Transport> Chat<State, T> {
             .chain(response.inner.content.iter())
             .cloned()
             .collect();
+        // (A call left behind by a model that declined doesn't count: `seat`
+        // takes it out, or the API skips it.)
         let turn = Message::from((Role::Assistant, Content(blocks)));
-        calls_tools(response) || turn.unfinished_server_tool_uses().count() > 0
+        turn.tool_uses().next().is_some()
+            || turn.unfinished_server_tool_uses().next().is_some()
     }
 
     /// A finished turn [the driver can't seat](Self::unusable_done): nothing
@@ -1079,6 +1183,24 @@ impl<State, T: Transport> Chat<State, T> {
         }
     }
 
+    /// A paused turn of a resumable prompt with no token to continue it
+    /// with: the whole turn goes, as for [`Self::unusable`].
+    fn unresumable(
+        &mut self,
+        response: response::Message,
+        paused_at: Option<usize>,
+    ) -> Stop {
+        cold_path();
+        log::warn!(
+            "turn paused without a resumption token: handing back without \
+             seating it"
+        );
+        match self.drop_turn(paused_at) {
+            Ok(()) => Stop::NoResumptionToken(Box::new(response)),
+            Err(error) => error,
+        }
+    }
+
     /// Drop the paused turn a rejected response continued (from
     /// `paused_at`), keeping the system notes seated inside it.
     fn drop_turn(&mut self, paused_at: Option<usize>) -> Result<(), Stop> {
@@ -1086,10 +1208,9 @@ impl<State, T: Transport> Chat<State, T> {
         self.rebuffer(notes);
         // After the drop the tail is the caller's (a user or system turn), so
         // the rescued notes seat at once.
-        match self.pending_system.take() {
-            Some(note) => self.seat(note).map(drop),
-            None => Ok(()),
-        }
+        std::mem::take(&mut self.pending_system)
+            .into_iter()
+            .try_for_each(|note| self.seat(note).map(drop))
     }
 
     /// Leave a tail the caller's next beat can legally follow when handing
@@ -1098,8 +1219,8 @@ impl<State, T: Transport> Chat<State, T> {
     /// - An in-flight paused turn (starting at `paused_at`) is dropped whole:
     ///   the wire forbids abandoning a server tool in place. System notes
     ///   seated inside it are kept.
-    /// - A trailing [`System`](Role::System) turn (seated right before the
-    ///   model call) is taken off too: only an assistant turn may follow
+    /// - The trailing [`System`](Role::System) turns (seated right before the
+    ///   model call) are taken off too: only an assistant turn may follow
     ///   one, so the next user beat would be a [`BadTransition`].
     ///
     /// Both go back to the front of `pending_system`, and [`Prompt::seat`]
@@ -1109,9 +1230,14 @@ impl<State, T: Transport> Chat<State, T> {
     /// [`BadTransition`]: crate::prompt::TurnOrderError::BadTransition
     fn restore_tail(&mut self, paused_at: Option<usize>) {
         let dropped = self.drop_paused_turn(paused_at);
-        let tail = self.prompt.messages.pop_if(|m| m.role == Role::System);
-        // The trailing note was seated before the paused turn began.
-        self.rebuffer(tail.into_iter().flat_map(|m| m.content).chain(dropped));
+        let messages = &mut self.prompt.messages;
+        let at = messages
+            .iter()
+            .rposition(|m| m.role != Role::System)
+            .map_or(0, |last| last + 1);
+        // The trailing notes were seated before the paused turn began.
+        let tail = system_notes(messages.split_off(at));
+        self.rebuffer(tail.chain(dropped));
     }
 
     /// Leave a tail the caller's next beat can follow when the beat ends. A
@@ -1121,7 +1247,7 @@ impl<State, T: Transport> Chat<State, T> {
     /// dropping the continuation) the paused turn starting at `paused_at`.
     /// Both go back to `pending_system` — see `restore_tail`.
     fn settle(&mut self, paused_at: Option<usize>) {
-        let in_flight = self.prompt.messages.last().is_some_and(|tail| {
+        let in_flight = self.prompt.last_turn().is_some_and(|tail| {
             tail.role == Role::Assistant
                 && tail.unfinished_server_tool_uses().next().is_some()
         });
@@ -1129,30 +1255,21 @@ impl<State, T: Transport> Chat<State, T> {
     }
 
     /// Truncate the paused turn starting at `at` (continuations, dispatched
-    /// results and all), returning the system notes seated inside it.
-    fn drop_paused_turn(&mut self, at: Option<usize>) -> Vec<Block> {
-        at.map(|at| self.prompt.messages.split_off(at))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| m.role == Role::System)
-            .flat_map(|m| m.content)
-            .collect()
+    /// results and all), returning the system notes seated inside it. The
+    /// token that continued it goes too.
+    fn drop_paused_turn(&mut self, at: Option<usize>) -> Vec<SystemMessage> {
+        self.prompt.forget_resumption_token();
+        let dropped = at.map(|at| self.prompt.messages.split_off(at));
+        system_notes(dropped.unwrap_or_default()).collect()
     }
 
     /// Put `notes` back at the front of `pending_system` — they were seated
     /// before anything still buffered.
-    fn rebuffer(&mut self, notes: impl IntoIterator<Item = Block>) {
-        let notes: Vec<Block> = notes
-            .into_iter()
-            .chain(
-                self.pending_system
-                    .take()
-                    .into_iter()
-                    .flat_map(|p| p.content),
-            )
-            .collect();
-        self.pending_system =
-            (!notes.is_empty()).then(|| SystemMessage::from(Content(notes)));
+    fn rebuffer(&mut self, notes: impl IntoIterator<Item = SystemMessage>) {
+        let buffered = std::mem::take(&mut self.pending_system);
+        for note in notes.into_iter().chain(buffered) {
+            Prompt::buffer(&mut self.pending_system, note);
+        }
     }
 
     /// Run the assistant turn through the [`on_assistant`](Chat::on_assistant)
@@ -1315,13 +1432,16 @@ impl<State, T: Transport> Chat<State, T> {
             }
             Disposition::Discard => Err(self.discard(response, None)),
             Disposition::Unknown => Err(self.unknown(response, None)),
+            Disposition::Compaction => {
+                Err(Stop::Compaction(Box::new(response)))
+            }
             Disposition::Done if self.unusable_done(&response) => {
                 Err(self.unusable(response, None))
             }
-            // A paused wrap-up would leave its server tool in flight with no
-            // budget to resume it: not seated.
+            // A paused wrap-up (on a server tool, or a compaction) has no
+            // budget left to go on with: not seated.
             Disposition::Paused => {
-                log::warn!("final word paused on a server tool: not seated");
+                log::warn!("final word paused: not seated");
                 Ok(())
             }
             Disposition::ToolUse | Disposition::Done => {
@@ -1371,17 +1491,23 @@ impl<State, T: Transport> Chat<State, T> {
     }
 }
 
-/// Whether `response` carries client calls — raw, whatever its stop reason:
-/// [`response::Message::tool_uses`] is empty off a `tool_use` stop.
-fn calls_tools(response: &response::Message) -> bool {
-    response.inner.content.tool_uses().next().is_some()
+/// The system messages among `messages`, each with its own settings.
+fn system_notes(messages: Vec<Message>) -> impl Iterator<Item = SystemMessage> {
+    messages
+        .into_iter()
+        .filter_map(|m| SystemMessage::try_from(m).ok())
 }
 
-/// Whether a seeded prompt's tail awaits the model: anything but an
-/// assistant turn — or one paused on a server tool.
-fn awaits_model(tail: &Message) -> bool {
-    tail.role != Role::Assistant
-        || tail.unfinished_server_tool_uses().next().is_some()
+/// Whether a seeded prompt awaits the model: it has a paused turn's token, or
+/// its tail does — anything but an assistant turn, or one paused on a server
+/// tool, or after the summary of a [`Compact`](crate::prompt::Compact) edit.
+fn awaits_model(prompt: &Prompt) -> bool {
+    prompt.resumption_token().is_some()
+        || prompt.last_turn().is_some_and(|tail| {
+            tail.role != Role::Assistant
+                || tail.unfinished_server_tool_uses().next().is_some()
+                || tail.paused_on_compaction()
+        })
 }
 
 /// Whether the caller's next beat — a user turn — may follow `prompt`, as
@@ -1389,8 +1515,9 @@ fn awaits_model(tail: &Message) -> bool {
 fn takes_a_beat(prompt: &Prompt) -> bool {
     let beat = Message::from((Role::User, "…"));
     prompt.check_turn_order().is_ok()
-        && prompt.messages.last().is_none_or(|tail| {
-            tail.role == Role::User || tail.may_precede(&beat).is_ok()
+        && prompt.last_turn().is_none_or(|tail| {
+            tail.role == Role::User
+                || tail.may_precede_if(&beat, prompt.is_resumable()).is_ok()
         })
 }
 
@@ -1399,8 +1526,8 @@ fn takes_a_beat(prompt: &Prompt) -> bool {
 /// never one with client calls left unanswered.
 fn resumable(prompt: &Prompt) -> bool {
     prompt.check_turn_order().is_ok()
-        && prompt.messages.last().is_none_or(|tail| {
-            awaits_model(tail) || tail.tool_uses().next().is_none()
+        && prompt.last_turn().is_none_or(|tail| {
+            awaits_model(prompt) || tail.tool_uses().next().is_none()
         })
 }
 
@@ -1426,7 +1553,6 @@ mod tests {
     use super::*;
 
     use crate::{
-        response::StopReason,
         tool::{CustomMethodDef, MethodDef},
         transport::tests::Script,
     };
@@ -1731,6 +1857,98 @@ mod tests {
         assert_eq!(roles, [Role::User, Role::System, Role::Assistant]);
         assert_eq!(prompt.messages[1].content.to_string(), "note");
         prompt.check_turn_order().unwrap();
+    }
+
+    /// Notes a hand-back takes off the tail keep their own settings: a
+    /// turn-scoped one doesn't merge into a lasting one, nor lose its scope.
+    #[test]
+    fn notes_keep_their_settings_through_a_dropped_turn() {
+        use crate::prompt::{ClearAt, Effort};
+
+        let notes = || -> Vec<Message> {
+            vec![
+                SystemMessage::from("lasting").into(),
+                SystemMessage::from("scoped")
+                    .clear_at(ClearAt::NextUserMessage)
+                    .into(),
+                SystemMessage::effort(Effort::Low).into(),
+            ]
+        };
+        let script = Script::new([paused_response(), text_response("done")]);
+        let chat = Chat::new(script, Prompt::default(), ToolBox::new())
+            .max_consecutive_tool_calls(0);
+        let mut first = user("search");
+        first.extend(notes());
+
+        let (Parts { prompt, .. }, ()) = futures::executor::block_on(
+            chat.run((), beats(vec![first, user("next")])),
+        )
+        .unwrap();
+        assert_eq!(prompt.messages[1..4], notes());
+        assert_eq!(prompt.messages[4].content.to_string(), "done");
+        prompt.check_turn_order().unwrap();
+    }
+
+    /// A message that only sets the effort hides nothing: a turn left in
+    /// flight under one is still in flight, so a plain answer to it is
+    /// refused, and the whole turn goes.
+    #[test]
+    fn a_paused_turn_is_seen_under_an_effort_message() {
+        use crate::prompt::Effort;
+
+        for effort in [None, Some(SystemMessage::effort(Effort::Low))] {
+            let mut prompt =
+                Prompt::user("q").add_message(paused_response()).unwrap();
+            prompt.messages.extend(effort.clone().map(Message::from));
+            let script = Script::new([text_response("bye")]);
+            let chat = Chat::new(script, prompt, ToolBox::new());
+
+            let Err(error) =
+                futures::executor::block_on(chat.run((), beats(vec![])))
+            else {
+                panic!("seated over a call in flight ({effort:?})");
+            };
+            assert!(matches!(error.kind, Stop::Unusable(_)), "{error}");
+            // Only the question is left, and the setting after it.
+            assert_eq!(error.prompt.messages[0], user("q")[0]);
+            let rest = &error.prompt.messages[1..];
+            assert!(rest.iter().all(Message::is_directive), "{rest:?}");
+            assert_eq!(rest.len(), usize::from(effort.is_some()));
+        }
+    }
+
+    /// A clipped turn of a resumable prompt goes on from where it stopped,
+    /// even with nothing in flight at its end: `Prompt::resume`, then
+    /// `Error::resume`.
+    #[test]
+    fn a_clipped_resumable_turn_goes_on() {
+        let mut clipped = text_response("One.");
+        clipped.stop_reason = Some(StopReason::MaxTokens);
+        let token = response::ResumptionStatus::Available {
+            token: "TOKEN".into(),
+        };
+        clipped.stop_details =
+            Some(Box::new(response::StopDetails::default().resumption(token)));
+        let script = Script::new([clipped]);
+        let prompt = Prompt::default().resumable();
+        let chat = Chat::new(script, prompt, ToolBox::new());
+
+        let mut error = futures::executor::block_on(
+            chat.run((), beats(vec![user("count")])),
+        )
+        .unwrap_err();
+        let Stop::Clipped(turn) = &error.kind else {
+            panic!("{error}");
+        };
+        assert!(error.prompt.resume(turn).unwrap());
+        let (chat, state) = error.resume(Script::new([text_response("Two.")]));
+        let (Parts { prompt, .. }, ()) =
+            futures::executor::block_on(chat.run(state, beats(vec![])))
+                .unwrap();
+
+        assert_eq!(prompt.messages.len(), 2);
+        assert_eq!(prompt.messages[1].content.len(), 2);
+        assert_eq!(prompt.resumption_token(), None);
     }
 
     /// A continuation seated after a flushed note is a separate assistant

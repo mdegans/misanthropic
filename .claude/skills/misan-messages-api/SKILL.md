@@ -176,7 +176,9 @@ let prompt = Prompt::default().messages([
 
 ### Role-pinned messages — `RoleMessage<R>`
 
-All message types are one generic struct, `RoleMessage<R> { role, content }`:
+All message types are one generic struct, `RoleMessage<R>`: a `role`, its
+`content`, and two settings only a system message takes (`clear_at`,
+`output_config`). Build one from a tuple or with `RoleMessage::new`:
 
 - `Message` = `RoleMessage<Role>` — role known at runtime.
 - `UserMessage` / `AssistantMessage` / `SystemMessage` =
@@ -294,6 +296,90 @@ assert!(matches!(refused, Err(CacheError::TtlOrder { .. })));
 # }
 ```
 
+### Long conversations — context editing and compaction
+
+All beta: turn the flag on with `Client::beta`, for every request that
+carries the edit or the block. Either let the API edit each request
+(`context_management`), or ask for a summary and swap it in (`compaction`);
+never both on one request.
+
+```rust,no_run
+use misanthropic::{
+    Client, Prompt,
+    beta::Beta,
+    prompt::{ClearThinking, ClearToolUses, Compaction, context::Trigger},
+    response::StopReason,
+};
+
+# async fn run(
+#     client: Client,
+#     mut chat: Prompt,
+# ) -> Result<(), Box<dyn std::error::Error>> {
+// Clear old tool results and thinking, server-side; `chat` keeps it all.
+let editor = client.clone().beta(Beta::ContextManagement);
+let request = chat
+    .clone()
+    .context_management(
+        ClearToolUses::default()
+            .trigger(Trigger::input_tokens(30_000))
+            .keep(5),
+    )
+    // Needs `Prompt::thinking` on.
+    .add_context_edit(ClearThinking::default().keep(2));
+let reply = editor.message(&request).await?;
+println!("{:?}", reply.context_management); // what was cleared
+
+// Compact on demand: the answer is the summary, in place of the messages.
+let compactor = client.beta(Beta::CompactOnDemand);
+let ask = chat.clone().compaction(Compaction::summarize());
+let summary = compactor.message(&ask).await?;
+if let Some(StopReason::Compaction) = summary.stop_reason {
+    chat.messages = vec![summary.into()];
+}
+# Ok(())
+# }
+```
+
+To have the API compact at a threshold instead, within an ordinary request,
+use the `prompt::Compact` edit with `Beta::CompactThreshold`: seat the turn as
+usual, and keep sending the edit. `usage.billed()` includes what compactions
+cost; `usage.input_tokens` does not.
+
+### Message threads — send only the new messages
+
+With the `Beta::MessageThreads` flag the API keeps the conversation for about
+5 minutes. Keep the full `Prompt`; `on_thread` makes each request from it:
+the messages since the last assistant turn when given the previous reply's
+id, everything when given `None`. Push each reply before the next turn, and
+replay on `thread_lost()`. `model`, `thinking`, `tool_choice`,
+`output_config`, the automatic cache slot and the beta flags must not change
+on a thread, and edits to `system`, `tools` or earlier messages aren't sent:
+start over with `None` after one. Not for batches or `count_tokens`.
+
+```rust
+use misanthropic::{Beta, Client, Prompt, prompt::message::Role};
+
+# async fn run(client: Client) -> Result<(), Box<dyn std::error::Error>> {
+let client = client.beta(Beta::MessageThreads);
+let mut prompt = Prompt::default().system("Be brief.").auto_cache()?;
+let mut thread = None;
+
+for line in ["My word is plum.", "What is my word?"] {
+    prompt.push_message((Role::User, line))?;
+    let reply = match client.message(prompt.on_thread(thread)).await {
+        // Expired (or never stored): send the whole conversation again.
+        Err(e) if e.thread_lost() => {
+            client.message(prompt.on_thread(None)).await?
+        }
+        reply => reply?,
+    };
+    thread = reply.thread(); // `None` after a refusal or a clipped turn.
+    prompt.push_message(reply)?;
+}
+# Ok(())
+# }
+```
+
 ### Seating turns — `Prompt::seat` (drivers)
 
 `add_message` / `push_message` are the everyday appends. `Prompt::seat` is the
@@ -314,8 +400,8 @@ use misanthropic::{
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut prompt = Prompt::default();
 // The caller owns the buffer; code that never seats a system note passes
-// `&mut None` and just gets same-role merging.
-let mut pending: Option<SystemMessage> = None;
+// `&mut vec![]` and just gets same-role merging.
+let mut pending: Vec<SystemMessage> = vec![];
 
 // Same-role tails concatenate rather than pushing an (illegal-on-some-backends)
 // second turn.
@@ -328,18 +414,61 @@ assert_eq!(
     prompt.seat((Role::System, "Prefer minimal diffs."), &mut pending)?,
     Seated::Buffered,
 );
-assert!(pending.is_some());
+assert!(!pending.is_empty());
 
 // ...and rides the next user turn automatically. (After a system turn, the
 // caller must pass the turn to the assistant next — system→user is illegal.)
 prompt.seat((Role::User, "go on"), &mut pending)?;
-assert!(pending.is_none());
+assert!(pending.is_empty());
 assert_eq!(prompt.messages.last().unwrap().role, Role::System);
 # Ok(())
 # }
 ```
 
 [`Seated`]: https://docs.rs/misanthropic/latest/misanthropic/prompt/enum.Seated.html
+
+### Conversation controls — effort, reminders, budgets, thinking (beta)
+
+Each needs its `Beta` flag on the client (`Client::beta`), which is never added
+for you:
+
+```rust
+use misanthropic::{
+    Beta, Prompt,
+    prompt::{
+        ClearAt, Effort, PrefixMismatchBehavior, SystemMessage, Thinking,
+        ThinkingDisplay, message::Role,
+    },
+};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let prompt = Prompt::user("Fix the failing test.")
+    // Beta::TaskBudgets: what the model paces the whole loop to. Advisory.
+    .task_budget(64_000)
+    .thinking(
+        Thinking::adaptive()
+            // Beta::ThinkingDisplayUpdates (or `Titles`, when streaming, with
+            // Beta::ThinkingDisplayTitles).
+            .display(ThinkingDisplay::Updates)
+            // Beta::ThinkingBindingControls: drop thinking whose history was
+            // edited; `response.input_transformations` says which.
+            .block_binding(PrefixMismatchBehavior::DropBlock),
+    )
+    // Beta::MidConversationSystemClearAt: seen for one turn, then free. Leave
+    // it in the history as sent.
+    .add_message(
+        SystemMessage::from("Request independent reads together.")
+            .clear_at(ClearAt::NextUserMessage),
+    )?
+    .add_message((Role::Assistant, "Fixed: the token had expired."))?
+    // Beta::MidConversationOutputConfig: less effort from the next user turn,
+    // keeping the cache that changing `Prompt::effort` would lose.
+    .add_message(SystemMessage::effort(Effort::Low))?
+    .add_message((Role::User, "Summarize that in a sentence."))?;
+# let _ = (prompt, Beta::TaskBudgets);
+# Ok(())
+# }
+```
 
 ### Agent loops — `response.disposition()`
 
@@ -367,7 +496,7 @@ use misanthropic::{
 # async fn run(client: Client, mut toolbox: ToolBox) -> Result<(), Error> {
 let mut prompt = Prompt::user("Run the tests and summarize the failures.");
 toolbox.prepare(&mut prompt).await?;
-let mut pending: Option<SystemMessage> = None;
+let mut pending: Vec<SystemMessage> = vec![];
 
 for _ in 0..8 { // round budget: a model that calls tools forever still stops
     let response = client.message(&prompt).await?;
@@ -381,6 +510,9 @@ for _ in 0..8 { // round budget: a model that calls tools forever still stops
         // StopReason::Other: a stop reason newer than this crate. Nothing
         // says the turn is whole, so hand back rather than guess.
         Disposition::Unknown => break,
+        // A compaction summary (or a failed one), which only a prompt that
+        // asks for compaction gets: not a turn, so never seat and resend it.
+        Disposition::Compaction => break,
         // tool_use, or pause_turn (resending resumes the server tool): seat
         // it, answer any client calls in one tool_result-led user turn. Raw
         // calls: the gated `response.tool_uses()` misses a paused turn's.
@@ -434,7 +566,8 @@ resend, or nudge the model to be briefer. Continuing a partial assistant turn
 can't use is never seated and its calls never run: `run` returns a
 `chat::Error { kind, prompt, pending, state, .. }` — `Stop::Clipped`
 (`max_tokens`) or `Stop::Unusable` (a finished turn, e.g. a refusal, that
-still calls tools or cuts a server tool short; dropped whole) — alongside
+still calls tools or cuts a server tool short; dropped whole), or
+`Stop::Compaction` (a summary, not a turn: swap it in yourself) — alongside
 transport, beat, tool and turn-order failures. It hands back everything a
 resume needs: the prompt (legal to resend), buffered system notes, the state,
 and the torn-down toolbox and configuration (hook, budget, caching, usage
@@ -950,6 +1083,78 @@ println!("{message}");
 # }
 ```
 
+## Refusals: retry on another model, server-side
+
+`Prompt::fallbacks` has the API retry a *refused* request on another model in
+the same call (a rate limit or server error doesn't fall back). It needs
+`Beta::ServerSideFallback`, on the conversation's later requests too:
+
+```no_run
+use misanthropic::{Beta, Client, Id, Prompt, prompt::Fallbacks};
+
+# async fn run(client: Client) -> misanthropic::client::Result<()> {
+let client = client.beta(Beta::ServerSideFallback);
+let prompt = Prompt::user("How do I prevent buffer overflows in C?")
+    .model(Id::Opus56)
+    // Or name them: `.fallbacks([Id::Opus55, Id::Opus5])`, with settings
+    // per model through `prompt::Fallback`.
+    .fallbacks(Fallbacks::Default);
+
+let reply = client.message(&prompt).await?;
+if reply.used_fallback() {
+    println!("answered by {}", reply.model.name());
+}
+# Ok(())
+# }
+```
+
+- A `Block::Fallback` marks each handover. Send it back in place.
+- `usage.iterations` has each attempt's tokens; the top-level counts are only
+  the answering model's.
+- If all decline, `stop_reason` is `StopReason::Refusal`, and
+  `stop_details.category` is a `response::RefusalCategory`.
+- In a stream the handover can come midway. `Prompt::seat` then drops what the
+  API won't take back (`Content::drop_declined` does it by hand), and
+  `tool_uses()` leaves out the calls of the model that declined.
+
+## Resuming a turn a limit cut off
+
+With `Prompt::resumable` and `Beta::Resumption`, a turn that stops at
+`max_tokens`, the server timeout or `pause_turn` can return a token to go on
+from exactly there. `Prompt::resume` seats the paused blocks and the token,
+and returns `false` once there is nothing to resume:
+
+```no_run
+use misanthropic::{Beta, Client, Id, Prompt};
+
+# async fn run(
+#     client: Client,
+# ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+let client = client.beta(Beta::Resumption);
+let mut prompt = Prompt::user("Write a long guide to SQL indexes.")
+    .model(Id::Opus56)
+    .resumable();
+
+let mut reply = client.message(&prompt).await?;
+for _ in 0..3 {
+    if !prompt.resume(&reply)? {
+        break;
+    }
+    reply = client.message(&prompt).await?;
+}
+# Ok(())
+# }
+```
+
+`Chat` does this for a paused turn by itself; after a `Stop::Clipped`, call
+`error.prompt.resume(&response)` and resume the run. A streamed response goes
+through `with_message()` first: a resumed turn can't be applied to the prompt
+event by event (`ApplyEventError::ResumedTurn`).
+
+The block it stopped inside is in `reply.incomplete_content`, to show and
+never to send back. A short response, a strict tool or an output format
+usually gets no token.
+
 ## Error handling
 
 `Client` methods return `client::Result<T>` which wraps `client::Error`:
@@ -963,7 +1168,7 @@ match client.message(prompt).await {
     Err(Error::Anthropic(AnthropicError::RateLimit { message, .. })) => {
         eprintln!("Rate limited: {message}");
     }
-    Err(Error::Anthropic(AnthropicError::Authentication { message })) => {
+    Err(Error::Anthropic(AnthropicError::Authentication { message, .. })) => {
         eprintln!("Auth error: {message}");
     }
     Err(e) => eprintln!("Error: {e}"),
@@ -981,7 +1186,8 @@ match client.message(prompt).await {
 | `Error::UnexpectedResponse` | Wrong response type (should not happen) |
 
 **`AnthropicError` variants:** `InvalidRequest` (400), `Authentication`
-(401), `Permission` (403), `NotFound` (404), `RequestTooLarge` (413),
+(401), `Permission` (403), `NotFound` (404), `Conflict` (409),
+`RequestTooLarge` (413),
 `RateLimit` (429), `API` (500), `Overloaded` (529), `Timeout`, `Billing`,
 `Unknown`. Every variant, as a `match` (the enum is `#[non_exhaustive]`, so
 outside the crate it needs a `_` arm; the drift guard is a unit test,
@@ -997,19 +1203,27 @@ match err {
     AnthropicError::Authentication { .. } => {}    // 401
     AnthropicError::Permission { .. } => {}        // 403
     AnthropicError::NotFound { .. } => {}          // 404
+    AnthropicError::Conflict { .. } => {}          // 409
     AnthropicError::RequestTooLarge { .. } => {}   // 413
     AnthropicError::RateLimit { .. } => {}         // 429 (has retry_after)
     AnthropicError::API { .. } => {}               // 500
     AnthropicError::Overloaded { .. } => {}        // 529 (has retry_after)
     AnthropicError::Timeout { .. } => {}
     AnthropicError::Billing { .. } => {}
-    AnthropicError::Unknown { .. } => {}
+    AnthropicError::Unknown { .. } => {}           // any other `kind`
     _ => {}                                        // #[non_exhaustive]
 }
 # }
 ```
 
-`RateLimit` and `Overloaded` carry a `retry_after: Option<u64>` field
+Whatever the variant, `AnthropicError::request_id()` is the id to quote to
+Anthropic's support, and `AnthropicError::error_code()` names one cause of the
+error: a typed `ErrorCode` for a lost message thread and the like
+(`ErrorCode::ThreadNotFound`), or `ErrorCode::Other` by its id (e.g.
+`enforced_spend_limit_reached`, a 429 that waiting won't lift). To build an
+error by hand, use `AnthropicError::new("not_found_error", "…")`.
+
+`RateLimit` and `Overloaded` carry a `retry_after: Option<u32>` field
 populated from the `retry-after` response header. Prefer the
 `AnthropicError::retry_after()` accessor, which returns it as an
 `Option<std::time::Duration>`:
@@ -1095,10 +1309,12 @@ response::Message
 │   └── content: Content      — Display, iterable over Blocks
 ├── model: model::Model
 ├── stop_reason: Option<StopReason>
-│   └── EndTurn | MaxTokens | StopSequence | ToolUse | PauseTurn | Refusal | …
+│   └── EndTurn | MaxTokens | StopSequence | ToolUse | PauseTurn | Compaction | Refusal | …
 ├── stop_sequence: Option<Cow<str>>
 ├── container: Option<Box<Container>>  — code execution; pass to Prompt::container
 ├── diagnostics: Option<Box<Diagnostics>> — see `cache_miss_reason()`
+├── context_management: Option<Box<ContextManagement>> — what context edits cleared
+├── input_transformations: Option<Vec<InputTransformation>> — thinking dropped (beta)
 └── usage: Usage                       — NOT Copy (carries the strings below)
     ├── counts: TokenCounts            — Copy; flattened on the wire, Deref'd
     │   ├── input_tokens: u64          —   from Usage (so usage.input_tokens reads through)
@@ -1110,7 +1326,8 @@ response::Message
     │   └── server_tool_use: Option<ServerToolUsage>
     ├── service_tier: Option<Cow<str>>     — capacity tier that served the request
     ├── inference_geo: Option<Cow<str>>    — region that served the request
-    └── speed: Option<Speed>               — speed it ran at (Standard | Fast)
+    ├── speed: Option<Speed>               — speed it ran at (Standard | Fast)
+    └── iterations: Option<Vec<Iteration>> — per attempt or step; `billed()` sums them
 ```
 
 The numeric counters live on `usage.counts` (a [`TokenCounts`](crate::response::TokenCounts)), not directly
@@ -1173,6 +1390,11 @@ match reason {
     // The output never matched the output format's or a strict tool's
     // schema (models later than Claude 5.5): discard the whole response.
     StopReason::SchemaEnforcementFailed => {}
+    // Stopped after a compaction summary (`Compact::pause`: resend to go
+    // on; a `Compaction` request: the summary is the whole answer).
+    StopReason::Compaction => {}
+    // The server's time limit cut a resumable turn off: like MaxTokens.
+    StopReason::ServerTimeout => {}
     // A reason newer than this crate, by its wire name: not a clean finish.
     StopReason::Other(name) => {}
     _ => {}                         // #[non_exhaustive]
@@ -1193,6 +1415,7 @@ your task — they're the most current, compiler-checked usage.
 | `few_shot_triage.rs` | **Few-shot prompting** + structured output — triage a free-text bug report into a structured form. |
 | `structured_commit_classifier.rs` | Structured output — classify a unified diff into a commit message. |
 | `vote_intent.rs` | Structured output — analyze a social-network post into a typed result. |
+| `message_threads.rs` | A **message thread**: each turn sends only its new messages. |
 | `mid_conversation_system.rs` | Mid-conversation `Role::System` message (Opus 4.8+). |
 | `interleaved_thinking.rs` | Adaptive extended thinking with interleaved thinking. |
 | `tool_search.rs` | The tool-search server tool over a large, `defer_loading` tool set. |
@@ -1204,6 +1427,7 @@ your task — they're the most current, compiler-checked usage.
 | `text_editor.rs` | The client-executed `text_editor` tool (`FsEditorBackend`) — see [TEXT_EDITOR.md](TEXT_EDITOR.md). |
 | `bash.rs` | The client-executed `bash` tool (`BashTool` over a `DockerSandbox`) — see [BASH.md](BASH.md). |
 | `files.rs` | **The Files API** — upload a file, ask about it with citations, delete it. |
+| `compaction.rs` | **Compaction on demand** — swap the history for the API's summary and carry on. |
 | `neologism.rs` | `Client::message` with a custom system prompt. |
 | `website_wizard.rs` | **Streaming** (`Client::stream`) — see the misan-streaming-api skill. |
 
@@ -1220,9 +1444,10 @@ your task — they're the most current, compiler-checked usage.
 - **`Client` is cheap to clone** — it wraps `Arc`s internally.
 - **Turn order is enforced (client-side)** — messages must alternate
   User/Assistant and the first must be User. Methods return `TurnOrderError`
-  on violation. Two exceptions: Opus 4.8+ supports an authoritative
-  mid-conversation `Role::System` turn (must follow a user turn and either end
-  the array or precede an assistant turn); and **two adjacent assistant turns
+  on violation. Exceptions: an assistant turn holding a `Block::Compaction`
+  may come first, and be followed by another; Opus 4.8+ supports an
+  authoritative mid-conversation `Role::System` turn (must follow a user turn
+  and either end the array or precede an assistant turn); and **two adjacent assistant turns
   are allowed when the first contains a `ServerToolUse` block** — the API
   pauses a long-running server tool with `StopReason::PauseTurn`, and you
   resume by appending the paused turn back. Note Anthropic itself **no longer
@@ -1232,7 +1457,7 @@ your task — they're the most current, compiler-checked usage.
   `tool_result`s must **lead** their user turn, and every client `tool_use`
   must be answered by a matching `tool_result` in the next turn — otherwise
   `TurnOrderError::ToolResultNotLeading` / `UnansweredToolUse`.
-- **Seating kernel for drivers** — `Prompt::seat(msg, &mut Option<SystemMessage>)`
+- **Seating kernel for drivers** — `Prompt::seat(msg, &mut Vec<SystemMessage>)`
   is the shared append used by agent loops: same-role tails merge, and
   `Role::System` content seats when the tail permits or buffers (never on the
   user channel) until it does, concatenating onto a system tail if it lands on
