@@ -63,13 +63,15 @@ where
 /// `system` and `tools` are taken from the [`Create`] request. The API
 /// refuses a [`Continue`] ([`ErrorCode::ThreadFingerprintMismatch`]) that
 /// changes `model`, `tool_choice`, `thinking`, `output_config`,
-/// `context_management`, the skills in `container`, the [automatic cache slot] or the client's set of [`Beta`] flags, or that adds or drops
-/// [`fallbacks`]. To change any of these, start a new thread. A [`CachedPrompt`] already freezes most
-/// of them.
+/// `context_management`, the skills in `container`, `mcp_servers` (but for
+/// their tokens), the [automatic cache slot] or the client's set of [`Beta`]
+/// flags, or that adds or drops [`fallbacks`]. To change any of these, start
+/// a new thread. A [`CachedPrompt`] already freezes most of them.
 ///
 /// # What a thread cannot be combined with
 ///
 /// - [Message Batches], and [token counting]: count the full conversation.
+///   (`Client::count_tokens` takes a [`Create`] for it.)
 /// - [Compaction on demand], compaction at a token threshold in most forms,
 ///   and [context editing] except for keeping all thinking.
 /// - Organizations with HIPAA readiness or inference hooks. Threads are not
@@ -194,6 +196,8 @@ impl Prompt {
             stream: self.stream,
             temperature: self.temperature,
             tool_choice: self.tool_choice.clone(),
+            // Not stored by the API: neither the URLs nor the tokens.
+            mcp_servers: self.mcp_servers.clone(),
             top_k: self.top_k,
             top_p: self.top_p,
             thinking: self.thinking,
@@ -202,7 +206,8 @@ impl Prompt {
             context_management: self.context_management.clone(),
             output_config: self.output_config.clone(),
             service_tier: self.service_tier,
-            inference_geo: self.inference_geo,
+            inference_geo: self.inference_geo.clone(),
+            billing_policy: self.billing_policy.clone(),
             container: self.container.clone(),
             cache_control: self.cache_control.clone(),
             speed: self.speed.clone(),
@@ -413,7 +418,7 @@ mod tests {
     /// A field that isn't the create request's alone is sent on every one.
     #[test]
     fn everything_else_rides_each_request() {
-        use crate::prompt::{ClearThinking, Diagnostics, Skill, Speed};
+        use crate::prompt::{BillTo, ClearThinking, Diagnostics, Skill, Speed};
 
         let mut prompt = first_turn()
             .container(Skill::anthropic("xlsx"))
@@ -421,6 +426,8 @@ mod tests {
             .fallbacks([crate::Id::Opus5])
             .server_timeout_minutes(15)
             .speed(Speed::Fast)
+            .billing_policy(BillTo::Organization)
+            .add_mcp_server(tool::McpServer::new("wiki", "https://a.example"))
             .resumable();
         prompt.diagnostics = Some(Diagnostics::default());
         prompt.push_message(response(CREATE)).unwrap();

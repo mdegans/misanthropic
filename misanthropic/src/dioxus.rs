@@ -386,32 +386,32 @@ impl IntoElement for &Block {
                     })
                 }
             },
-            Block::ToolUse { call } | Block::ServerToolUse { call } => {
-                match &opts.tool_use {
-                    opts::ToolUse::Hidden => rsx!(),
-                    opts::ToolUse::Placeholder { show_name, class } => {
-                        rsx!(div {
-                            class: class.as_ref(),
-                            {show_name.map(
-                                |level| level.element(call.name.clone())
-                            )}
-                        })
-                    }
-                    opts::ToolUse::Show { show_name, class } => {
-                        rsx!(code {
-                            lang: "json",
-                            class: class.as_ref(),
-                            {serde_json::to_string_pretty(call).unwrap()}
-                        })
-                    }
+            Block::ToolUse { call }
+            | Block::ServerToolUse { call }
+            | Block::McpToolUse { call, .. } => match &opts.tool_use {
+                opts::ToolUse::Hidden => rsx!(),
+                opts::ToolUse::Placeholder { show_name, class } => {
+                    rsx!(div {
+                        class: class.as_ref(),
+                        {show_name.map(
+                            |level| level.element(call.name.clone())
+                        )}
+                    })
                 }
-            }
+                opts::ToolUse::Show { show_name, class } => {
+                    rsx!(code {
+                        lang: "json",
+                        class: class.as_ref(),
+                        {serde_json::to_string_pretty(call).unwrap()}
+                    })
+                }
+            },
             Block::ToolResult { result } => match &opts.tool_result {
                 opts::ToolResult::Hidden => rsx!(),
                 opts::ToolResult::Placeholder { error, ok } => {
                     rsx!(div {
-                        title: if result.is_error { "Error" } else { "Ok" },
-                        class: if result.is_error {
+                        title: tool_result_title(result),
+                        class: if result.is_error() {
                             error.as_ref()
                         } else {
                             ok.as_ref()
@@ -420,14 +420,41 @@ impl IntoElement for &Block {
                 }
                 opts::ToolResult::Show { error, ok } => {
                     rsx!(code {
-                        title: if result.is_error { "Error" } else { "Ok" },
+                        title: tool_result_title(result),
                         lang: "json",
-                        class: if result.is_error {
+                        class: if result.is_error() {
                             error.as_ref()
                         } else {
                             ok.as_ref()
                         },
                         {serde_json::to_string_pretty(result).unwrap()}
+                    })
+                }
+            },
+            Block::McpToolResult {
+                content, is_error, ..
+            } => match &opts.tool_result {
+                opts::ToolResult::Hidden => rsx!(),
+                opts::ToolResult::Placeholder { error, ok } => {
+                    rsx!(div {
+                        title: if *is_error { "Error" } else { "Ok" },
+                        class: if *is_error {
+                            error.as_ref()
+                        } else {
+                            ok.as_ref()
+                        },
+                    })
+                }
+                opts::ToolResult::Show { error, ok } => {
+                    rsx!(code {
+                        title: if *is_error { "Error" } else { "Ok" },
+                        lang: "json",
+                        class: if *is_error {
+                            error.as_ref()
+                        } else {
+                            ok.as_ref()
+                        },
+                        {serde_json::to_string_pretty(content).unwrap()}
                     })
                 }
             },
@@ -653,8 +680,43 @@ impl IntoElement for &Block {
                     }
                 }
             }
-            // A `tool_reference` is tool-search plumbing, not user content.
-            Block::ToolReference { .. } | Block::Fallback { .. } => rsx!(),
+            Block::AdvisorToolResult { content, .. } => {
+                let is_error = matches!(
+                    content,
+                    message::AdvisorToolResultContent::Error { .. }
+                );
+                match &opts.tool_result {
+                    opts::ToolResult::Hidden => rsx!(),
+                    opts::ToolResult::Placeholder { error, ok } => {
+                        rsx!(div {
+                            title: if is_error { "Error" } else { "Ok" },
+                            class: if is_error {
+                                error.as_ref()
+                            } else {
+                                ok.as_ref()
+                            },
+                        })
+                    }
+                    opts::ToolResult::Show { error, ok } => {
+                        rsx!(code {
+                            title: if is_error { "Error" } else { "Ok" },
+                            lang: "json",
+                            class: if is_error {
+                                error.as_ref()
+                            } else {
+                                ok.as_ref()
+                            },
+                            {serde_json::to_string_pretty(content).unwrap()}
+                        })
+                    }
+                }
+            }
+            // A `tool_reference` is tool-search plumbing, not user content,
+            // and a `browser_state` only appears inside a tool result.
+            Block::ToolReference { .. }
+            | Block::Fallback { .. }
+            | Block::McpToolListing { .. }
+            | Block::BrowserState { .. } => rsx!(),
         }
     }
 }
@@ -753,6 +815,17 @@ impl IntoElement for &prompt::Prompt {
                 }
             }
         )
+    }
+}
+
+/// The `title` a tool result's element carries.
+fn tool_result_title(result: &crate::tool::Result) -> &'static str {
+    if result.is_error() {
+        "Error"
+    } else if result.is_running() {
+        "Running"
+    } else {
+        "Ok"
     }
 }
 

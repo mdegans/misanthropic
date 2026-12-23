@@ -890,6 +890,33 @@ let filtered = Prompt::default()
     .add_tool(WebFetch::latest().allowed_callers([AllowedCaller::direct()]));
 ```
 
+The **MCP connector** has the API call the tools of a remote MCP server (it is
+not an MCP client: local servers don't work). It takes a server, one toolset
+for it, and one `Beta::McpClient*` flag on the client:
+
+```no_run
+use misanthropic::{Beta, Client, Prompt, tool::{McpServer, McpToolset}};
+
+# async fn f(key: String, token: String) -> Result<(), Box<dyn std::error::Error>> {
+let client = Client::new(key)?.beta(Beta::McpClient20261121);
+let prompt = Prompt::user("Is there a page on turn order?")
+    .add_mcp_server(
+        McpServer::new("wiki", "https://mcp.example.com/mcp")
+            .authorization_token(token),
+    )
+    // or `.deny([…])`; with neither, every tool is enabled
+    .add_tool(McpToolset::new("wiki").allow(["search", "read_page"]));
+let response = client.message(&prompt).await?;
+# Ok(())
+# }
+```
+
+`Block::McpToolUse` and its `Block::McpToolResult` come in the same turn, like
+a server tool's; `tool_uses()` leaves them out, and a paused turn is resumed
+the same way. A `Block::McpToolListing` can come first, so don't assume the
+first block is text, and send it back with the turn. A serialized `Prompt`
+holds the token in the clear: `prompt.forget_mcp_tokens()` before saving one.
+
 `code_execution` is the richest of these: enabling it gives the model a
 sandboxed container with two sub-tools, whose outcomes come back as
 `BashCodeExecutionToolResult` and `TextEditorCodeExecutionToolResult` blocks
@@ -931,6 +958,32 @@ for block in response.inner.content.iter() {
 # }
 ```
 
+The **advisor** is a second, more capable model that yours can consult
+mid-turn. It needs `Beta::AdvisorTool`, and a model at least as capable as the
+prompt's. The advice is billed at the advisor's rates, and only counted in
+`usage.iterations`:
+
+```no_run
+use misanthropic::{Beta, Client, Id, Prompt, prompt::message::Block, tool::Advisor};
+
+# async fn f(client: Client) -> Result<(), Box<dyn std::error::Error>> {
+let client = client.beta(Beta::AdvisorTool);
+let prompt = Prompt::default()
+    .model(Id::Haiku45)
+    .add_tool(Advisor::new(Id::Opus48).max_uses(2).max_tokens(2048));
+
+let response = client.message(&prompt).await?;
+for block in response.inner.content.iter() {
+    if let Block::AdvisorToolResult { content, .. } = block {
+        // `None` for an error, and for advice only the model can read (most
+        // advisors newer than Opus 4.8). Send the block back either way.
+        println!("advice: {:?}", content.text());
+    }
+}
+# Ok(())
+# }
+```
+
 A few are **client-executed**: Anthropic defines the schema, but the model
 emits an ordinary `tool_use` that *you* run against storage you control, just
 like a custom tool — so they *define* like a server tool and *execute* like a
@@ -942,12 +995,74 @@ custom one. Each has a focused guide; load the one you need:
   working tree (`FsEditorBackend`). See [TEXT_EDITOR.md](TEXT_EDITOR.md).
 - **bash** — run shell commands in a torn-down-after sandbox, not a filesystem
   jail (`BashTool` over a `DockerSandbox`). See [BASH.md](BASH.md).
+- **computer use** and **browser use** — a screen or a browser that you drive
+  (`ComputerToolset`, `BrowserToolset`; no backend included). Their calls carry
+  a `toolset_name` and run as ordered batches. See
+  [COMPUTER_USE.md](COMPUTER_USE.md).
 
-All three share the same shape: `add_tool(Memory::latest())` /
+The first three share the same shape: `add_tool(Memory::latest())` /
 `add_tool(TextEditor::latest())` (or wrap a sandbox in `BashTool`), then drive a
 tool loop that executes each `tool_use` locally and feeds the `tool::Result`
 back. Their backends drop into a `ToolBox` and route by their fixed bare name
 with no special-casing.
+
+Their configs take the same setters as the server tools (`version`, `strict`,
+`allowed_callers`, `defer_loading`, `cache`), plus `input_examples` of their
+typed `Command`, and `max_characters` on `TextEditor`. (Needs the features
+`memory`, `text-editor` and `bash`.)
+
+```rust
+# #[cfg(all(feature = "memory", feature = "text-editor", feature = "bash"))]
+# {
+use misanthropic::{Prompt, tool::{Bash, Memory, TextEditor}};
+
+let prompt = Prompt::default()
+    .add_tool(Bash::latest())
+    .add_tool(TextEditor::latest().max_characters(10_000))
+    .add_tool(Memory::default().version("memory_20250818").cache());
+# }
+```
+
+## Async tools — answer a slow call now, send its output later
+
+On a model with `capabilities.async_tools`, answer a slow custom tool's call
+with `tool::Result::running`, and send more results for the same id in later
+user messages: `running` ones as it progresses, then one that ends it (`new`,
+`completed` or `failed`). Declare `Wait` from the first request; the model
+calls it when it has nothing to do until a result arrives, and you answer that
+call like any other. **You own the loop**, the running calls and every timeout:
+neither the API nor `Chat` tracks them. See [Anthropic's
+guide](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools).
+
+```
+use misanthropic::{Prompt, prompt::message::{Block, Role}, tool::{self, Wait, WaitInput}};
+
+# fn f(call: tool::Use, wait: tool::Use) -> Result<(), Box<dyn std::error::Error>> {
+let prompt = Prompt::user("Run the tests.")
+    .add_tool(Wait::default().max_wait_seconds(600))
+    .add_message((Role::Assistant, call.clone()))?
+    .add_message(tool::Result::running(call.id.clone(), "Started job 12."))?
+    .add_message((Role::Assistant, wait.clone()))?;
+
+// Hold the wait call until a result is ready, or for this long at most.
+let _limit: Option<std::time::Duration> = WaitInput::try_from(&wait)?.timeout;
+
+let prompt = prompt.add_message((Role::User, [
+    Block::from(tool::Result::new(wait.id, "A result arrived.")),
+    tool::Result::new(call.id, "Job 12: 228 passed.").into(),
+]))?;
+# Ok(())
+# }
+```
+
+Turn order allows one result per call in a user message, none after the one
+that ended the call, and results before any text; `add_message`, `seat` and
+`check_turn_order` check it.
+
+A tool that reports back by itself pushes through its `Mailbox`:
+`mailbox.send(content, roles, completes)`. `completes` is the id of the call
+whose work it reports, or `None` for a reminder. A `#[method]` gets that id
+from an extra `#[call_id] id: Cow<'static, str>` parameter.
 
 ## Files — upload once, refer by id
 
@@ -983,6 +1098,48 @@ client.delete_file(&facts).await?;
 To cite your own retrieval results instead, send
 `message::SearchResult::new(source, title, chunks).with_citations()`, in a user
 message or as a tool's result.
+
+## Agent Skills — upload one, then load it
+
+A skill is a directory with a `SKILL.md` (YAML frontmatter with `name` and
+`description`, then instructions). `Client::create_skill` takes
+`skills::Files`: `from_dir`, `(path, data)` pairs, or a zip. The
+`skills::SkillInfo` it returns goes straight into `Prompt::container`, beside
+the `code_execution` tool. No beta flag is needed.
+
+`from_dir` returns an error, naming the path, for a hidden file or directory
+(`.env`, `.git`), a symbolic link, or more than 30 MB: anyone with a key to the
+workspace can read an upload, so nothing goes up by accident or is left out in
+silence. Add a hidden file the skill does need with `.file(path, data)`.
+
+```rust,no_run
+use misanthropic::{
+    Client, Prompt, prompt::Skill, skills::Files, tool::ServerMethodDef,
+};
+
+# async fn example(client: Client) -> Result<(), Box<dyn std::error::Error>> {
+let skill = client.create_skill(Files::from_dir("brand-voice")?).await?;
+let prompt = Prompt::user("Write our launch announcement.")
+    .add_tool(ServerMethodDef::code_execution())
+    .container(&skill); // its latest version, whatever that is by then
+println!("{}", client.message(&prompt).await?);
+
+// A new version is the whole directory again, not a delta. Pin one in
+// production; anyone with a key to the workspace can upload another.
+let files = Files::from_dir("brand-voice")?;
+let version = client.create_skill_version(&skill, files).await?;
+let prompt = prompt.container(Skill::custom(&skill).version(&version));
+
+client.delete_skill(&skill).await?; // and every version of it
+# Ok(())
+# }
+```
+
+Also: `skills()` (every skill, Anthropic's too), `skills_from(source)`,
+`skill`, `skill_versions`, `skill_version(&skill, "latest")`,
+`download_skill_version` (a zip) and `delete_skill_version`. Anthropic's own
+skills (`Skill::anthropic("xlsx")`) are pinned by date (`20251013`), not by the
+version id the list gives.
 
 ## Structured output
 
@@ -1191,7 +1348,7 @@ match client.message(prompt).await {
 `RateLimit` (429), `API` (500), `Overloaded` (529), `Timeout`, `Billing`,
 `Unknown`. Every variant, as a `match` (the enum is `#[non_exhaustive]`, so
 outside the crate it needs a `_` arm; the drift guard is a unit test,
-`skills::tests`, that fails until every variant is named here):
+`skill_docs::tests`, that fails until every variant is named here):
 
 ```rust
 use misanthropic::client::AnthropicError;
@@ -1217,7 +1374,9 @@ match err {
 ```
 
 Whatever the variant, `AnthropicError::request_id()` is the id to quote to
-Anthropic's support, and `AnthropicError::error_code()` names one cause of the
+Anthropic's support, `AnthropicError::meta()` has the rate limits left as
+`Message::meta()` does, `AnthropicError::should_retry()` is what the API says
+of retrying, if it does, and `AnthropicError::error_code()` names one cause of the
 error: a typed `ErrorCode` for a lost message thread and the like
 (`ErrorCode::ThreadNotFound`), or `ErrorCode::Other` by its id (e.g.
 `enforced_spend_limit_reached`, a 429 that waiting won't lift). To build an
@@ -1370,7 +1529,7 @@ let prompt = Prompt::user("Hi!")
 ```
 
 `StopReason` in full, as a `match` (`#[non_exhaustive]`, so a `_` arm is
-needed outside the crate; `skills::tests` fails until a new variant is named
+needed outside the crate; `skill_docs::tests` fails until a new variant is named
 here, since the tree above is prose and can't be checked):
 
 ```rust
@@ -1420,7 +1579,9 @@ your task — they're the most current, compiler-checked usage.
 | `interleaved_thinking.rs` | Adaptive extended thinking with interleaved thinking. |
 | `tool_search.rs` | The tool-search server tool over a large, `defer_loading` tool set. |
 | `web_search.rs` | The `web_search` server tool. |
+| `mcp_connector.rs` | A remote MCP server's tools, called by the API. |
 | `web_fetch.rs` | The `web_fetch` server tool, paired with `web_search`. |
+| `advisor.rs` | The advisor tool — a small model consults a larger one mid-turn. |
 | `code_execution.rs` | The `code_execution` server tool — bash + file editing in a sandbox container. |
 | `programmatic_tool_calling.rs` | `code_execution` calling a `.programmatic()` custom tool from inside the container (PTC). |
 | `memory.rs` | The client-executed `memory` tool (`FsMemoryBackend`) — see [MEMORY.md](MEMORY.md). |
@@ -1428,6 +1589,7 @@ your task — they're the most current, compiler-checked usage.
 | `bash.rs` | The client-executed `bash` tool (`BashTool` over a `DockerSandbox`) — see [BASH.md](BASH.md). |
 | `files.rs` | **The Files API** — upload a file, ask about it with citations, delete it. |
 | `compaction.rs` | **Compaction on demand** — swap the history for the API's summary and carry on. |
+| `skills.rs` | **The Skills API** — upload an Agent Skill, let the model use it, delete it. |
 | `neologism.rs` | `Client::message` with a custom system prompt. |
 | `website_wizard.rs` | **Streaming** (`Client::stream`) — see the misan-streaming-api skill. |
 
@@ -1438,19 +1600,26 @@ your task — they're the most current, compiler-checked usage.
   `2026-10-21` removed `temperature` / `top_p` / `top_k`, and Claude 4.7 and
   later models reject non-default values on any version.
 - **API keys** are zeroized on drop. The `x-api-key` header is marked sensitive.
+  An access token (`sk-ant-oat01-…`) goes in `Client::bearer(token)` instead.
 - **No `unsafe` code** — the crate uses `#[forbid(unsafe_code)]`.
-- **Rate limiting** is built in (default: 50 req/min, tier 1). Adjust with
-  `client.set_rate_limit(quota)`.
+- **Rate limits** are reported, not enforced: `message.meta()` (and
+  `stream.meta()`) has the `request_id` to quote to support, and
+  `rate_limits.{requests, input_tokens, output_tokens, …}`, each an
+  `Option<RateLimit>` of `limit`, `remaining` and `reset`.
 - **`Client` is cheap to clone** — it wraps `Arc`s internally.
 - **Turn order is enforced (client-side)** — messages must alternate
   User/Assistant and the first must be User. Methods return `TurnOrderError`
   on violation. Exceptions: an assistant turn holding a `Block::Compaction`
   may come first, and be followed by another; Opus 4.8+ supports an
   authoritative mid-conversation `Role::System` turn (must follow a user turn
-  and either end the array or precede an assistant turn); and **two adjacent assistant turns
-  are allowed when the first contains a `ServerToolUse` block** — the API
-  pauses a long-running server tool with `StopReason::PauseTurn`, and you
-  resume by appending the paused turn back. Note Anthropic itself **no longer
+  and either end the array or precede an assistant turn); and **two adjacent
+  assistant turns are allowed when the first contains a `ServerToolUse` or
+  `McpToolUse` block** — the API pauses a long-running server tool with
+  `StopReason::PauseTurn`, and you resume by appending the paused turn back.
+  A server tool called *beside* a client one (`StopReason::ToolUse`) waits:
+  send the `tool_result`s and nothing else, and the reply opens with the server
+  tool's result. `Prompt::unfinished_server_tool_uses()` is non-empty until
+  then, and `Chat` does it by itself. Note Anthropic itself **no longer
   enforces** strict alternation server-side, but many Anthropic-compatible
   backends still do, so the crate keeps the check (in `prompt.rs`,
   `check_turn_order` / `Message::may_precede`). Tool blocks are checked too:

@@ -1,0 +1,1 @@
+{"type":"tool_use","id":"toolu_01MoCA6UWGrdVzMZgZdkDhFS","name":"left_click","input":{"coordinate":[100,50],"text":"shift"},"toolset_name":"computer","caller":{"type":"direct"}}

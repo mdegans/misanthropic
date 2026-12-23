@@ -254,7 +254,7 @@ mod tests {
             .await;
         assert_eq!(result.tool_use_id, "abcd");
         assert_eq!(result.content, "Note taken.".into());
-        assert!(!result.is_error);
+        assert!(!result.is_error());
         assert_eq!(notepad.0.notes.len(), 1);
         assert_eq!(notepad.0.notes[0].as_ref(), "Hello, world!");
     }
@@ -266,7 +266,7 @@ mod tests {
         let result = notepad
             .call(Use::new("Notepad__clear", json!({})).with_id("abcd"))
             .await;
-        assert!(!result.is_error);
+        assert!(!result.is_error());
         assert!(notepad.0.notes.is_empty());
     }
 
@@ -282,7 +282,7 @@ mod tests {
                 .with_id("abcd"),
             )
             .await;
-        assert!(result.is_error);
+        assert!(result.is_error());
         assert!(notepad.0.notes.is_empty());
     }
 
@@ -319,7 +319,7 @@ mod tests {
             .await;
         assert_eq!(result.tool_use_id, "abcd");
         assert_eq!(result.content, "Note taken.".into());
-        assert!(!result.is_error);
+        assert!(!result.is_error());
 
         let json = toolbox.save_json().await;
         let mut toolbox2 = ToolBox::default().add_typed(Notepad::new());

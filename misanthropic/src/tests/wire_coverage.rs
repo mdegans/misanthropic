@@ -59,13 +59,25 @@ const CONTROLS_DIR: &str =
 const CONTEXT_DIR: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/context");
 
+/// Async tools: `wait` calls, and what the model makes of late results.
+const ASYNC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/async");
+
+/// A server call that waits for client results.
+const WAITING_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/waiting");
+
+/// Captures of the client toolsets, computer and browser use.
+const TOOLSETS_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/toolsets");
+
 /// Whether a [`Block`] variant is a wire-sourced server-tool / caller-bearing
 /// block (or a compaction) that must have a captured fixture under
 /// `test/data/server_tools/` (or `test/data/context/`).
 ///
 /// Exhaustive on purpose: adding a `Block` variant fails to compile until it's
 /// classified — the compile-time half of the forcing function. Blocks we *send*
-/// (`Text`/`Image`/`Document`/`SearchResult`/`ContainerUpload`/`ToolResult`)
+/// (`Text`/`Image`/`Document`/`SearchResult`/`ContainerUpload`/`ToolResult`/
+/// `BrowserState`)
 /// and model thinking output (`Thought`/`RedactedThought`, covered by the
 /// top-level stream fixtures) are not server-tool wire shapes.
 fn needs_fixture(kind: BlockKind) -> bool {
@@ -79,7 +91,11 @@ fn needs_fixture(kind: BlockKind) -> bool {
         | BlockKind::CodeExecutionToolResult
         | BlockKind::BashCodeExecutionToolResult
         | BlockKind::TextEditorCodeExecutionToolResult
-        | BlockKind::Compaction => true,
+        | BlockKind::Compaction
+        | BlockKind::McpToolUse
+        | BlockKind::McpToolResult
+        | BlockKind::McpToolListing
+        | BlockKind::AdvisorToolResult => true,
         BlockKind::Text
         | BlockKind::Thought
         | BlockKind::RedactedThought
@@ -87,6 +103,7 @@ fn needs_fixture(kind: BlockKind) -> bool {
         | BlockKind::Document
         | BlockKind::SearchResult
         | BlockKind::ContainerUpload
+        | BlockKind::BrowserState
         | BlockKind::ToolResult
         // Only a refusal makes one, and we don't provoke those: its shape is
         // the docs' (`fallback/answered.docs.json`), accepted live in a
@@ -135,6 +152,9 @@ fn stream_fixtures() -> Vec<(String, String)> {
         FALLBACK_DIR,
         CONTEXT_DIR,
         CONTROLS_DIR,
+        ASYNC_DIR,
+        TOOLSETS_DIR,
+        WAITING_DIR,
     ] {
         out.extend(read_fixtures(dir, |n| n.ends_with(".sse.stream.jsonl")));
     }
@@ -191,6 +211,31 @@ fn block_fixtures_round_trip_and_are_wire() {
         problems.len(),
         problems.join("\n"),
     );
+}
+
+/// The toolset captures that are whole responses, or the API's refusals.
+#[test]
+fn toolset_responses_round_trip() {
+    use crate::{client::AnthropicError, response::Message};
+
+    let responses =
+        read_fixtures(TOOLSETS_DIR, |n| n.ends_with(".response.json"));
+    assert!(!responses.is_empty());
+    for (name, json) in responses {
+        if let Err(e) = roundtrip_checked::<Message>(&json) {
+            panic!("{name}: {e}");
+        }
+    }
+    for (name, json) in
+        read_fixtures(TOOLSETS_DIR, |n| n.ends_with(".error.json"))
+    {
+        let body: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let error = serde_json::from_value(body["error"].clone()).unwrap();
+        assert!(
+            matches!(error, AnthropicError::InvalidRequest { .. }),
+            "{name}: {error}"
+        );
+    }
 }
 
 /// The reverse check — the forcing function. Every wire-sourced `BlockKind` is

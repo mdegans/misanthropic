@@ -123,12 +123,13 @@ mod tests {
     use crate::{
         Prompt,
         prompt::{
-            CachedPrompt, Citation, Container, Diagnostics, Effort,
-            OutputConfig, Skill, Speed, Thinking,
+            BillTo, CachedPrompt, Citation, Container, Diagnostics, Effort,
+            InferenceGeo, OutputConfig, Skill, Speed, Thinking,
             message::{
-                Block, CacheControl, CitationsConfig, Content, DocumentChunk,
-                DocumentSource, Image, MediaType, Message, OversizedImage,
-                Role, SearchResult, UserMessage,
+                AdvisorToolResultContent, Block, BrowserChange, BrowserState,
+                BrowserTab, CacheControl, CitationsConfig, Content,
+                DocumentChunk, DocumentSource, Image, MediaType, Message,
+                OversizedImage, Role, SearchResult, UserMessage,
             },
         },
         response, tool,
@@ -499,7 +500,12 @@ mod tests {
 
     #[test]
     fn captured_requests_match_prompt_schema() {
-        let requests = fixtures("requests", |n| n.ends_with(".json"));
+        // Without its feature, a toolset's definition doesn't deserialize.
+        let requests = fixtures("requests", |n| {
+            n.ends_with(".json")
+                && (cfg!(feature = "computer") || !n.starts_with("computer"))
+                && (cfg!(feature = "browser") || !n.starts_with("browser"))
+        });
         assert!(!requests.is_empty());
         for (name, raw) in requests {
             assert_wire_valid::<Prompt>(&raw, &name);
@@ -513,7 +519,9 @@ mod tests {
     #[test]
     fn captured_responses_match_message_schema() {
         let mut responses = fixtures("stop", |n| n.ends_with(".response.json"));
-        for dir in ["", "files", "citations", "controls"] {
+        responses
+            .extend(fixtures("toolsets", |n| n.ends_with(".response.json")));
+        for dir in ["", "files", "citations", "controls", "skills", "waiting"] {
             responses.extend(fixtures(dir, |n| n.ends_with(".response.json")));
         }
         assert!(responses.len() >= 4);
@@ -676,7 +684,40 @@ mod tests {
                 )
                 .error(),
             },
+            tool::Result::running("toolu_1", "Started job 12.").into(),
+            tool::Result::failed("toolu_1", "Stopped.").into(),
             Block::tool_reference("lookup"),
+            Block::from(
+                tool::Use::new("new_tab", json!({}))
+                    .with_toolset_name("browser")
+                    .result(
+                        BrowserState::default()
+                            .tab(BrowserTab::new("t1", "", "about:blank"))
+                            .tab(BrowserTab::new("t2", "", "").active())
+                            .change(BrowserChange::tab_opened("t2"))
+                            .change(BrowserChange::download_completed(
+                                "d1",
+                                "https://example.com/a",
+                                None,
+                                Some(3),
+                            )),
+                    ),
+            ),
+            Block::advisor_tool_result(
+                "srvtoolu_1",
+                AdvisorToolResultContent::result(
+                    "Close the channel first.",
+                    Some(response::StopReason::EndTurn),
+                ),
+            ),
+            Block::advisor_tool_result(
+                "srvtoolu_2",
+                AdvisorToolResultContent::redacted("ZW5j", None),
+            ),
+            Block::advisor_tool_result(
+                "srvtoolu_3",
+                AdvisorToolResultContent::error("overloaded"),
+            ),
         ]
     }
 
@@ -685,6 +726,21 @@ mod tests {
         for block in sample_blocks() {
             assert_serialized_valid(&block, &format!("{block:?}"));
         }
+    }
+
+    /// The schema refuses what deserializing does: both fields at once.
+    #[test]
+    fn a_tool_result_has_a_status_or_is_error() {
+        let schema = deserialize_schema::<tool::Result>();
+        let result = |extra: &str| -> Value {
+            let json = format!(r#"{{"tool_use_id":"t","content":"x"{extra}}}"#);
+            serde_json::from_str(&json).unwrap()
+        };
+        for extra in ["", r#","is_error":true"#, r#","status":"running""#] {
+            assert_valid(&schema, &result(extra), extra);
+        }
+        let both = r#","is_error":false,"status":"completed""#;
+        assert_invalid(&schema, &result(both), both);
     }
 
     #[test]
@@ -749,11 +805,44 @@ mod tests {
             .add_tool(tool::ServerMethodDef::tool_search_regex())
             .add_tool(tool::ServerMethodDef::tool_search_bm25())
             .add_tool(tool::ServerMethodDef::code_execution())
+            .add_tool(tool::Wait::default().max_wait_seconds(600).cache())
+            .add_mcp_server(
+                tool::McpServer::new("wiki", "https://mcp.example.com/mcp")
+                    .authorization_token("not-a-token".to_string()),
+            )
+            .add_tool(
+                tool::McpToolset::new("wiki")
+                    .allow(["search"])
+                    .defer_loading(true)
+                    .pin([tool::McpTool::new(
+                        "search",
+                        json!({"type": "object"}),
+                    )])
+                    .cache(),
+            )
+            .add_tool(
+                tool::Advisor::new(crate::Id::Opus48)
+                    .max_uses(2)
+                    .max_tokens(2048)
+                    .caching(CacheControl::ephemeral()),
+            )
             .tool_choice(
                 tool::Choice::method("lookup").disable_parallel_tool_use(),
             )
             .thinking(Thinking::enabled(1024.try_into().unwrap()))
             .structured_output::<Answer>();
+        #[cfg(feature = "computer")]
+        {
+            prompt = prompt
+                .add_tool(tool::ComputerToolset::latest().disable(["zoom"]))
+                .add_tool(tool::Computer::new(1024, 768).enable_zoom(true));
+        }
+        #[cfg(feature = "browser")]
+        {
+            prompt = prompt.add_tool(
+                tool::BrowserToolset::latest().defer_loading(true).cache(),
+            );
+        }
         prompt.output_config.as_mut().unwrap().effort = Some(Effort::XHigh);
         prompt = prompt.task_budget(20_000);
         // Every block in one turn: not a valid conversation, so set directly
@@ -765,6 +854,9 @@ mod tests {
             Container::new("container_1").add_skill(Skill::anthropic("xlsx")),
         );
         prompt.speed = Some(Speed::Fast);
+        prompt = prompt
+            .inference_geo(InferenceGeo::Global)
+            .billing_policy(BillTo::UserProfile);
         prompt.diagnostics = Some(Diagnostics::default());
         prompt.top_k = Some(5.try_into().unwrap());
         prompt.metadata.insert("user_id".into(), "u1".into());
@@ -848,6 +940,11 @@ mod tests {
         captured["data"][0]["line"] = "a_future_line".into();
         captured["data"][0]["capabilities"]["effort"]["max"] = Value::Null;
         assert_wire_valid::<Models>(&captured, "future and null");
+        let beta: Value = serde_json::from_str(include_str!(
+            "../test/data/models/list_beta.response.json"
+        ))
+        .unwrap();
+        assert_wire_valid::<Models>(&beta, "captured beta models");
 
         let mut bad = models;
         bad["data"][0]["capabilities"]["effort"]["high"] = true.into();
@@ -968,6 +1065,50 @@ mod tests {
         assert_wire_valid::<Page>(&list, "file list");
         let deleted = wire(include_str!("../test/data/files/deleted.json"));
         assert_wire_valid::<Deleted>(&deleted, "file deleted");
+    }
+
+    #[test]
+    fn skills_match_schemas() {
+        use crate::skills::{
+            Deleted, Page, SkillInfo, SkillVersion, VersionDeleted, VersionPage,
+        };
+
+        let wire = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+        let skill = wire(include_str!("../test/data/skills/created.json"));
+        assert_wire_valid::<SkillInfo>(&skill, "skill");
+        let mut bad = skill;
+        bad["source"] = "custom".into();
+        let schema = deserialize_schema::<SkillInfo>();
+        assert_invalid(&schema, &bad, "a source that is not an object");
+        let version = wire(include_str!("../test/data/skills/version.json"));
+        assert_wire_valid::<SkillVersion>(&version, "skill version");
+        let list = wire(include_str!("../test/data/skills/list.json"));
+        assert_wire_valid::<Page>(&list, "skill list");
+        let list = wire(include_str!("../test/data/skills/versions.json"));
+        assert_wire_valid::<VersionPage>(&list, "skill version list");
+        let deleted = wire(include_str!("../test/data/skills/deleted.json"));
+        assert_wire_valid::<Deleted>(&deleted, "skill deleted");
+        let deleted =
+            wire(include_str!("../test/data/skills/version_deleted.json"));
+        assert_wire_valid::<VersionDeleted>(&deleted, "version deleted");
+    }
+
+    /// The predefined tools as they serialize, typed examples included.
+    #[cfg(all(feature = "memory", feature = "text-editor", feature = "bash"))]
+    #[test]
+    fn client_tools_match_schemas() {
+        use crate::tool::{Bash, Memory, MethodDef, TextEditor, bash};
+
+        let example = bash::Known::Restart { restart: true };
+        let defs: [MethodDef; 4] = [
+            Memory::latest().into(),
+            TextEditor::latest().max_characters(9).strict(true).into(),
+            Bash::latest().input_examples([example]).cache().into(),
+            Bash::default().version("bash_20990101").into(),
+        ];
+        for def in defs {
+            assert_serialized_valid(&def, def.name());
+        }
     }
 
     #[test]

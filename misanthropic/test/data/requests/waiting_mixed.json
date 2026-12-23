@@ -1,0 +1,28 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 1024,
+  "thinking": {
+    "type": "disabled"
+  },
+  "tools": [
+    {
+      "type": "web_search_20250305",
+      "name": "web_search",
+      "max_uses": 1
+    },
+    {
+      "name": "get_time",
+      "description": "The current local time.",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "In one turn, as two parallel tool calls: search the web for \"rust programming language\", and call get_time. Make both calls at once, before any result. Then reply with one short sentence."
+    }
+  ]
+}

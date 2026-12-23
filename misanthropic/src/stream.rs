@@ -8,7 +8,9 @@ use crate::{
         self,
         message::{Block, Content},
     },
-    response::{self, IncompleteBlock, StopReason, Usage},
+    response::{
+        self, IncompleteBlock, Meta, StopReason, Usage, meta::Attached,
+    },
 };
 use futures::{StreamExt, pin_mut};
 use serde::{Deserialize, Serialize};
@@ -22,7 +24,7 @@ use std::{borrow::Cow, pin::Pin, task::Poll};
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "StreamEvent"))]
-// Test-only: `skills::tests` checks each variant is named in the skill docs.
+// Test-only: `skill_docs::tests` checks each variant is named in the skills.
 #[cfg_attr(test, derive(strum::VariantNames))]
 #[non_exhaustive]
 pub enum Event {
@@ -120,6 +122,17 @@ pub enum Event {
         /// The server tool use.
         tool_use: tool::Use,
     },
+    /// Complete [`tool::Use`] of an MCP server's tool — an
+    /// [`McpToolUse`](Block::McpToolUse) block. Like a
+    /// [`ServerToolUse`](Event::ServerToolUse) the API runs it, and
+    /// [`FilterExt::with_tool_use`] assembles it.
+    #[non_exhaustive]
+    McpToolUse {
+        /// The MCP tool use.
+        tool_use: tool::Use,
+        /// The [`McpServer::name`](tool::McpServer::name) called.
+        server_name: Cow<'static, str>,
+    },
     /// A completed element of the outermost JSON array in a [`Text`] or
     /// [`ToolUse`] block — see [`Items`] for the conventional shape.
     /// Assembled by [`FilterExt::with_json`], not the API.
@@ -177,7 +190,7 @@ impl From<AnthropicError> for ErrorEvent {
     fn from(mut error: AnthropicError) -> Self {
         Self {
             tag: ErrorTag::Error,
-            request_id: error.info_mut().request_id.take(),
+            request_id: error.info_mut().meta.request_id.take(),
             error,
         }
     }
@@ -210,7 +223,7 @@ enum ErrorTag {
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "StreamDelta"))]
-// Test-only: `skills::tests` checks each variant is named in the skill docs.
+// Test-only: `skill_docs::tests` checks each variant is named in the skills.
 #[cfg_attr(test, derive(strum::VariantNames))]
 #[non_exhaustive]
 pub enum Delta {
@@ -312,6 +325,17 @@ impl Event {
         Self::ContentBlockStop {
             index,
             incomplete: None,
+        }
+    }
+
+    /// An [`McpToolUse`](Self::McpToolUse) of the MCP server `server_name`.
+    pub fn mcp_tool_use(
+        tool_use: tool::Use,
+        server_name: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::McpToolUse {
+            tool_use,
+            server_name: server_name.into(),
         }
     }
 
@@ -548,7 +572,7 @@ impl MessageDelta {
 
 /// Stream error. This can be JSON parsing errors or errors from the API.
 #[derive(Debug, thiserror::Error)]
-// Test-only: `skills::tests` checks each variant is named in the skill docs.
+// Test-only: `skill_docs::tests` checks each variant is named in the skills.
 #[cfg_attr(test, derive(strum::VariantNames))]
 #[non_exhaustive]
 pub enum Error {
@@ -700,6 +724,7 @@ type Recorded = (Result<Event, Error>, Option<RawLine>);
 pub struct Stream {
     inner: Pin<Box<dyn futures::Stream<Item = Recorded> + Send + 'static>>,
     recorder: Option<Recorder>,
+    meta: Attached,
 }
 
 /// The [`Stream::record`] sink and its write-ahead state machine.
@@ -871,7 +896,37 @@ impl Stream {
                 }
             })),
             recorder: None,
+            meta: Attached::default(),
         }
+    }
+
+    /// The [`Meta`]data of the HTTP response: its request id, and the rate
+    /// limits as they were when the stream opened. There before the first
+    /// event, and also on the [message](response::Message::meta) that
+    /// [`Event::MessageStart`] opens and [`FilterExt::with_message`]
+    /// assembles.
+    ///
+    /// ```rust,no_run
+    /// # use misanthropic::Prompt;
+    /// # #[cfg(feature = "client")]
+    /// # async fn example(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// let stream = client.stream(Prompt::user("Hi!")).await?;
+    /// if let Some(id) = &stream.meta().request_id {
+    ///     println!("request {id}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn meta(&self) -> &Meta {
+        self.meta.get()
+    }
+
+    /// Attach this [`Meta`]data, for a stream made with [`Self::new`].
+    pub fn with_meta(mut self, meta: Meta) -> Self {
+        self.meta = meta.into();
+        self
     }
 
     /// Tee every raw `data:` payload into `writer` as one wrapped
@@ -980,7 +1035,10 @@ impl futures::Stream for Stream {
                     }
                     None => return Poll::Ready(None),
                 },
-                Poll::Ready(Some((item, raw))) => {
+                Poll::Ready(Some((mut item, raw))) => {
+                    if let Ok(Event::MessageStart { message }) = &mut item {
+                        message.meta = this.meta.clone();
+                    }
                     match (this.recorder.as_mut(), raw) {
                         (Some(recorder), Some(raw)) => {
                             recorder.enqueue(raw, item);
@@ -1261,6 +1319,31 @@ enum Assembled {
     Incomplete(IncompleteBlock),
 }
 
+/// Who runs the call [`assemble_tool_uses`] is assembling.
+#[derive(Clone)]
+enum CallKind {
+    /// The caller: a [`Block::ToolUse`].
+    Client,
+    /// The API: a [`Block::ServerToolUse`].
+    Server,
+    /// The API, on the named MCP server: a [`Block::McpToolUse`].
+    Mcp(Cow<'static, str>),
+}
+
+impl CallKind {
+    /// The [`Block`] of this kind for `call`.
+    fn block(&self, call: tool::Use) -> Block {
+        match self {
+            Self::Client => Block::ToolUse { call },
+            Self::Server => Block::ServerToolUse { call },
+            Self::Mcp(server_name) => Block::McpToolUse {
+                call,
+                server_name: server_name.clone(),
+            },
+        }
+    }
+}
+
 /// Assemble tool calls from their deltas: [`FilterExt::with_tool_use`]'s
 /// engine, which also flushes a call a clip left open for
 /// [`FilterExt::with_message_ip`] to seat.
@@ -1270,22 +1353,18 @@ where
 {
     async_stream::stream! {
         let mut call: Option<tool::Use> = None;
-        // Whether the block being assembled is a server tool use, so we
-        // emit the matching `Event` variant at the block's end.
-        let mut is_server = false;
+        // Which block is being assembled, so we emit the matching `Event`
+        // variant at the block's end.
+        let mut kind = CallKind::Client;
         let mut input = String::new();
 
         // A clipped call: flushed with whatever completed. No deltas means
         // the start's input stands.
-        let open = |mut call: tool::Use, input: &str, is_server: bool| {
+        let open = |mut call: tool::Use, input: &str, kind: &CallKind| {
             if let Some(input) = close_partial(input) {
                 call.input = input;
             }
-            Assembled::Open(if is_server {
-                Block::ServerToolUse { call }
-            } else {
-                Block::ToolUse { call }
-            })
+            Assembled::Open(kind.block(call))
         };
 
         pin_mut!(stream);
@@ -1309,7 +1388,7 @@ where
                     ..
                 } = event
             {
-                yield open(call, &input, is_server);
+                yield open(call, &input, &kind);
             }
 
             match result {
@@ -1317,13 +1396,21 @@ where
                     content_block: Block::ToolUse { call: empty }, .. }) => {
                     input.clear();
                     call = Some(empty);
-                    is_server = false;
+                    kind = CallKind::Client;
                 }
                 Ok(Event::ContentBlockStart {
                     content_block: Block::ServerToolUse { call: empty }, .. }) => {
                     input.clear();
                     call = Some(empty);
-                    is_server = true;
+                    kind = CallKind::Server;
+                }
+                Ok(Event::ContentBlockStart {
+                    content_block: Block::McpToolUse {
+                        call: empty, server_name
+                    }, .. }) => {
+                    input.clear();
+                    call = Some(empty);
+                    kind = CallKind::Mcp(server_name);
                 }
                 Ok(Event::ContentBlockDelta { delta: Delta::Json { partial_json }, .. }) => {
                     input.push_str(&partial_json);
@@ -1331,14 +1418,9 @@ where
                 Ok(Event::ContentBlockStop { index, incomplete }) => {
                     if let Some(mut call) = call.take() {
                         if incomplete == Some(true) {
-                            let block = if is_server {
-                                Block::ServerToolUse { call }
-                            } else {
-                                Block::ToolUse { call }
-                            };
                             let input = std::mem::take(&mut input);
                             if let Some(block) =
-                                IncompleteBlock::new(block, input)
+                                IncompleteBlock::new(kind.block(call), input)
                             {
                                 yield Assembled::Incomplete(block);
                             }
@@ -1363,10 +1445,19 @@ where
                             };
                         }
 
-                        yield Assembled::Event(Ok(if is_server {
-                            Event::ServerToolUse { tool_use: call }
-                        } else {
-                            Event::ToolUse { tool_use: call }
+                        yield Assembled::Event(Ok(match kind.clone() {
+                            CallKind::Client => {
+                                Event::ToolUse { tool_use: call }
+                            }
+                            CallKind::Server => {
+                                Event::ServerToolUse { tool_use: call }
+                            }
+                            CallKind::Mcp(server_name) => {
+                                Event::McpToolUse {
+                                    tool_use: call,
+                                    server_name,
+                                }
+                            }
                         }));
                     } else if incomplete == Some(true) {
                         yield Assembled::Event(Ok(
@@ -1537,6 +1628,19 @@ pub trait FilterExt:
                             });
                         }
                     }
+                    Ok(Event::McpToolUse { tool_use, server_name }) => {
+                        if let Some(message) = message.as_mut() {
+                            message.inner.content.push(Block::McpToolUse {
+                                call: tool_use.clone(),
+                                server_name: server_name.clone(),
+                            });
+                        } else {
+                            yield Err(Error::MessageAssembly {
+                                message: "MCP tool use received before message start.".into(),
+                                delta: None,
+                            });
+                        }
+                    }
                     Ok(Event::MessageDelta {
                         delta,
                         usage,
@@ -1694,7 +1798,8 @@ pub trait FilterExt:
                         scan = match content_block {
                             Block::Text { .. }
                             | Block::ToolUse { .. }
-                            | Block::ServerToolUse { .. } => {
+                            | Block::ServerToolUse { .. }
+                            | Block::McpToolUse { .. } => {
                                 Some((*index, ArrayScanner::default()))
                             }
                             _ => None,
@@ -3535,6 +3640,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// Captured live (`mcp.sse.stream.jsonl`): a listing whole, a call from
+    /// its deltas, and a result whole. `mcp_image` has an image in the result.
+    #[test]
+    fn mcp_blocks_assemble() {
+        use crate::prompt::message::{McpToolResultContent, Role};
+
+        let message = assembled(include_str!(
+            "../test/data/server_tools/mcp.sse.stream.jsonl"
+        ));
+        let content = &message.inner.content;
+        assert_eq!(content.mcp_tool_listings().count(), 1);
+        let Block::McpToolUse { call, server_name } = &content[1] else {
+            panic!("expected McpToolUse: {content:?}");
+        };
+        assert_eq!(server_name, "deepwiki");
+        assert_eq!(call.name, "read_wiki_structure");
+        assert_eq!(call.input["repoName"], "serde-rs/serde");
+        assert_eq!(content[2].server_tool_result_id(), Some(&*call.id));
+        assert_eq!(content.len(), 4);
+        assert_eq!(message.tool_uses().count(), 0, "nothing to dispatch");
+        crate::prompt::Message::from(message.inner.clone())
+            .may_precede(&(Role::User, "Next.").into())
+            .unwrap();
+
+        let message = assembled(include_str!(
+            "../test/data/server_tools/mcp_image.sse.stream.jsonl"
+        ));
+        let Block::McpToolResult {
+            content: McpToolResultContent::Blocks(blocks),
+            is_error: false,
+            ..
+        } = &message.inner.content[1]
+        else {
+            panic!("expected McpToolResult: {message:?}");
+        };
+        assert!(matches!(
+            blocks[..],
+            [Block::Text { .. }, Block::Image { .. }]
+        ));
+    }
+
     /// The full PTC turn-1 stream, captured live
     /// (`test/data/server_tools/ptc.sse.stream.jsonl`): a `server_tool_use`
     /// assembled from `input_json_delta`s, a complete `tool_use` with a
@@ -4000,6 +4146,81 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(!shown.iter().any(Event::is_tool_use));
+    }
+
+    /// A captured MCP call, and a toolset's, cut off as a resumable response
+    /// would be: typed, with the server or the toolset it is to.
+    #[tokio::test]
+    async fn an_incomplete_call_says_whose_it_is() {
+        for (jsonl, wire) in [
+            (
+                include_str!("../test/data/server_tools/mcp.sse.stream.jsonl"),
+                r#"{"type":"incomplete_mcp_tool_use","tool_use_id":"ID","name":"read_wiki_structure","server_name":"deepwiki","partial_json":"JSON"}"#,
+            ),
+            (
+                include_str!(
+                    "../test/data/toolsets/computer_batch.sse.stream.jsonl"
+                ),
+                r#"{"type":"incomplete_tool_use","tool_use_id":"ID","name":"left_click","toolset_name":"computer","partial_json":"JSON","caller":{"type":"direct"}}"#,
+            ),
+        ] {
+            // Up to the first call's stop, which then says it is incomplete.
+            let mut lines = Vec::new();
+            let (mut index, mut id, mut json) = (None, None, String::new());
+            for line in jsonl.lines() {
+                let line: Event =
+                    serde_json::from_value(
+                        serde_json::from_str::<serde_json::Value>(line)
+                            .unwrap()["Ok"]
+                            .take(),
+                    )
+                    .unwrap();
+                match line {
+                    Event::ContentBlockStart {
+                        index: at,
+                        content_block:
+                            Block::ToolUse { ref call }
+                            | Block::McpToolUse { ref call, .. },
+                    } if index.is_none() => {
+                        index = Some(at);
+                        id = Some(call.id.to_string());
+                    }
+                    Event::ContentBlockDelta {
+                        delta: Delta::Json { ref partial_json },
+                        ..
+                    } if index.is_some() => json.push_str(partial_json),
+                    Event::ContentBlockStop { index: at, .. }
+                        if index == Some(at) =>
+                    {
+                        lines.push(Event::ContentBlockStop {
+                            index: at,
+                            incomplete: Some(true),
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+                lines.push(line);
+            }
+            lines.push(Event::MessageStop);
+            let message = futures::stream::iter(lines.into_iter().map(Ok))
+                .with_message()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::Message { message } => Some(message),
+                    _ => None,
+                })
+                .unwrap();
+            let wire = wire
+                .replace("ID", &id.unwrap())
+                .replace("JSON", &json.replace('"', "\\\""));
+            let block: IncompleteBlock = crate::utils::roundtrip(&wire);
+            assert!(!matches!(block, IncompleteBlock::Other(_)));
+            assert_eq!(message.incomplete_content, Some(vec![block]));
+        }
     }
 
     /// Live (2026-12-23; only the token is replaced): a paused turn's

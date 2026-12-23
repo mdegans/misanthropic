@@ -61,8 +61,10 @@ that the crate never reads:
 
 - `request_id` in the error bodies (`files/not_downloadable.error.json`,
   `batches/cancel_ended.error.json`, `batches/delete_in_progress.error.json`,
-  `batches/results_early.error.json`, `stop/whitespace_stop.error.json`,
-  `images/oversized.error.json`, and all of `errors/` and `threads/`) is
+  `batches/results_early.error.json`, `skills/only_version.error.json`,
+  `stop/whitespace_stop.error.json`, `images/oversized.error.json`,
+  `async/*.error.json`, `waiting/text_after.error.json`, and all of `errors/`
+  and `threads/`) is
   `req_011CSYNTHETICSYNTHETIC00`.
 - The encrypted blobs of web search carry the account's organization id in a
   readable header. Each that did is `c3ludGhldGlj` (base64 of `synthetic`):
@@ -71,7 +73,8 @@ that the crate never reads:
   `web_search_dynamic.sse.stream.jsonl`, `encrypted_index` in
   `web_search.sse.stream.jsonl`, and `encrypted_stdout` in
   `encrypted_code_execution_result.json` and
-  `web_search_dynamic.sse.stream.jsonl`. So those turns can no longer be sent
+  `web_search_dynamic.sse.stream.jsonl`. Likewise `encrypted_content` in
+  `waiting/` and in `server_tools/advisor_redacted*`. So those turns can no longer be sent
   back to the API; the blobs are opaque to the crate.
 - So does the `signature` of a thinking block from Haiku 4.5, which is
   replaced the same way in `context/clear_thinking.*`,
@@ -146,7 +149,12 @@ the win; fix the types, then commit the real bytes.
 | `stop/clip_long_tool.response.json` | live (Haiku 4.5, `curl`, 2026-09-30) | captured (forced call writing a 200-word story, `max_tokens: 140` — clipped deep inside the `contents` string, yet the input is `{"path":"story.txt"}`: **a clip keeps only completed members**, dropping the one being generated whole, not cutting it off; request in `requests/clip_long_tool.json`; replayed by `response::message::tests::captured_clip_keeps_completed_members` and the `clip_captured_long` chat scenario) |
 | `stop/clip_long_tool.sse.stream.txt` | live (Haiku 4.5, raw `curl` SSE bytes, 2026-09-30) | captured (its streaming twin: the `input_json_delta`s stop at the last completed member, `{"path": "story.txt"`, though 140 tokens were generated — the member in progress is never streamed — then no `content_block_stop`, `message_delta` `max_tokens`; closing its brackets gives the non-streaming twin's input; replayed by `stream::tests::clip_closes_the_open_call`) |
 | `stop/whitespace_stop.error.json` | live (Haiku 4.5, `curl`, 2026-09-30) | captured (HTTP 400 `invalid_request_error` "stop_sequences: each stop sequence must contain non-whitespace" for `stop_sequences: ["\n"]` — the same plain JSON body with or without `stream: true`, no SSE; request in `requests/whitespace_stop.json`, reconstructed: `stop_sequence_tool.json` with `["\n"]` as the stop — the `auto` variant got the same 400; replayed by `client::tests::test_error_response_whitespace_stop`) |
+| `count_tokens/plain.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured |
+| `count_tokens/context_management.response.json` | live (as above, with a `clear_tool_uses_20250919` edit and `anthropic-beta: context-management-2025-06-27`) | captured (`context_management.original_input_tokens`; there was nothing to clear, so both counts are the same) |
+| `headers/message.headers` | live (a message, Haiku 4.5, `curl -D`, 2026-12-23) | captured names and reset times, `request-id` and `anthropic-*` only; the ids and the limits' numbers are made up. A stream sends the same ones; a token count and the lists send no limits |
+| `headers/fast.headers` | live (a message with `speed: "fast"`, Opus 5.5, `curl -D`, 2026-12-23) | captured, as above (the `anthropic-fast-*` limits come **in place of** the token ones, not beside them) |
 | `models/list.response.json` | live (`GET /v1/models?limit=1000`, `curl`, 2026-12-23) | captured (`line`, `lifecycle`, `deprecated_at` and `retires_at`, `capabilities.async_tools` and `server_tools`, four thinking types; the page's `has_more`/`first_id`/`last_id`. The same bytes under both API versions. `web_search` under `server_tools`, `lifecycle` and the two dates are in the reference but not in the release notes) |
+| `models/list_beta.response.json` | live (`GET /v1/models?limit=2` with `anthropic-beta: compact-2026-09-04,server-side-fallback-2026-07-01`, `curl`, 2026-12-23) | captured (`capabilities.compaction` and `allowed_fallback_models`, each absent without its flag, which the docs don't say; `has_more: true`) |
 | `models/retrieve.response.json` | live (`GET /v1/models/claude-haiku-4-5`, `curl`, 2026-12-23) | captured (an alias answers with the dated id) |
 | `batches/create.response.json`, `retrieve_ended.response.json`, `results.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (batch A: one request that succeeded at `max_tokens: 1`, one that errored, for having no messages. An invalid request does not fail the submission. Times are written `+00:00`, not the docs' `Z`; an errored result's envelope adds `request_id` and the error `details`, both `null`) |
 | `batches/cancel.response.json`, `retrieve_canceled.response.json`, `results_canceled.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (batch B, canceled a second after submission: `canceling`, then `ended` with a `results_url` and both requests `canceled`. A second cancel while canceling answered the same) |
@@ -161,6 +169,10 @@ the win; fix the types, then commit the real bytes.
 | `files/document.response.json`, `.sse.stream.txt` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (a file-backed document with citations: `char_location` carries `file_id`; request in `requests/file_document.json`, the streaming twin's plus `stream: true`) |
 | `files/image.response.json`, `.sse.stream.txt` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (a file-backed image; request in `requests/file_image.json`) |
 | `files/container_upload.response.json`, `.sse.stream.txt` | live (`code_execution`, Haiku 4.5, `curl`, 2026-12-23) | captured (a CSV given to the container, and the output file a command made of it; the upload block is not echoed; request in `requests/container_upload.json`) |
+| `skills/created.json`, `version.json` | live (`POST /v1/skills` and `…/versions`, `curl`, 2026-12-23) | captured (a one-file skill sent with a `display_name`, and a second version of it; API version 2023-06-01 and no beta header, like the rest of this group. Every skill in it is synthetic and since deleted) |
+| `skills/list.json`, `versions.json` | live (`GET`, `curl`, 2026-12-23) | captured (`limit=2` and `limit=1`. The versions' cursor is `sqd:…`, not `page_…`) |
+| `skills/deleted.json`, `version_deleted.json`, `only_version.error.json` | live (`DELETE`, `curl`, 2026-12-23) | captured (the id under `skill_id` or `skill_version_id` and, deprecated, `id`; a `400` for a skill's only version) |
+| `skills/custom.response.json`, `.sse.stream.txt` | live (`code_execution`, Haiku 4.5, `curl`, 2026-12-23) | captured (a pinned custom skill, read by the model; `container.skills` echoes the `skver_…`; request in `requests/custom_skill.json`) |
 | `citations/pdf_file.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (`zorblax.pdf` by file id: `page_location` with `file_id`; request in `requests/file_pdf.json`) |
 | `citations/search_result.response.json`, `.sse.stream.txt` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (`search_result_location`; request in `requests/search_result.json`) |
 | `citations/content_with_image.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (custom content with an image between two texts: the image counts in the block indices, and an inline document's citation has **no** `file_id`, where the docs say `null`; request in `requests/content_with_image.json`) |
@@ -216,11 +228,35 @@ the win; fix the types, then commit the real bytes.
 | `fields/container_skills.sse.stream.jsonl` | live (`code_execution`, Haiku 4.5, `curl`, 2026-12-23) | captured (streaming twin, reusing that container by id and skills: `container` arrives in `message_delta`) |
 | `fields/eager_tool.sse.stream.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (`eager_input_streaming: true` on the tool; `input_json_delta`s arrive mid-argument) |
 | `fields/eager_tool_clip.sse.stream.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (the same call under `max_tokens: 45`: unlike a buffered call's, the input stops **inside a string**; request in `requests/eager_tool_clip.json`; replayed by `stream::tests::eager_tool_input_assembles`) |
+| `async/results_before_status.json` | written by this crate at 1.0.0-alpha.30 (`d857ebb`), before `tool::Result` had a status | **not a capture**: the exact bytes results without a status must keep, or conversations already cached miss (replayed by `tests::async_tools::a_result_without_a_status_keeps_its_bytes`) |
+| `async/wait.response.json` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (a first result with `status: "running"` is answered with a `wait` call, `input: {}`; request in `requests/async_running.json`; the `async/` files are replayed by `tests::async_tools`) |
+| `async/wait_timeout.response.json`, `async/wait_timeout.sse.stream.jsonl` | live (Haiku 5.5, `curl` and `capture.sh`, 2026-12-23) | captured (told never to wait over 90 seconds: `input: {"timeout_seconds": 90}`; request in `requests/async_wait_timeout.json`) |
+| `async/wait_fraction.response.json` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (asked for a timeout of 1.5: the model sent the **string** `"1.5"`, twice out of two) |
+| `async/late.response.json`, `async/failed.response.json` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (answers to a late final result with no `status`, and to one with `status: "failed"`; requests in `requests/async_late.json` and `requests/async_failed.json`) |
+| `async/{after_end,repeated,no_wait_tool,status_and_is_error,failed_empty}.error.json` | live (Haiku 5.5, `count_tokens`, `curl`, 2026-12-23) | captured (HTTP 400s: a result after the final one, two with no response between them, no wait tool in `tools`, both fields on one block, and a `failed` result with empty `content`) |
 | `server_tools/text_editor_code_execution_create_result.json` | live (`code_execution`, Haiku 4.5) | captured (`create` → `is_file_update`) |
 | `server_tools/text_editor_code_execution_view_result.json` | live (`code_execution`, Haiku 4.5) | captured (snake_case `num_lines`/`start_line`/`total_lines`, **not** the docs' camelCase) |
 | `server_tools/text_editor_code_execution_str_replace_result.json` | live (`code_execution`, Haiku 4.5) | captured (snake_case `old_start`… diff hunk, **not** the docs' camelCase) |
 | `server_tools/text_editor_code_execution_error.json` | live (`code_execution`, Haiku 4.5) | captured (undocumented `error_message`; bash error shape is the parallel `*_tool_result_error`) |
 | `server_tools/memory_tool_use.json` | live (`memory`, Haiku 4.5) | captured (client-executed → plain `tool_use` not `server_tool_use`; `caller: direct` verified in both non-streaming and SSE) |
+| `server_tools/mcp_tool_listing.json`, `mcp_tool_use.json`, `mcp_tool_result.json` | live (MCP connector, `mcp-client-2026-11-21`, Haiku 4.5, `curl`, 2026-12-23) | captured (from the public, tokenless `mcp.deepwiki.com`; the listing includes the disabled tools. `mcp_tool_use` has no `caller`; request in `requests/mcp.json`) |
+| `server_tools/mcp_tool_result_error.json` | live (same, asked for a repository that doesn't exist) | captured (`is_error: true`; the turn goes on) |
+| `server_tools/mcp_tool_result_image.json` | live (`mcp-client-2026-11-21`, Haiku 5.5, `curl`, 2026-12-23) | captured (a 497-byte test PNG from the public `huggingface.co/mcp`. Under an older header the image is a text block that says it was left out) |
+| `server_tools/mcp.sse.stream.jsonl` | live (as `mcp_tool_use.json`, `capture.sh`, 2026-12-23) | captured (the listing and the result whole in their `content_block_start`, the call in `input_json_delta`s) |
+| `server_tools/mcp_image.sse.stream.jsonl` | live (Haiku 5.5, `capture.sh`, 2026-12-23) | captured (an image in the result, and a pinned toolset: no listing; request in `requests/mcp_image.json`) |
+| `server_tools/advisor{,_redacted}.sse.stream.jsonl` | live (`advisor`, Haiku 4.5 advised by Sonnet 4.6 / Haiku 5.5, `capture.sh`, 2026-12-23) | captured (the result block arrives whole in one `content_block_start`, plaintext or encrypted by advisor; `usage.iterations` with an `advisor_message` in `message_delta`; requests in `requests/advisor{,_redacted}.json`) |
+| `server_tools/advisor_{result,redacted_result,error}.json` | live (`advisor`, Haiku 4.5, `curl`, 2026-12-23) | captured (the block alone; `stop_reason` only because the tool set `max_tokens`; the error is `max_uses_exceeded`; no `caller`, unlike the other server tools' results) |
+| `server_tools/computer_tool_use.json` | live (`computer_toolset_20260801`, Haiku 5.5, `curl`, 2026-12-23) | captured (a member call: plain `tool_use` with `toolset_name`) |
+| `toolsets/{computer,browser}_batch.{response.json,sse.stream.jsonl}` | live (Haiku 5.5, `curl` / `capture.sh`, 2026-12-23) | captured (five member calls in one turn; each input arrives in **one** `input_json_delta`, after an empty one; requests in `requests/{computer,browser}_batch.json`) |
+| `toolsets/{computer,browser}_members.response.json` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (every member called, optional ones included; each must read as a `Known` command) |
+| `toolsets/{computer,browser}_result.response.json` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (the turn after the batch was answered: `requests/{computer,browser}_result.json` is the conversation the API accepted, with a synthetic blank PNG and, for the browser, two `browser_state`s) |
+| `toolsets/computer_{20250124,20251124}.response.json` | live (Haiku 4.5 / Sonnet 4.6, each with its beta flag, `curl`, 2026-12-23) | captured (the older single tool: `action` in the input, no `toolset_name`) |
+| `toolsets/computer_unsupported.error.json` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (`computer_20251124` on a current model is a 400; `request_id` is synthetic, as in the next) |
+| `toolsets/computer_no_toolset_name.error.json` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (a member's result without `toolset_name` is a 400) |
+| `waiting/mixed.{response.json,sse.stream.jsonl}` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (a `web_search` and a client call in one turn, `stop_reason: tool_use`: the search waits for the client result; request in `requests/waiting_mixed.json`) |
+| `waiting/answered.{response.json,sse.stream.jsonl}` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (the reply to the `tool_result` alone, which opens with the search's result; request in `requests/waiting_answered.json`; `encrypted_content` is synthetic) |
+| `waiting/text_after.error.json` | live (`count_tokens`, 2026-12-23) | captured (text after the `tool_result` is a 400; so are a second user turn and an assistant turn without the search's result) |
+| `toolsets/advisor_max_uses.response.json` | live (Haiku 4.5 advised by Sonnet 4.6, `curl`, 2026-12-23) | captured (two consultations under `max_uses: 1`; request in `requests/advisor_max_uses.json`) |
 | `server_tools/web_search.sse.stream.jsonl` | live (`web_search`, Haiku 4.5, `capture.sh`, 2026-06-10) | captured (`server_tool_use` + `web_search_tool_result` + `citations_delta`; request in `requests/web_search.json`) |
 | `server_tools/web_fetch.sse.stream.jsonl` | live (`web_fetch`, Haiku 4.5, `capture.sh`, 2026-06-10) | captured (`web_fetch_tool_result` with citations enabled + `citations_delta`; request in `requests/web_fetch.json`) |
 | `server_tools/tool_search.sse.stream.jsonl` | live (`tool_search_regex`, Haiku 4.5, `capture.sh`, 2026-06-10) | captured (`tool_search_tool_result` with nested `tool_reference` — references never stream as their own content block — then a direct `tool_use` of the deferred tool, `caller: direct`; request in `requests/tool_search.json`) |

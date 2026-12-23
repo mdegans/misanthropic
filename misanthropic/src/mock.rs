@@ -71,6 +71,10 @@ type Responder<P> = Box<dyn Fn(&P) -> Outcome + Send + Sync>;
 /// [`CachedPrompt`](crate::CachedPrompt). Share one between tasks by
 /// reference or through an [`Arc`](std::sync::Arc); both satisfy
 /// `T: Transport<P>`.
+///
+/// It records what the API would get, the token of an
+/// [`McpServer`](tool::McpServer) in the clear included: give a test a made-up
+/// one, or don't print [`requests`](Self::requests). ([`Debug`] shows none.)
 pub struct MockTransport<P = Prompt> {
     script: Mutex<VecDeque<Outcome>>,
     responder: Option<Responder<P>>,
@@ -559,6 +563,14 @@ impl Reply {
         self
     }
 
+    /// Attach [`Meta`](response::Meta)data, e.g. the
+    /// [`RateLimits`](response::RateLimits) that code under test paces
+    /// itself by.
+    pub fn meta(mut self, meta: response::Meta) -> Self {
+        self.message = self.message.with_meta(meta);
+        self
+    }
+
     /// Finish.
     pub fn build(self) -> response::Message {
         self.message
@@ -597,6 +609,18 @@ mod tests {
         assert_eq!(reply.stop_reason, Some(StopReason::EndTurn));
         assert_eq!(reply.inner.content.len(), 1);
         assert!(reply.to_string().ends_with("Hello!"));
+    }
+
+    #[test]
+    fn a_reply_can_have_rate_limits() {
+        use response::{Meta, RateLimit, RateLimits};
+
+        let spent = RateLimit::new(50, 0, std::time::SystemTime::UNIX_EPOCH);
+        let limits = RateLimits::default().requests(spent);
+        let mock = MockTransport::new()
+            .then(text("Hello!").meta(Meta::default().rate_limits(limits)));
+        let reply = block_on(mock.send(&prompt("Hi"))).unwrap();
+        assert_eq!(reply.meta().rate_limits, limits);
     }
 
     #[test]

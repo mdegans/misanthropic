@@ -55,11 +55,15 @@ use std::{
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
-use crate::prompt::message::{Block, DocumentSource, Image};
 #[cfg(feature = "client")]
 use crate::{
     Client,
-    client::{Result, accepted, ok_body, parse_json},
+    client::{Result, accepted, file_name, ok_body, parse_json, under},
+    page,
+};
+use crate::{
+    page::{TokenPage, TokenQuery},
+    prompt::message::{Block, DocumentSource, Image},
 };
 
 /// The id (`file_…`) of a file in the [Files API](self). Converts from a
@@ -363,132 +367,14 @@ impl std::fmt::Debug for Upload {
     }
 }
 
-/// Which [`Page`] of the [file list] to fetch. The default is the first
-/// page at the API's own size (20).
-///
-/// Not [`page::Query`](crate::page::Query): this endpoint pages by an opaque
-/// token, forward only, where the batches page by item id in either
-/// direction.
+/// Which [`Page`] of the [file list] to fetch.
 ///
 /// [file list]: <https://platform.claude.com/docs/en/api/files/list>
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct Query {
-    /// The [`Page::next_page`] of the page before; the first page when
-    /// `None`.
-    pub page: Option<Cow<'static, str>>,
-    /// Files per page. The API accepts 1 to 1000 and answers any other
-    /// number with a `400`.
-    pub limit: Option<u16>,
-}
-
-impl Query {
-    /// Continue from a [`Page::next_page`].
-    pub fn page<T>(mut self, page: T) -> Self
-    where
-        T: Into<Cow<'static, str>>,
-    {
-        self.page = Some(page.into());
-        self
-    }
-
-    /// Set [`limit`](Self::limit), the number of files per page.
-    pub fn limit(mut self, limit: impl Into<Option<u16>>) -> Self {
-        self.limit = limit.into();
-        self
-    }
-
-    /// Add this to `url`'s query string.
-    #[cfg(feature = "client")]
-    fn append_to(self, url: &mut reqwest::Url) {
-        // Nothing to add, no `?`.
-        if self == Self::default() {
-            return;
-        }
-        let limit = self.limit.map(|n| ("limit", Cow::from(n.to_string())));
-        let page = self.page.map(|page| ("page", page));
-        url.query_pairs_mut()
-            .extend_pairs(limit.into_iter().chain(page));
-    }
-}
+pub type Query = TokenQuery;
 
 /// One page of the file list, newest first, from
-/// [`Client::files_page`](crate::Client): a thin wrapper that derefs to its
-/// [`File`]s, as [`crate::Page`] does for the other lists. The Files API has
-/// its own shape: a [`next_page`](Self::next_page) token, and none of the
-/// `has_more`, `first_id` and `last_id` the others send.
-#[derive(
-    Clone,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    derive_more::Deref,
-    derive_more::DerefMut,
-)]
-#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "json-schema", schemars(rename = "FilePage"))]
-#[non_exhaustive]
-pub struct Page {
-    /// The files.
-    #[deref]
-    #[deref_mut]
-    pub data: Vec<File>,
-    /// The cursor of the next page, for [`Query::page`]; `None` on the last.
-    #[serde(default)]
-    pub next_page: Option<Cow<'static, str>>,
-}
-
-impl Page {
-    /// The [`Query`] for the page after this one, or `None` on the last. Set
-    /// a [`limit`](Query::limit) again if you want one.
-    pub fn next(&self) -> Option<Query> {
-        Some(Query::default().page(self.next_page.clone()?))
-    }
-}
-
-impl From<Vec<File>> for Page {
-    fn from(data: Vec<File>) -> Self {
-        Self {
-            data,
-            next_page: None,
-        }
-    }
-}
-
-impl FromIterator<File> for Page {
-    fn from_iter<I: IntoIterator<Item = File>>(iter: I) -> Self {
-        iter.into_iter().collect::<Vec<_>>().into()
-    }
-}
-
-impl IntoIterator for Page {
-    type Item = File;
-    type IntoIter = std::vec::IntoIter<File>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.data.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a Page {
-    type Item = &'a File;
-    type IntoIter = std::slice::Iter<'a, File>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.data.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut Page {
-    type Item = &'a mut File;
-    type IntoIter = std::slice::IterMut<'a, File>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.data.iter_mut()
-    }
-}
+/// [`Client::files_page`](crate::Client).
+pub type Page = TokenPage<File>;
 
 /// The [Files API](crate::files). The methods take a file by its id or by
 /// anything that has one: a [`File`], a [`FileId`] or a string.
@@ -507,7 +393,8 @@ impl Client {
         #[cfg(feature = "log")]
         log::debug!("POST({}):{:?}", self.files_url, upload);
 
-        let part = Part::bytes(upload.data).file_name(upload.filename);
+        let part =
+            Part::bytes(upload.data).file_name(file_name(upload.filename)?);
         let part = match upload.media_type {
             Some(media_type) => part.mime_str(&media_type)?,
             None => part,
@@ -554,11 +441,12 @@ impl Client {
         futures::StreamExt::boxed(async_stream::try_stream! {
             let mut query = Some(Query::default());
             while let Some(asked) = query {
-                let page = self.files_page(asked.limit(LIMIT)).await?;
-                query = page.next();
+                let page = self.files_page(asked.clone().limit(LIMIT)).await?;
+                let next = page.next();
                 for file in page {
                     yield file;
                 }
+                query = page::advance(&asked, next)?;
             }
         })
     }
@@ -597,7 +485,7 @@ impl Client {
     where
         F: AsRef<str>,
     {
-        let url = self.file_url(file.as_ref());
+        let url = under(&self.files_url, [file.as_ref()])?;
         parse_json(&self.get(url).await?, "files::File")
     }
 
@@ -612,10 +500,7 @@ impl Client {
     where
         F: AsRef<str>,
     {
-        let mut url = self.file_url(file.as_ref());
-        url.path_segments_mut()
-            .expect("the files URL has a host")
-            .push("content");
+        let url = under(&self.files_url, [file.as_ref(), "content"])?;
         let response = accepted(self.get_raw(url).await?).await?;
         Ok(response.bytes().await?.into())
     }
@@ -627,22 +512,12 @@ impl Client {
     where
         F: AsRef<str>,
     {
-        let url = self.file_url(file.as_ref());
+        let url = under(&self.files_url, [file.as_ref()])?;
         let response = self
             .request_raw(reqwest::Method::DELETE, url)
             .send()
             .await?;
         parse_json(&ok_body(response).await?, "files::Deleted")
-    }
-
-    /// The file's URL: its id as one escaped path segment.
-    fn file_url(&self, id: &str) -> reqwest::Url {
-        let mut url = (*self.files_url).clone();
-        url.path_segments_mut()
-            .expect("the files URL has a host")
-            .pop_if_empty()
-            .push(id);
-        url
     }
 }
 

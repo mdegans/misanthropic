@@ -5,6 +5,7 @@
 
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     num::{NonZeroU16, NonZeroU32},
     vec,
 };
@@ -28,6 +29,8 @@ pub use message::{
     AssistantMessage, ClearAt, Message, MessageOutputConfig, RoleMessage,
     SystemMessage, UserMessage, WrongRole,
 };
+
+mod browser_state;
 
 pub mod thinking;
 pub use thinking::Display as ThinkingDisplay;
@@ -152,6 +155,12 @@ pub struct Prompt {
     /// [`MethodDef`]: crate::tool::MethodDef
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<tool::MethodDef>>,
+    /// Remote MCP servers for the API to connect to. Each needs one
+    /// [`McpToolset`](tool::McpToolset) in [`tools`](Self#structfield.tools).
+    /// See [`McpServer`](tool::McpServer), also on what serializing a
+    /// [`Prompt`] does with their tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<tool::McpServer>>,
     /// Top K tokens to consider for each token. Current Claude models and the
     /// latest API version reject it, as they do
     /// [`temperature`](Self#structfield.temperature).
@@ -200,6 +209,10 @@ pub struct Prompt {
     /// Geographic region constraint for inference. See [`InferenceGeo`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_geo: Option<InferenceGeo>,
+    /// Who pays for the request; your organization when `None`. See
+    /// [`BillingPolicy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_policy: Option<BillingPolicy>,
     /// Code execution [`Container`] to reuse, and the [`Skill`]s to load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<Container>,
@@ -259,7 +272,8 @@ impl std::fmt::Debug for Prompt {
     /// The debug repr of a [`Prompt`] hides the `messages` (the chat history)
     /// — only their count is shown. Two reasons: it's the field most likely to
     /// carry user data into logs, and dumping a full conversation is *huge*.
-    /// Every other field is request configuration and is shown in full.
+    /// Every other field is request configuration and is shown in full, but
+    /// for the secrets of an [`McpServer`](tool::McpServer).
     ///
     /// `metadata` is shown too, so don't put PII there. If you do, somewhere in
     /// your design you've made a mistake. Rethink your design.
@@ -281,12 +295,14 @@ impl std::fmt::Debug for Prompt {
             .field("temperature", &self.temperature)
             .field("tool_choice", &self.tool_choice)
             .field("tools", &self.tools)
+            .field("mcp_servers", &self.mcp_servers)
             .field("top_k", &self.top_k)
             .field("top_p", &self.top_p)
             .field("thinking", &self.thinking)
             .field("output_config", &self.output_config)
             .field("service_tier", &self.service_tier)
             .field("inference_geo", &self.inference_geo)
+            .field("billing_policy", &self.billing_policy)
             .field("container", &self.container)
             .field("cache_control", &self.cache_control)
             .field("speed", &self.speed)
@@ -314,12 +330,14 @@ impl Default for Prompt {
             temperature: Default::default(),
             tool_choice: Default::default(),
             tools: Default::default(),
+            mcp_servers: Default::default(),
             top_k: Default::default(),
             top_p: Default::default(),
             thinking: Default::default(),
             output_config: Default::default(),
             service_tier: Default::default(),
             inference_geo: Default::default(),
+            billing_policy: Default::default(),
             container: Default::default(),
             speed: Default::default(),
             diagnostics: Default::default(),
@@ -379,18 +397,75 @@ pub enum Speed {
     Other(Cow<'static, str>),
 }
 
-/// Geographic region constraint for inference. Set via
-/// [`Prompt::inference_geo`].
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash)]
-#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq, Eq))]
+/// Where [inference runs]. Set via [`Prompt::inference_geo`]; when unset, the
+/// workspace's own default applies. Models older than Claude 4.6 take none,
+/// not even [`Global`](Self::Global), and answer with a 400.
+///
+/// [inference runs]: <https://platform.claude.com/docs/en/manage-claude/data-residency>
+// No `Eu`: the API answers it with a 400, "inference_geo: must be one of
+// ['global', 'us']" (captured 2026-12-23).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum InferenceGeo {
-    /// United States.
+    /// Wherever there is capacity.
+    Global,
+    /// Only in the United States, at a higher price.
     Us,
-    /// European Union.
-    Eu,
+    /// Any other region, by its wire name.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+
+/// Who [pays for a request](https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/link-and-bill-a-customer).
+/// Set via [`Prompt::billing_policy`]; needs [`Beta::UserProfilesBilling`].
+///
+/// [`Beta::UserProfilesBilling`]: crate::Beta::UserProfilesBilling
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(tag = "type", rename = "billing_policy")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(transform = crate::json_schema::Tag("billing_policy"))
+)]
+#[non_exhaustive]
+pub struct BillingPolicy {
+    /// Who is billed.
+    #[serde(default)]
+    pub bill_to: BillTo,
+}
+
+impl From<BillTo> for BillingPolicy {
+    fn from(bill_to: BillTo) -> Self {
+        Self { bill_to }
+    }
+}
+
+/// Whom a [`BillingPolicy`] bills.
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum BillTo {
+    /// Your own organization (`self` on the wire), as with no policy at all.
+    #[default]
+    #[serde(rename = "self")]
+    Organization,
+    /// The customer behind the client's [`user_profile_id`], which is then
+    /// required. If they have not allowed your organization to bill them the
+    /// request is refused, never billed to you. Not for batches: such a
+    /// request in one is an error result.
+    ///
+    /// [`user_profile_id`]: crate::UserProfileId
+    UserProfile,
+    /// Anyone else, by the wire name.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
 }
 
 /// Message turn order is incorrect. A pure prompt-construction fault the caller
@@ -406,7 +481,8 @@ pub enum InferenceGeo {
 /// `tool_use` and its result, so the rules look through it.
 ///
 /// **Server-tool exception:** two adjacent [`Assistant`] turns are permitted
-/// when the first contains a [`ServerToolUse`] block. Anthropic pauses a
+/// when the first contains a [`ServerToolUse`] or [`McpToolUse`] block.
+/// Anthropic pauses a
 /// long-running server-tool turn with [`StopReason::PauseTurn`]; you continue
 /// it by appending the paused turn back and resending, which yields adjacent
 /// assistant turns that Anthropic merges server-side. Backends that emit
@@ -428,6 +504,7 @@ pub enum InferenceGeo {
 /// [`Assistant`]: crate::prompt::message::Role::Assistant
 /// [`System`]: crate::prompt::message::Role::System
 /// [`ServerToolUse`]: crate::prompt::message::Block::ServerToolUse
+/// [`McpToolUse`]: crate::prompt::message::Block::McpToolUse
 /// [`StopReason::PauseTurn`]: crate::response::StopReason::PauseTurn
 // Deliberately NOT Serialize: serde's blanket `impl Serialize for Result`
 // would otherwise let an un-unwrapped builder Result pass `impl Serialize`
@@ -497,21 +574,184 @@ pub enum TurnOrderError {
     /// resend to resume it, or drop the whole paused turn. Abandoning it in
     /// place is a 400 on the wire.
     ///
+    /// Or the turn also called client tools, and the server tool [waits] for
+    /// their results: then a user turn of those, and nothing else, may
+    /// follow, and the next assistant turn must have the server tool's
+    /// result. [`Prompt::unfinished_server_tool_uses`] says when that is.
+    ///
+    /// [waits]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#when-a-server-tool-is-still-waiting>
+    ///
     /// [`Assistant`]: crate::prompt::message::Role::Assistant
     #[error(
-        "{} server_tool_use block(s) are still in flight; only an assistant \
-         continuation may follow: {}",
+        "{} server or MCP tool call(s) are still in flight; only the results \
+         of client tools called beside them, and then an assistant \
+         continuation, may follow: {}",
         .unfinished.len(),
         .unfinished.join(", ")
     )]
     UnfinishedServerToolUse {
         /// The assistant message with the in-flight server tool call(s).
         message: Message,
-        /// The `server_tool_use` ids no result answers yet.
+        /// The `server_tool_use` and `mcp_tool_use` ids no result answers
+        /// yet.
         unfinished: Vec<String>,
+    },
+    /// A turn has two results for one [async call], the second perhaps
+    /// [merged](Prompt::seat) in. An [`Assistant`] turn must come between
+    /// them: hold the newer until after it, or [replace the older].
+    ///
+    /// [async call]: crate::tool::Result#async-calls
+    /// [`Assistant`]: crate::prompt::message::Role::Assistant
+    /// [replace the older]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/manage-async-tool-calls#after-a-response-that-you-leave-out>
+    #[error(
+        "two results for the call {tool_use_id} have no assistant turn \
+         between them"
+    )]
+    RepeatedToolResult {
+        /// The message with the second result.
+        message: Message,
+        /// The call both answer.
+        tool_use_id: String,
+    },
+    /// A result for an [async call] that has already ended: any result but a
+    /// [running](crate::tool::Result::running) one ends its call, the first
+    /// included. Drop the newer one.
+    ///
+    /// [async call]: crate::tool::Result#async-calls
+    #[error(
+        "a result for the call {tool_use_id} follows the one that ended it"
+    )]
+    ToolResultAfterEnd {
+        /// The message with the late result.
+        message: Message,
+        /// The call that had ended.
+        tool_use_id: String,
+    },
+    /// A [running](crate::tool::Result::running) result for a client
+    /// toolset's call: only calls to custom tools can be async.
+    #[error(
+        "the call {tool_use_id} is to a toolset, which can't be answered as \
+         still running"
+    )]
+    RunningToolsetCall {
+        /// The message with the result.
+        message: Message,
+        /// The call it answers.
+        tool_use_id: String,
     },
 }
 static_assertions::assert_impl_all!(TurnOrderError: Send, Sync);
+
+/// Where in `history` a turn is whose client calls are answered, the last
+/// thing in it, while server calls beside them [wait], and the ids of those.
+/// [`None`] when no call waits.
+///
+/// [wait]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#when-a-server-tool-is-still-waiting>
+fn waiting_calls(
+    history: &[Message],
+    resumable: bool,
+) -> Option<(usize, Vec<&str>)> {
+    let mut turns = history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, turn)| !turn.is_directive());
+    turns.next().filter(|(_, tail)| !tail.role.is_assistant())?;
+    let (at, turn) = turns.find(|(_, turn)| turn.role.is_assistant())?;
+    let waiting: Vec<_> = turn.in_flight(resumable).collect();
+    (!waiting.is_empty()).then_some((at, waiting))
+}
+
+/// Check that `next` lets the [`waiting_calls`] of `history` run: until the
+/// assistant turn that has their results, only a system turn or more
+/// client results may come (probed on `count_tokens`, 2026-12-23).
+fn check_waiting_calls(
+    history: &[Message],
+    next: &Message,
+    resumable: bool,
+) -> Result<(), TurnOrderError> {
+    let Some((at, waiting)) = waiting_calls(history, resumable) else {
+        return Ok(());
+    };
+    let runs = match next.role {
+        message::Role::System => true,
+        message::Role::User => next.has_only_tool_results(),
+        message::Role::Assistant => waiting.iter().all(|id| {
+            next.content
+                .iter()
+                .any(|block| block.server_tool_result_id() == Some(id))
+        }),
+    };
+    if runs {
+        return Ok(());
+    }
+    Err(TurnOrderError::UnfinishedServerToolUse {
+        message: history[at].clone(),
+        unfinished: waiting.into_iter().map(String::from).collect(),
+    })
+}
+
+/// Check every [async call](crate::tool::Result#async-calls) in `messages`:
+/// its results have an assistant turn between them, and none follows the one
+/// that ended it. Calls no [`running`](crate::tool::Result::running) result
+/// answers are not checked, nor is a late result whose call or first result
+/// isn't in `messages` (dropped before a compaction, say).
+///
+/// Consecutive user turns count as one, as they do for the API.
+fn check_async_results<'m>(
+    messages: impl IntoIterator<Item = &'m Message>,
+) -> Result<(), TurnOrderError> {
+    /// What a call's results so far say.
+    struct Call {
+        /// Whether one of them was `running`.
+        is_async: bool,
+        ended: bool,
+        /// How many assistant turns came before the newest.
+        round: usize,
+    }
+
+    let mut calls: BTreeMap<&str, Call> = BTreeMap::new();
+    let mut round = 0;
+    for message in messages {
+        if message.role == message::Role::Assistant {
+            round += 1;
+            // A backend may reuse an id: a new call, as the API reads it too.
+            message.client_tool_use_ids().for_each(|id| {
+                calls.remove(id);
+            });
+        }
+        for result in message.tool_results() {
+            let running = result.is_running();
+            let id: &str = &result.tool_use_id;
+            let earlier = calls.insert(
+                id,
+                Call {
+                    is_async: running,
+                    ended: !running,
+                    round,
+                },
+            );
+            let Some(earlier) = earlier else { continue };
+            if !(earlier.is_async || running) {
+                continue;
+            }
+            if earlier.round == round {
+                return Err(TurnOrderError::RepeatedToolResult {
+                    message: message.clone(),
+                    tool_use_id: id.into(),
+                });
+            }
+            if earlier.ended {
+                return Err(TurnOrderError::ToolResultAfterEnd {
+                    message: message.clone(),
+                    tool_use_id: id.into(),
+                });
+            }
+            calls.entry(id).and_modify(|call| call.is_async = true);
+        }
+    }
+    Ok(())
+}
 
 /// Error from [`Prompt::add_examples`]: an exemplar failed to serialize, or
 /// inserting the example pairs violated [turn order].
@@ -669,6 +909,10 @@ impl Prompt {
     /// Check the turn order of [`messages`]. Returns the **first** placement
     /// violation found.
     ///
+    /// The later results of an [async call] are checked like any other, but
+    /// not that [`tools`](Prompt::tools) declares [`Wait`](crate::tool::Wait).
+    ///
+    /// [async call]: crate::tool::Result#async-calls
     /// [`messages`]: Prompt::messages
     pub fn check_turn_order(&self) -> Result<(), TurnOrderError> {
         let turns = self.messages.iter().filter(|m| !m.is_directive());
@@ -678,14 +922,25 @@ impl Prompt {
             });
         }
         for message in &self.messages {
-            Self::check_results_lead(message)?;
+            Self::check_results(message)?;
         }
         turns
             .clone()
             .zip(turns.skip(1))
             .try_for_each(|(turn, next)| {
                 turn.may_precede_if(next, self.is_resumable())
-            })
+            })?;
+        self.messages
+            .iter()
+            .enumerate()
+            .try_for_each(|(at, next)| {
+                check_waiting_calls(
+                    &self.messages[..at],
+                    next,
+                    self.is_resumable(),
+                )
+            })?;
+        check_async_results(&self.messages)
     }
 
     /// The token of the paused turn the next request continues.
@@ -710,14 +965,21 @@ impl Prompt {
 
     /// A turn's [`ToolResult`](message::Block::ToolResult) blocks must lead
     /// (the within-message half of #102; the pairwise half lives in
-    /// [`Message::may_precede`]).
-    fn check_results_lead(message: &Message) -> Result<(), TurnOrderError> {
-        if message.results_lead() {
-            Ok(())
-        } else {
-            Err(TurnOrderError::ToolResultNotLeading {
+    /// [`Message::may_precede`]), and no toolset's call can be running.
+    fn check_results(message: &Message) -> Result<(), TurnOrderError> {
+        if !message.results_lead() {
+            return Err(TurnOrderError::ToolResultNotLeading {
                 message: message.clone(),
-            })
+            });
+        }
+        let running =
+            |r: &&tool::Result| r.toolset_name.is_some() && r.is_running();
+        match message.tool_results().find(running) {
+            None => Ok(()),
+            Some(result) => Err(TurnOrderError::RunningToolsetCall {
+                message: message.clone(),
+                tool_use_id: result.tool_use_id.to_string(),
+            }),
         }
     }
 
@@ -758,10 +1020,12 @@ impl Prompt {
         M: Into<Message>,
     {
         let message: Message = message.into();
-        Self::check_results_lead(&message)?;
+        Self::check_results(&message)?;
         match self.last_turn() {
             Some(last) => {
                 last.may_precede_if(&message, self.is_resumable())?;
+                self.check_waiting_calls(&message)?;
+                self.check_late_results(&message)?;
             }
             None if message.is_directive() => {}
             None => {
@@ -775,6 +1039,63 @@ impl Prompt {
         }
         self.messages.push(message);
         Ok(self)
+    }
+
+    /// [`check_waiting_calls`] as if `message` followed, or merged into, the
+    /// tail.
+    fn check_waiting_calls(
+        &self,
+        message: &Message,
+    ) -> Result<(), TurnOrderError> {
+        check_waiting_calls(&self.messages, message, self.is_resumable())
+    }
+
+    /// Ids of the server tool calls the API has yet to run before the
+    /// conversation can go on: those a paused turn at the end [left in
+    /// flight], or those that [wait] under the results of the client tools
+    /// called beside them. While there are any, send the prompt as it is; a
+    /// user turn of anything but tool results is an
+    /// [`UnfinishedServerToolUse`](TurnOrderError::UnfinishedServerToolUse).
+    ///
+    /// [left in flight]: message::RoleMessage::unfinished_server_tool_uses
+    /// [wait]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#when-a-server-tool-is-still-waiting>
+    pub fn unfinished_server_tool_uses(&self) -> Vec<&str> {
+        match self.last_turn() {
+            Some(tail) if tail.role.is_assistant() => {
+                tail.in_flight(self.is_resumable()).collect()
+            }
+            _ => waiting_calls(&self.messages, self.is_resumable())
+                .map(|(_, waiting)| waiting)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Where the assistant turn is whose server calls wait: see
+    /// [`waiting_calls`].
+    #[cfg(feature = "chat")]
+    pub(crate) fn waiting_turn(&self) -> Option<usize> {
+        waiting_calls(&self.messages, self.is_resumable()).map(|(at, _)| at)
+    }
+
+    /// [`check_async_results`] as if `message` followed, or merged into, the
+    /// tail. Only a result the tail didn't call for, or a second one for the
+    /// same call, can break its rules, so nothing else pays for the scan.
+    fn check_late_results(
+        &self,
+        message: &Message,
+    ) -> Result<(), TurnOrderError> {
+        let mut called: std::collections::BTreeSet<&str> = self
+            .last_turn()
+            .into_iter()
+            .flat_map(Message::client_tool_use_ids)
+            .collect();
+        if message
+            .tool_results()
+            .all(|r| called.remove(&*r.tool_use_id))
+        {
+            return Ok(());
+        }
+        check_async_results(self.messages.iter().chain([message]))
     }
 
     /// Extend the [`messages`] from an iterable. For an in-place version, see
@@ -904,8 +1225,15 @@ impl Prompt {
 
         // A same-role tail merges; any other placement is a fresh turn through
         // the full legality gate.
+        let merges =
+            self.messages.last().is_some_and(|m| m.role == message.role);
+        if merges {
+            Self::check_results(&message)?;
+            self.check_waiting_calls(&message)?;
+            self.check_late_results(&message)?;
+        }
         let outcome = match self.messages.last_mut() {
-            Some(last) if last.role == message.role => {
+            Some(last) if merges => {
                 Self::merge_into(last, message)?;
                 Seated::Merged
             }
@@ -941,8 +1269,8 @@ impl Prompt {
     /// within-message "[`ToolResult`](message::Block::ToolResult) blocks must
     /// lead" rule (#102). Appending to the tail never disturbs its *leading*
     /// result run, so the predecessor adjacency [`push_message`] already
-    /// checked is preserved — results-lead over the concatenation is the only
-    /// rule a merge can break, so it is all we re-check.
+    /// checked is preserved — results-lead over the concatenation is all we
+    /// re-check here (`check_late_results` has had the async calls).
     ///
     /// [`push_message`]: Prompt::push_message
     fn merge_into(
@@ -1371,6 +1699,31 @@ impl Prompt {
         self
     }
 
+    /// Set who pays for the request, e.g. [`BillTo::UserProfile`]. Needs
+    /// [`Beta::UserProfilesBilling`].
+    ///
+    /// ```rust,no_run
+    /// # use misanthropic::{Beta, Prompt, prompt::BillTo};
+    /// # #[cfg(feature = "client")]
+    /// # async fn bill(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// let prompt = Prompt::user("Hi!").billing_policy(BillTo::UserProfile);
+    /// let reply = client
+    ///     .beta(Beta::UserProfilesBilling)
+    ///     .user_profile_id("uprof_011CZkZCu8hGbp5mYRQgUmz9")
+    ///     .message(&prompt)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`Beta::UserProfilesBilling`]: crate::Beta::UserProfilesBilling
+    pub fn billing_policy(mut self, policy: impl Into<BillingPolicy>) -> Self {
+        self.billing_policy = Some(policy.into());
+        self
+    }
+
     /// Set the code execution [`Container`]: an id or a [`response`]'s
     /// container to reuse, a [`Skill`] to load, or a [`Container`] with both.
     ///
@@ -1536,6 +1889,61 @@ impl Prompt {
         self.tools
             .get_or_insert_with(Default::default)
             .extend(tools.into_iter().map(Into::into));
+        self
+    }
+
+    /// Add a remote [`McpServer`] for the API to connect to (the [MCP
+    /// connector]). Add its [`McpToolset`] with [`add_tool`], and send
+    /// [`Beta::McpClient20261121`].
+    ///
+    /// ```
+    /// # use misanthropic::{Prompt, tool::{McpServer, McpToolset}};
+    /// let prompt = Prompt::default()
+    ///     .add_mcp_server(McpServer::new("wiki", "https://mcp.example.com/mcp"))
+    ///     .add_tool(McpToolset::new("wiki"));
+    /// ```
+    ///
+    /// [MCP connector]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector>
+    /// [`McpServer`]: tool::McpServer
+    /// [`McpToolset`]: tool::McpToolset
+    /// [`add_tool`]: Self::add_tool
+    /// [`Beta::McpClient20261121`]: crate::Beta::McpClient20261121
+    pub fn add_mcp_server(mut self, server: tool::McpServer) -> Self {
+        self.mcp_servers.get_or_insert_default().push(server);
+        self
+    }
+
+    /// Replace the [`mcp_servers`](Self#structfield.mcp_servers) (at most 20).
+    /// To append one, use [`add_mcp_server`](Self::add_mcp_server).
+    pub fn mcp_servers(
+        mut self,
+        servers: impl IntoIterator<Item = tool::McpServer>,
+    ) -> Self {
+        self.mcp_servers = Some(servers.into_iter().collect());
+        self
+    }
+
+    /// Drop the [`authorization_token`] of every MCP server, before a
+    /// [`Prompt`] is saved or shown: serialized, it holds them in the clear.
+    ///
+    /// ```
+    /// # use misanthropic::{Prompt, tool::McpServer};
+    /// # let token = String::from("not-a-token");
+    /// # let prompt = Prompt::default().add_mcp_server(
+    /// #     McpServer::new("wiki", "https://mcp.example.com/mcp")
+    /// #         .authorization_token(token),
+    /// # );
+    /// let mut saved = prompt.clone();
+    /// saved.forget_mcp_tokens();
+    /// assert!(!serde_json::to_string(&saved)?.contains("not-a-token"));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    ///
+    /// [`authorization_token`]: tool::McpServer::authorization_token
+    pub fn forget_mcp_tokens(&mut self) -> &mut Self {
+        for server in self.mcp_servers.iter_mut().flatten() {
+            server.authorization_token = None;
+        }
         self
     }
 
@@ -2156,12 +2564,6 @@ impl Prompt {
     /// each response with [`FilterExt::with_message`], and give it to
     /// [`Self::resume`], or to [`Self::seat`] once the turn is over.
     ///
-    /// # Note
-    /// - If the `partial-eq` feature is enabled, this will check for equality
-    ///   for `Event::Message` and `Event::ToolUse` events, checking for the
-    ///   consistency of the final message or tool use. Otherwise these messages
-    ///   are ignored.
-    ///
     /// [`EmptyPrompt`]: ApplyEventError::EmptyPrompt
     /// [`ExpectedAssistant`]: ApplyEventError::ExpectedAssistant
     /// [`NoBlock`]: ApplyEventError::NoBlock
@@ -2312,47 +2714,23 @@ impl Prompt {
                     });
                 }
             },
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
             Event::Message { message } => {
                 // The complete message should be identical to the last message
                 // or there is a logic error in the caller.
                 *last = message.inner.into();
             }
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
-            Event::ToolUse { tool_use } => {
-                // The last content block of the last message should be a tool
-                // use. This is the final, assembled tool use.
-                //
-                // If `with_tool_use` and `with_message` are both on, it's
-                // possible there is already a tool use block, in that case
-                // there is nothing to do.
-                if let Some(existing) = last.tool_use() {
-                    if existing.id != tool_use.id {
-                        return Err(ApplyEventError::UnexpectedMessage {
-                            event: Event::ToolUse { tool_use },
-                            last: last.clone(),
-                        });
-                    }
-                } else {
-                    last.content.push(tool_use);
-                }
+            // An assembled call, whose raw events were swallowed.
+            Event::ToolUse { tool_use: call } => {
+                last.push_call(message::Block::ToolUse { call })
             }
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
-            Event::ServerToolUse { tool_use } => {
-                // Like `ToolUse`, but the final block is a `ServerToolUse`. The
-                // API ran it; we just record the assembled call. Idempotent
-                // when `with_tool_use` + `with_message` both run.
-                if let Some(existing) = last.server_tool_use() {
-                    if existing.id != tool_use.id {
-                        return Err(ApplyEventError::UnexpectedMessage {
-                            event: Event::ServerToolUse { tool_use },
-                            last: last.clone(),
-                        });
-                    }
-                } else {
-                    last.content
-                        .push(message::Block::ServerToolUse { call: tool_use });
-                }
+            Event::ServerToolUse { tool_use: call } => {
+                last.push_call(message::Block::ServerToolUse { call })
+            }
+            Event::McpToolUse {
+                tool_use: call,
+                server_name,
+            } => {
+                last.push_call(message::Block::McpToolUse { call, server_name })
             }
             // Applied or ignored above, before the turn was looked up.
             Event::MessageStart { .. }
@@ -2571,14 +2949,6 @@ pub enum ApplyEventError {
         /// The maximum index.
         max: usize,
     },
-    /// Complete message did not match the last message.
-    #[error("The complete message did not match the last message.")]
-    UnexpectedMessage {
-        /// The complete message.
-        event: stream::Event,
-        /// The last message.
-        last: Message,
-    },
     /// Event cannot be applied to an empty prompt.
     #[error("The prompt is empty and cannot accept this `Event`.")]
     EmptyPrompt {
@@ -2735,6 +3105,7 @@ impl crate::markdown::ToMarkdown for Prompt {
                     !matches!(key.as_str(), "system" | "tools" | "messages")
                 });
             }
+            tool::redact_mcp_servers(&mut rest);
             let heading_level = options.heading_level.unwrap_or(H3);
             Box::new(
                 [
@@ -3050,6 +3421,45 @@ mod tests {
         assert!(matches!(err, TurnOrderError::BadTransition { .. }));
     }
 
+    /// An MCP call is in flight, answered and resumed as a server tool's is.
+    /// Each rule verified live (2026-12-23), on these captured blocks.
+    #[test]
+    fn test_mcp_turn_order() {
+        use crate::prompt::message::{Block, Content};
+
+        let call: Block = serde_json::from_str(include_str!(
+            "../test/data/server_tools/mcp_tool_use.json"
+        ))
+        .unwrap();
+        let result: Block = serde_json::from_str(include_str!(
+            "../test/data/server_tools/mcp_tool_result.json"
+        ))
+        .unwrap();
+        let turn = |blocks: &[&Block]| {
+            Message::from((
+                Role::Assistant,
+                Content(blocks.iter().map(|b| (*b).clone()).collect()),
+            ))
+        };
+        let user = Message::from((Role::User, "Hi."));
+        let system = Message::from((Role::System, "Be terse."));
+
+        let paused = turn(&[&call]);
+        assert_eq!(paused.tool_uses().count(), 0, "not ours to run");
+        assert!(paused.tool_use().is_none());
+        assert_eq!(paused.unfinished_server_tool_uses().count(), 1);
+        for next in [&user, &system] {
+            assert!(paused.may_precede(next).is_err());
+        }
+        paused.may_precede(&turn(&[&result])).unwrap();
+
+        let done = turn(&[&call, &result]);
+        assert_eq!(done.unfinished_server_tool_uses().count(), 0);
+        for next in [&user, &system] {
+            done.may_precede(next).unwrap();
+        }
+    }
+
     /// Offline mirror of the live `count_tokens` placement probes
     /// (`client::tests::test_count_tokens_validates_system_placement`):
     /// assistant → system is legal iff the assistant turn ends in a
@@ -3090,6 +3500,100 @@ mod tests {
                 .add_message((Role::System, "note"));
             assert_eq!(outcome.is_ok(), legal);
         }
+    }
+
+    /// A search and a client call at once (captured, 2026-12-23): the search
+    /// waits. Each case is as the API answers it on `count_tokens`.
+    #[test]
+    fn test_waiting_server_tool_use() {
+        use crate::prompt::message::{Block, Content};
+
+        let turn = |json: &str| -> Message {
+            let response: crate::response::Message =
+                crate::utils::roundtrip(json);
+            response.inner.into()
+        };
+        let mixed =
+            turn(include_str!("../test/data/waiting/mixed.response.json"));
+        let answered =
+            turn(include_str!("../test/data/waiting/answered.response.json"));
+        let id = mixed.tool_uses().next().unwrap().id.clone();
+        let search = mixed.unfinished_server_tool_uses().next().unwrap();
+        let result = || Block::from(tool::Result::new(id.clone(), "12:00"));
+        let user = |blocks: Vec<Block>| -> Message {
+            (Role::User, Content(blocks)).into()
+        };
+        let system = || Message::from((Role::System, "Be terse."));
+        let text = || Block::text("Thanks.");
+        let say = |text: &str| Message::from((Role::Assistant, text));
+
+        let refusal: crate::stream::ErrorEvent = serde_json::from_str(
+            include_str!("../test/data/waiting/text_after.error.json"),
+        )
+        .unwrap();
+        assert!(refusal.error.message().contains(search));
+
+        for (case, turns, legal) in [
+            ("results", vec![user(vec![result()])], true),
+            ("text too", vec![user(vec![result(), text()])], false),
+            ("no results", vec![user(vec![text()])], false),
+            ("a note", vec![user(vec![result()]), system()], true),
+            (
+                "its result",
+                vec![user(vec![result()]), answered.clone()],
+                true,
+            ),
+            (
+                "then the user",
+                vec![
+                    user(vec![result()]),
+                    system(),
+                    answered.clone(),
+                    user(vec![text()]),
+                ],
+                true,
+            ),
+            (
+                "no result of its own",
+                vec![user(vec![result()]), say("It is noon.")],
+                false,
+            ),
+        ] {
+            let base =
+                || Prompt::user("Go.").add_message(mixed.clone()).unwrap();
+            let mut whole = base();
+            whole.messages.extend(turns.clone());
+            assert_eq!(whole.check_turn_order().is_ok(), legal, "{case}");
+            let pushed = turns
+                .iter()
+                .cloned()
+                .try_fold(base(), |prompt, turn| prompt.add_message(turn));
+            assert_eq!(pushed.is_ok(), legal, "push: {case}");
+            let mut seated = base();
+            let outcome = turns
+                .into_iter()
+                .try_for_each(|turn| seated.seat(turn, &mut vec![]).map(drop));
+            assert_eq!(outcome.is_ok(), legal, "seat: {case}");
+        }
+
+        // `seat` would merge the text in behind the result.
+        let mut prompt = Prompt::user("Go.")
+            .add_message(mixed.clone())
+            .unwrap()
+            .add_message(user(vec![result()]))
+            .unwrap();
+        assert_eq!(prompt.unfinished_server_tool_uses(), [search]);
+        let before = prompt.clone();
+        let error = prompt.seat(user(vec![text()]), &mut vec![]).unwrap_err();
+        assert!(matches!(
+            error,
+            TurnOrderError::UnfinishedServerToolUse { unfinished, .. }
+                if unfinished == [search]
+        ));
+        assert_eq!(prompt, before);
+        prompt.seat(answered, &mut vec![]).unwrap();
+        assert!(prompt.unfinished_server_tool_uses().is_empty());
+        prompt.seat(user(vec![text()]), &mut vec![]).unwrap();
     }
 
     /// Offline mirror of the live "abandoning a paused server tool" probe
@@ -3851,14 +4355,22 @@ mod tests {
     fn test_request_params_serde() {
         let prompt = Prompt::default()
             .service_tier(ServiceTier::StandardOnly)
-            .inference_geo(InferenceGeo::Eu)
+            .inference_geo(InferenceGeo::Us)
+            .billing_policy(BillTo::UserProfile)
             .container("ctr_123")
             .speed(Speed::Fast)
             .diagnostics(Diagnostics::default());
 
         let json = serde_json::to_value(&prompt).unwrap();
         assert_eq!(json["service_tier"], "standard_only");
-        assert_eq!(json["inference_geo"], "eu");
+        assert_eq!(json["inference_geo"], "us");
+        assert_eq!(
+            json["billing_policy"],
+            serde_json::json!({
+                "type": "billing_policy",
+                "bill_to": "user_profile"
+            })
+        );
         assert_eq!(json["container"], "ctr_123");
         assert_eq!(json["speed"], "fast");
         // An explicit `null`: opted in, nothing to compare yet.
@@ -3871,6 +4383,7 @@ mod tests {
         let bare = serde_json::to_value(Prompt::default()).unwrap();
         assert!(bare.get("service_tier").is_none());
         assert!(bare.get("inference_geo").is_none());
+        assert!(bare.get("billing_policy").is_none());
         assert!(bare.get("container").is_none());
         assert!(bare.get("speed").is_none());
         assert!(bare.get("diagnostics").is_none());
@@ -3878,10 +4391,39 @@ mod tests {
         // Round-trip.
         let back: Prompt = serde_json::from_value(json).unwrap();
         assert_eq!(back.service_tier, Some(ServiceTier::StandardOnly));
-        assert_eq!(back.inference_geo, Some(InferenceGeo::Eu));
+        assert_eq!(back.inference_geo, Some(InferenceGeo::Us));
+        assert_eq!(back.billing_policy, Some(BillTo::UserProfile.into()));
         assert_eq!(back.container, Some("ctr_123".into()));
         assert_eq!(back.speed, Some(Speed::Fast));
         assert_eq!(back.diagnostics, Some(Diagnostics::default()));
+    }
+
+    /// Each value both ways, one this crate doesn't know included. `self`
+    /// and an omitted `bill_to` were both accepted live (2026-12-23).
+    #[test]
+    fn geo_and_bill_to_round_trip() {
+        for (geo, wire) in [
+            (InferenceGeo::Global, "global"),
+            (InferenceGeo::Us, "us"),
+            (InferenceGeo::Custom("mars".into()), "mars"),
+        ] {
+            assert_eq!(serde_json::to_value(&geo).unwrap(), wire);
+            let back: InferenceGeo =
+                serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, geo);
+        }
+        for (bill_to, wire) in [
+            (BillTo::Organization, "self"),
+            (BillTo::UserProfile, "user_profile"),
+            (BillTo::Custom("mars".into()), "mars"),
+        ] {
+            assert_eq!(serde_json::to_value(&bill_to).unwrap(), wire);
+            let back: BillTo = serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, bill_to);
+        }
+        let omitted: BillingPolicy =
+            serde_json::from_str(r#"{"type":"billing_policy"}"#).unwrap();
+        assert_eq!(omitted, BillTo::Organization.into());
     }
 
     #[test]
@@ -4611,6 +5153,63 @@ mod tests {
         assert_eq!(prompt.messages.last().unwrap().content.to_string(), "");
     }
 
+    /// Several calls in a row, whose raw events `with_tool_use` swallows: a
+    /// computer use batch, and what the other kinds of call come as.
+    #[tokio::test]
+    async fn adjacent_assembled_calls_are_all_kept() {
+        use crate::stream::{Event, FilterExt, Stream};
+        use futures::TryStreamExt;
+
+        for (jsonl, calls) in [
+            (
+                include_str!(
+                    "../test/data/toolsets/computer_batch.sse.stream.jsonl"
+                ),
+                5,
+            ),
+            (
+                include_str!("../test/data/waiting/mixed.sse.stream.jsonl"),
+                2,
+            ),
+        ] {
+            let mut prompt = asked();
+            let mut stream =
+                std::pin::pin!(Stream::replay(jsonl).with_tool_use());
+            while let Some(event) = stream.try_next().await.unwrap() {
+                prompt.handle_stream_event(event).unwrap();
+            }
+            let turn = prompt.messages.pop().unwrap();
+            let whole = crate::stream::tests::assembled(jsonl);
+            assert_eq!(turn.content, whole.inner.content);
+            let is_call = |b: &&message::Block| {
+                b.tool_use().or(b.server_side_use()).is_some()
+            };
+            assert_eq!(turn.content.iter().filter(is_call).count(), calls);
+        }
+
+        // The same call twice is one, as when `with_message` ran as well.
+        let call = |id: &'static str| {
+            crate::tool::Use::new("search", json!({})).with_id(id)
+        };
+        let mcp = |id| Event::McpToolUse {
+            tool_use: call(id),
+            server_name: "wiki".into(),
+        };
+        let server = |id| Event::ServerToolUse { tool_use: call(id) };
+        let mut prompt = asked();
+        prompt.handle_stream_event(event(MESSAGE_START)).unwrap();
+        for event in [mcp("a"), mcp("a"), mcp("b"), server("c"), server("d")] {
+            prompt.handle_stream_event(event).unwrap();
+        }
+        let turn = prompt.messages.last().unwrap();
+        let ids: Vec<_> = turn
+            .content
+            .iter()
+            .map(|b| b.server_side_use().unwrap().id.as_ref())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+    }
+
     #[test]
     fn events_before_message_start_are_errors() {
         // Every event that applies to the response's turn: the API's, and the
@@ -4900,12 +5499,7 @@ mod tests {
         assert_eq!(ids, ["live"]);
 
         let answer = || -> Message {
-            let result = tool::Result {
-                tool_use_id: "live".into(),
-                content: "ok".into(),
-                is_error: false,
-                cache_control: None,
-            };
+            let result = tool::Result::new("live", "ok");
             (message::Role::User, [Block::from(result)]).into()
         };
         let turn: Message = (message::Role::Assistant, turn).into();

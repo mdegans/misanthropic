@@ -11,16 +11,109 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IntoDeserializer};
 use std::time::SystemTime;
 
-use crate::{Page, prompt::Effort};
+use crate::{Page, page, prompt::Effort};
 
 /// All available models, as returned by
 /// [`Client::models`](crate::Client::models): a [`Page`] of [`ModelInfo`],
 /// so it derefs to a `Vec` and can be collected from an iterator, e.g. to
 /// mock a list in a test.
 pub type Models = Page<ModelInfo>;
+
+/// Which [`Page`] of the [model list] to fetch: a [`page::Query`], and the
+/// [`Lifecycle`] stages to list. [`Client::models_page`] takes either.
+///
+/// ```rust
+/// # use misanthropic::model::{Lifecycle, Query};
+/// let retired = Query::default().lifecycle(Lifecycle::Retired).limit(100);
+/// ```
+///
+/// [model list]: <https://platform.claude.com/docs/en/api/models/list>
+/// [`Client::models_page`]: crate::Client
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Query {
+    /// How many, and from where.
+    pub page: page::Query,
+    /// The stages to list. When empty, the API lists
+    /// [`Active`](Lifecycle::Active) and
+    /// [`Deprecated`](Lifecycle::Deprecated) models.
+    pub lifecycle: Vec<Lifecycle>,
+}
+
+impl Query {
+    /// List models in this [stage](Self::lifecycle), and in any added
+    /// before.
+    pub fn lifecycle(mut self, stage: Lifecycle) -> Self {
+        self.lifecycle.push(stage);
+        self
+    }
+
+    /// Set the number of models per page. See [`page::Query::limit`].
+    pub fn limit(mut self, limit: impl Into<Option<u16>>) -> Self {
+        self.page = self.page.limit(limit);
+        self
+    }
+
+    /// Start right after the model with this id. See
+    /// [`page::Query::after`].
+    pub fn after(mut self, id: impl Into<Cow<'static, str>>) -> Self {
+        self.page = self.page.after(id);
+        self
+    }
+
+    /// End right before the model with this id. See
+    /// [`page::Query::before`].
+    pub fn before(mut self, id: impl Into<Cow<'static, str>>) -> Self {
+        self.page = self.page.before(id);
+        self
+    }
+
+    /// The same query for the page after `models`, or `None` on the last.
+    /// Unlike [`Page::next`], it keeps the stages and the limit.
+    ///
+    /// ```no_run
+    /// # use misanthropic::model::{Lifecycle, Query};
+    /// # #[cfg(feature = "client")]
+    /// # async fn list(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// let mut query = Some(Query::default().lifecycle(Lifecycle::Retired));
+    /// while let Some(asked) = query {
+    ///     let models = client.models_page(asked.clone()).await?;
+    ///     for info in &models {
+    ///         println!("{}: {:?}", info.id, info.retires_at);
+    ///     }
+    ///     query = asked.next(&models);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn next(mut self, models: &Models) -> Option<Self> {
+        self.page.cursor = models.next()?.cursor;
+        Some(self)
+    }
+
+    /// Set this in `url`'s query string, as [`page::Query`]'s does.
+    #[cfg(feature = "client")]
+    pub(crate) fn append_to(&self, url: &mut reqwest::Url) {
+        self.page.append_to(url);
+        const STAGE: &str = "lifecycle[]";
+        let stages = self.lifecycle.iter().map(|s| (STAGE, s.name().into()));
+        page::set_query(url, &[STAGE], stages);
+    }
+}
+
+impl From<page::Query> for Query {
+    fn from(page: page::Query) -> Self {
+        Self {
+            page,
+            lifecycle: Vec::new(),
+        }
+    }
+}
 
 /// Model information, as returned by [`Client::models`] and
 /// [`Client::model`]. See [using the Models API].
@@ -83,6 +176,16 @@ pub struct ModelInfo {
     )]
     #[serde(default, with = "crate::timestamp::option")]
     pub retires_at: Option<SystemTime>,
+    /// The models a request to this one can name as [fallbacks]; none, if it
+    /// can have no fallback. `None` when unstated, as it is unless the client
+    /// sends [`Beta::ServerSideFallback`].
+    ///
+    /// [fallbacks]: crate::Prompt::fallbacks
+    /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
+    // The beta reference has the field and does not mention the flag, without
+    // which the API leaves it out (probed 2026-12-23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_fallback_models: Option<Vec<Model>>,
 }
 
 /// `null` as the default: the docs allow it for [`ModelInfo`]'s capabilities
@@ -129,6 +232,7 @@ impl ModelInfo {
             lifecycle: Lifecycle::default(),
             deprecated_at: None,
             retires_at: None,
+            allowed_fallback_models: None,
         }
     }
 
@@ -180,12 +284,24 @@ impl ModelInfo {
         self
     }
 
+    /// Set [`allowed_fallback_models`](Self::allowed_fallback_models).
+    pub fn allowed_fallback_models<I>(mut self, models: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Model>,
+    {
+        self.allowed_fallback_models =
+            Some(models.into_iter().map(Into::into).collect());
+        self
+    }
+
     /// Whether this *offered* model (as returned by
     /// [`Client::models`](crate::Client::models)) meets a `requested` spec:
     /// same [`id`](Self::id) and [`kind`](Self::kind), token ceilings at least
     /// as high, and [`Capabilities::satisfies`] for the rest.
     /// The rest ([`display_name`](Self::display_name), [`line`](Self::line),
-    /// [`lifecycle`](Self::lifecycle) and the dates) is ignored.
+    /// [`lifecycle`](Self::lifecycle), the dates and the fallbacks) is
+    /// ignored.
     ///
     /// A `requested` token ceiling of `0` means "no requirement"; an *offered*
     /// `0` (e.g. an older response that omitted the field) meets only a `0`
@@ -277,13 +393,31 @@ pub enum Lifecycle {
     /// retirement: see [`ModelInfo::retires_at`].
     Deprecated,
     /// Gone: requests that name it fail. [`Client::models`] does not list
-    /// these.
+    /// these; a [`Query`] for this stage does.
     ///
     /// [`Client::models`]: crate::Client::models
     Retired,
     /// A stage this crate doesn't know, by its wire name.
     #[serde(untagged)]
     Custom(Cow<'static, str>),
+}
+
+impl Lifecycle {
+    /// The wire name, e.g. `"active"`.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Active => "active",
+            Self::Deprecated => "deprecated",
+            Self::Retired => "retired",
+            Self::Custom(name) => name,
+        }
+    }
+}
+
+impl std::fmt::Display for Lifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// Whether a single model [`Capability`] is supported — the leaf node of the
@@ -355,8 +489,8 @@ impl Capability {
 /// Whether `offered` meets every entry `requested` marks supported: each such
 /// key must be present and supported in `offered`. Keys the requester didn't
 /// ask for impose nothing. The leaf rule behind the map-bearing capabilities
-/// ([`ContextManagement`], [`EffortSupport`], [`ServerToolSupport`],
-/// [`ThinkingSupport`]).
+/// ([`CompactionSupport`], [`ContextManagement`], [`EffortSupport`],
+/// [`ServerToolSupport`], [`ThinkingSupport`]).
 fn map_satisfies<K: Ord>(
     offered: &BTreeMap<K, Capability>,
     requested: &BTreeMap<K, Capability>,
@@ -376,8 +510,9 @@ fn map_satisfies<K: Ord>(
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Capabilities {
-    /// [Async tools] support: the wait tool, a running tool result, and
-    /// later results for the same call.
+    /// [Async tools] support: the [`Wait`](crate::tool::Wait) tool, a
+    /// [running](crate::tool::Result::running) tool result, and later results
+    /// for the same call.
     ///
     /// [Async tools]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools>
     #[serde(default)]
@@ -395,6 +530,14 @@ pub struct Capabilities {
     /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     #[serde(default)]
     pub code_execution: Capability,
+    /// Support for [compaction] on request, and its types. `None` when
+    /// unstated, as it is unless the client sends [`Beta::CompactOnDemand`].
+    ///
+    /// [compaction]: crate::Prompt::compaction
+    /// [`Beta::CompactOnDemand`]: crate::Beta::CompactOnDemand
+    // As `ModelInfo::allowed_fallback_models`: the flag is undocumented here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionSupport>,
     /// Context-management (context editing) support and its strategies.
     #[serde(default)]
     pub context_management: ContextManagement,
@@ -428,6 +571,12 @@ impl Capabilities {
             && self.batch.satisfies(&requested.batch)
             && self.citations.satisfies(&requested.citations)
             && self.code_execution.satisfies(&requested.code_execution)
+            && requested.compaction.as_ref().is_none_or(|requested| {
+                self.compaction
+                    .as_ref()
+                    .unwrap_or(&CompactionSupport::default())
+                    .satisfies(requested)
+            })
             && self
                 .context_management
                 .satisfies(&requested.context_management)
@@ -439,6 +588,32 @@ impl Capabilities {
                 .structured_outputs
                 .satisfies(&requested.structured_outputs)
             && self.thinking.satisfies(&requested.thinking)
+    }
+}
+
+/// Compaction support — the `compaction` capability.
+///
+/// The API reports a flag per type of compaction (`summarize`), kept as an
+/// untyped map so new types don't break parsing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct CompactionSupport {
+    /// Whether compaction is supported at all.
+    #[serde(default)]
+    pub supported: bool,
+    /// Supported types, keyed by their API name.
+    #[serde(flatten)]
+    pub types: BTreeMap<String, Capability>,
+}
+
+impl CompactionSupport {
+    /// Whether this *offered* support meets `requested`: the top-level flag
+    /// follows `requested ⟹ self`, and every [type](Self::types) the
+    /// requester asked for must be offered (see `map_satisfies`).
+    pub fn satisfies(&self, requested: &CompactionSupport) -> bool {
+        (self.supported || !requested.supported)
+            && map_satisfies(&self.types, &requested.types)
     }
 }
 
@@ -653,9 +828,11 @@ impl<T> From<T> for Model
 where
     T: Into<Cow<'static, str>>,
 {
-    fn from(s: T) -> Self {
-        // Unwrap can't panic because we have a catch-all variant.
-        serde_json::from_str(&format!("\"{}\"", s.into())).unwrap()
+    fn from(name: T) -> Self {
+        let name = name.into();
+        let id: Result<Id, serde::de::value::Error> =
+            Id::deserialize(name.as_ref().into_deserializer());
+        id.map_or_else(|_| Model::Custom(name), Model::Anthropic)
     }
 }
 
@@ -1118,6 +1295,67 @@ mod tests {
         assert!(!sonnet55.thinking.types["disabled"].supported);
     }
 
+    /// Live (2026-12-23), with the flags `compact-2026-09-04` and
+    /// `server-side-fallback-2026-07-01`: each adds its field.
+    #[test]
+    fn captured_beta_models_round_trip() {
+        let models: Models = crate::utils::roundtrip(include_str!(
+            "../test/data/models/list_beta.response.json"
+        ));
+        let sonnet = &models[0];
+        assert_eq!(
+            sonnet.allowed_fallback_models.as_deref().unwrap(),
+            [Id::Sonnet5, Id::Sonnet55]
+        );
+        let compaction = sonnet.capabilities.compaction.as_ref().unwrap();
+        assert!(compaction.supported);
+        assert!(compaction.types["summarize"].supported);
+    }
+
+    #[test]
+    fn unstated_compaction_meets_only_a_request_without_it() {
+        let unstated = Capabilities::default();
+        let wants = Capabilities {
+            compaction: Some(CompactionSupport {
+                supported: true,
+                types: [("summarize".into(), true.into())].into(),
+            }),
+            ..Default::default()
+        };
+        assert!(!unstated.satisfies(&wants));
+        assert!(wants.satisfies(&wants) && wants.satisfies(&unstated));
+        let unsupported = Capabilities {
+            compaction: Some(CompactionSupport::default()),
+            ..Default::default()
+        };
+        assert!(unstated.satisfies(&unsupported));
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_query_is_a_query_string() {
+        let ask = |query: Query| {
+            let mut url = reqwest::Url::parse("https://x.example/m").unwrap();
+            query.append_to(&mut url);
+            url.query().map(str::to_owned)
+        };
+        assert_eq!(ask(Query::default()), None);
+        assert_eq!(
+            ask(page::Query::default().limit(5).into()),
+            Some("limit=5".into())
+        );
+        // Escaped brackets, as captured.
+        assert_eq!(
+            ask(Query::default()
+                .lifecycle(Lifecycle::Retired)
+                .lifecycle(Lifecycle::Active)
+                .limit(2)),
+            Some(
+                "limit=2&lifecycle%5B%5D=retired&lifecycle%5B%5D=active".into()
+            )
+        );
+    }
+
     /// Live (2026-12-23): `GET /v1/models/claude-haiku-4-5`, an alias,
     /// answers with the dated id.
     #[test]
@@ -1164,6 +1402,14 @@ mod tests {
         assert_eq!(opus, Line::Opus);
         let stage: Lifecycle = crate::utils::roundtrip(r#""preview""#);
         assert_eq!(stage, Lifecycle::Custom("preview".into()));
+        for stage in [
+            Lifecycle::Active,
+            Lifecycle::Deprecated,
+            Lifecycle::Retired,
+            stage,
+        ] {
+            assert_eq!(serde_json::to_value(&stage).unwrap(), stage.name());
+        }
         for line in [
             Line::Haiku,
             Line::Sonnet,
@@ -1373,6 +1619,14 @@ mod tests {
             );
             // The wire string parses back to the known variant (not Custom).
             assert_eq!(Model::from(wire), anthropic, "from({wire:?})");
+        }
+    }
+
+    /// Any string at all is a model's name, and is kept as it is.
+    #[test]
+    fn a_name_json_would_escape_is_kept() {
+        for name in ["", "a\"b", r"a\b", r"a\n", "a\nb\0", "llama3:8b"] {
+            assert_eq!(Model::from(name), Model::Custom(name.into()));
         }
     }
 

@@ -8,7 +8,10 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::response;
+use crate::{
+    response,
+    skills::{SkillId, SkillInfo, SkillVersionId},
+};
 
 /// The [code execution] container for a request, set with
 /// [`Prompt::container`]: an [`id`](Self::id) to reuse one, [`Skill`]s to
@@ -90,6 +93,19 @@ impl From<Skill> for Container {
     }
 }
 
+/// A new container with one uploaded skill loaded, at its most recent version.
+impl From<&SkillInfo> for Container {
+    fn from(skill: &SkillInfo) -> Self {
+        Skill::from(skill).into()
+    }
+}
+
+impl From<SkillInfo> for Container {
+    fn from(skill: SkillInfo) -> Self {
+        Self::from(&skill)
+    }
+}
+
 /// Reuse an earlier turn's container, with the same skills at the versions
 /// it resolved.
 impl From<&response::Container> for Container {
@@ -157,10 +173,10 @@ pub struct Skill {
     /// [`Anthropic`](SkillSource::Anthropic)'s, `skill_…` for a
     /// [`Custom`](SkillSource::Custom) one.
     #[serde(rename = "skill_id")]
-    pub id: Cow<'static, str>,
+    pub id: SkillId,
     /// The version to load. `None` is the most recent, like `latest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<Cow<'static, str>>,
+    pub version: Option<SkillVersionId>,
 }
 
 impl Skill {
@@ -168,7 +184,7 @@ impl Skill {
     /// `xlsx`.
     ///
     /// [pre-built skills]: <https://platform.claude.com/docs/en/agents-and-tools/agent-skills/overview>
-    pub fn anthropic(id: impl Into<Cow<'static, str>>) -> Self {
+    pub fn anthropic(id: impl Into<SkillId>) -> Self {
         Self {
             source: SkillSource::Anthropic,
             id: id.into(),
@@ -176,22 +192,45 @@ impl Skill {
         }
     }
 
-    /// A skill uploaded to your workspace, by its `skill_…` id.
-    pub fn custom(id: impl Into<Cow<'static, str>>) -> Self {
+    /// A skill uploaded to your workspace (see [`crate::skills`]), by its
+    /// `skill_…` id or the [`SkillInfo`] that has it.
+    pub fn custom(id: impl Into<SkillId>) -> Self {
         Self {
             source: SkillSource::Custom,
             ..Self::anthropic(id)
         }
     }
 
-    /// Pin the [`version`](Self#structfield.version), e.g. `20251013`.
-    pub fn version(mut self, version: impl Into<Cow<'static, str>>) -> Self {
+    /// Pin the [`version`](Self#structfield.version), so that a new upload
+    /// doesn't change what a request loads: a [`SkillVersionId`], or the
+    /// [`SkillVersion`](crate::skills::SkillVersion) that has it. One of
+    /// Anthropic's takes only a date, like `20251013`.
+    pub fn version(mut self, version: impl Into<SkillVersionId>) -> Self {
         self.version = Some(version.into());
         self
     }
 }
 
-/// Who provides a [`Skill`].
+/// The skill as [`Client::create_skill`](crate::Client) and its siblings
+/// describe it, at its most recent version.
+impl From<&SkillInfo> for Skill {
+    fn from(skill: &SkillInfo) -> Self {
+        Self {
+            source: skill.source.clone(),
+            id: skill.id.clone(),
+            version: None,
+        }
+    }
+}
+
+impl From<SkillInfo> for Skill {
+    fn from(skill: SkillInfo) -> Self {
+        Self::from(&skill)
+    }
+}
+
+/// Who provides a [`Skill`]. A request loads an [`Anthropic`](Self::Anthropic)
+/// or a [`Custom`](Self::Custom) one, and the API refuses the others.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -201,9 +240,26 @@ pub enum SkillSource {
     Anthropic,
     /// Uploaded to your workspace.
     Custom,
+    /// A sample published by Anthropic.
+    AnthropicExample,
+    /// From an installed plugin.
+    Plugin,
     /// A source this crate doesn't know, kept so it round-trips.
     #[serde(untagged)]
     Other(Cow<'static, str>),
+}
+
+impl SkillSource {
+    /// The source as it is on the wire.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Custom => "custom",
+            Self::AnthropicExample => "anthropic_example",
+            Self::Plugin => "plugin",
+            Self::Other(name) => name,
+        }
+    }
 }
 
 #[cfg(test)]

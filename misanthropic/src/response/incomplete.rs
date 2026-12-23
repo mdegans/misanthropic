@@ -72,6 +72,20 @@ pub enum IncompleteBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<Caller>,
     },
+    /// Part of a [`Block::McpToolUse`]. From the reference; not yet captured.
+    #[serde(rename = "incomplete_mcp_tool_use")]
+    #[non_exhaustive]
+    McpToolUse {
+        /// The call's id.
+        #[serde(rename = "tool_use_id")]
+        id: Cow<'static, str>,
+        /// The tool's name, as its server lists it.
+        name: Cow<'static, str>,
+        /// The [`McpServer::name`](crate::tool::McpServer::name) called.
+        server_name: Cow<'static, str>,
+        /// The input so far: it can be empty or invalid JSON.
+        partial_json: Cow<'static, str>,
+    },
     /// A kind this crate doesn't know, kept so it round-trips.
     #[serde(untagged)]
     Other(serde_json::Value),
@@ -123,6 +137,22 @@ impl IncompleteBlock {
             caller: None,
         }
     }
+
+    /// An [`McpToolUse`](Self::McpToolUse) of a tool of the server
+    /// `server_name`.
+    pub fn mcp_tool_use(
+        id: impl Into<Cow<'static, str>>,
+        name: impl Into<Cow<'static, str>>,
+        server_name: impl Into<Cow<'static, str>>,
+        partial_json: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::McpToolUse {
+            id: id.into(),
+            name: name.into(),
+            server_name: server_name.into(),
+            partial_json: partial_json.into(),
+        }
+    }
 }
 
 impl IncompleteBlock {
@@ -138,7 +168,7 @@ impl IncompleteBlock {
             Block::ToolUse { call } => Self::ToolUse {
                 id: call.id,
                 name: call.name,
-                toolset_name: None,
+                toolset_name: call.toolset_name,
                 partial_json: partial_json.into(),
                 caller: call.caller,
             },
@@ -147,6 +177,12 @@ impl IncompleteBlock {
                 name: call.name,
                 partial_json: partial_json.into(),
                 caller: call.caller,
+            },
+            Block::McpToolUse { call, server_name } => Self::McpToolUse {
+                id: call.id,
+                name: call.name,
+                server_name,
+                partial_json: partial_json.into(),
             },
             _ => return None,
         })

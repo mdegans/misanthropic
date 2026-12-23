@@ -5,14 +5,15 @@
 //! itself; this guards everything between it and the caller.
 #![cfg(all(feature = "client", feature = "batch"))]
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use misanthropic::{
-    Beta, CachedPrompt, Client, Prompt, Transport,
+    Beta, CachedPrompt, Client, Key, Prompt, Transport,
     batch::{Batch, BatchResult, Id, Meta, Pending, Stats, Status},
     client::{AnthropicError, Error},
     files::{self, Upload},
-    page::Query,
-    prompt::message::Role,
+    page::{Query, TokenQuery},
+    prompt::{SkillSource, message::Role},
+    skills::{self, Files},
     stream::FilterExt,
 };
 use serde_json::{Value, json};
@@ -143,6 +144,144 @@ async fn no_beta_header_without_a_flag() {
 
     let requests = server.received_requests().await.unwrap();
     assert!(!requests[0].headers.contains_key("anthropic-beta"));
+}
+
+/// `template` with the headers captured from the API (2026-12-23).
+fn with_headers(template: ResponseTemplate) -> ResponseTemplate {
+    include_str!("../test/data/headers/message.headers")
+        .lines()
+        .map(|line| line.split_once(": ").unwrap())
+        .fold(template, |t, (name, value)| t.insert_header(name, value))
+}
+
+/// The headers of a response are on the message, and only there: it equals,
+/// and serializes as, the same message without them.
+#[tokio::test]
+async fn a_message_has_the_meta_of_its_response() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(with_headers(
+            ResponseTemplate::new(200).set_body_string(MESSAGE),
+        ))
+        .mount(&server)
+        .await;
+
+    // Through `Transport`, as `Chat` sees it.
+    let message = Transport::send(&client, &prompt()).await.unwrap();
+
+    let meta = message.meta();
+    assert_eq!(
+        meta.request_id.as_deref(),
+        Some("req_011CZkZCu8hGbp5mYRQgUmz9")
+    );
+    assert_eq!(meta.rate_limits.requests.unwrap().remaining, 49);
+    let bare: misanthropic::response::Message =
+        serde_json::from_str(MESSAGE).unwrap();
+    assert_eq!(bare.meta(), &misanthropic::response::Meta::default());
+    assert_eq!(
+        serde_json::to_value(&message).unwrap(),
+        serde_json::to_value(&bare).unwrap()
+    );
+}
+
+/// A stream has them before its first event, and so does the message that
+/// is assembled from it.
+#[tokio::test]
+async fn a_stream_has_the_meta_of_its_response() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(with_headers(
+            ResponseTemplate::new(200).set_body_string(THINKING_SSE),
+        ))
+        .mount(&server)
+        .await;
+
+    let stream = client.stream(prompt()).await.unwrap();
+    let meta = stream.meta().clone();
+    assert_eq!(meta.rate_limits.output_tokens.unwrap().limit, 10_000);
+
+    let events: Vec<_> = stream.with_message().try_collect().await.unwrap();
+    let message = events
+        .into_iter()
+        .find_map(|event| match event {
+            misanthropic::stream::Event::Message { message } => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(message.meta(), &meta);
+}
+
+/// An access token goes in `Authorization` and never in `x-api-key`; an API
+/// key the other way about, before and after the client's key is swapped.
+#[tokio::test]
+async fn a_bearer_token_has_its_own_header() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(MESSAGE))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    client.message(prompt()).await.unwrap();
+    let mut client = client;
+    client.key = Key::bearer("sk-ant-oat01-fake".into()).unwrap().into();
+    client.message(prompt()).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].headers["x-api-key"], key());
+    assert!(!requests[0].headers.contains_key("authorization"));
+    assert_eq!(
+        requests[1].headers["authorization"],
+        "Bearer sk-ant-oat01-fake"
+    );
+    assert!(!requests[1].headers.contains_key("x-api-key"));
+}
+
+/// Both ids ride every request, a clone for one customer leaves the client
+/// it came from alone, and neither is sent unasked.
+#[tokio::test]
+async fn workspace_and_user_profile_headers() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(MESSAGE))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    client.message(prompt()).await.unwrap();
+    let client = client.workspace_id("wrkspc_1");
+    let customer = client.clone().user_profile_id("uprof_1");
+    customer.message(prompt()).await.unwrap();
+    client.message(prompt()).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let sent = |name: &str| -> Vec<Option<&str>> {
+        requests
+            .iter()
+            .map(|r| r.headers.get(name).map(|v| v.to_str().unwrap()))
+            .collect()
+    };
+    assert_eq!(
+        sent("anthropic-workspace-id"),
+        [None, Some("wrkspc_1"), Some("wrkspc_1")]
+    );
+    assert_eq!(
+        sent("anthropic-user-profile-id"),
+        [None, Some("uprof_1"), None]
+    );
+}
+
+/// An id that no header can hold (read from a file with its newline, say)
+/// is an error, not a panic, and nothing is sent.
+#[tokio::test]
+async fn an_id_that_is_not_a_header_value_is_an_error() {
+    let (server, client) = setup().await;
+    let client = client.workspace_id("wrkspc_1\n");
+    assert!(matches!(
+        client.message(prompt()).await.unwrap_err(),
+        Error::HTTP(e) if e.is_builder()
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -338,6 +477,90 @@ async fn models_lists_and_maps_errors() {
     ));
 }
 
+/// `models` follows `has_more`, and gives one whole list. The first page is
+/// as captured (`limit=2`).
+#[tokio::test]
+async fn models_collects_every_page() {
+    let (server, client) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(query_param("limit", "1000"))
+        .and(query_param("after_id", "claude-opus-5-6"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "type": "model",
+                "id": "claude-haiku-4-5",
+                "display_name": "Claude Haiku 4.5",
+                "created_at": "2025-10-01T00:00:00Z"
+            }],
+            "has_more": false,
+            "first_id": "claude-haiku-4-5",
+            "last_id": "claude-haiku-4-5"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(query_param("limit", "1000"))
+        .and(query_param_is_missing("after_id"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(include_str!(
+            "../test/data/models/list_beta.response.json"
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let models = client.models().await.unwrap();
+
+    let ids: Vec<_> = models.iter().map(|info| info.id.name()).collect();
+    assert_eq!(
+        ids,
+        ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-4-5"]
+    );
+    assert!(!models.has_more);
+    assert_eq!(models.first_id.as_deref(), Some("claude-sonnet-5-6"));
+    assert_eq!(models.last_id.as_deref(), Some("claude-haiku-4-5"));
+}
+
+/// The filter goes along to the next page, with the limit. (The account the
+/// fixtures came from has no retired model: the list was empty, and left out
+/// both ids.)
+#[tokio::test]
+async fn models_page_filters_by_lifecycle() {
+    use misanthropic::model::{self, Lifecycle};
+
+    let (server, client) = setup().await;
+    Mock::given(query_param("lifecycle[]", "retired"))
+        .and(query_param("limit", "2"))
+        .and(query_param("after_id", "claude-opus-5-6"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"data":[],"has_more":false}"#),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(query_param("lifecycle[]", "retired"))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("after_id"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(include_str!(
+            "../test/data/models/list_beta.response.json"
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let query = model::Query::default()
+        .lifecycle(Lifecycle::Retired)
+        .limit(2);
+    let first = client.models_page(query.clone()).await.unwrap();
+    let query = query.next(&first).unwrap();
+    let last = client.models_page(query.clone()).await.unwrap();
+    assert!(last.is_empty());
+    assert_eq!(query.next(&last), None);
+}
+
 #[tokio::test]
 async fn transport_send_is_a_message() {
     let (server, client) = setup().await;
@@ -435,6 +658,27 @@ async fn count_tokens_strips_generation_fields() {
     ] {
         assert!(!body.contains_key(field), "{field} reached count_tokens");
     }
+}
+
+/// Captured live 2026-12-23, with a context edit in the request: the count
+/// from before it is kept, and the response's headers with it.
+#[tokio::test]
+async fn count_tokens_keeps_the_original_count_and_the_meta() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("request-id", "req_1")
+                .set_body_string(include_str!(
+                    "../test/data/count_tokens/context_management.response.json"
+                )),
+        )
+        .mount(&server)
+        .await;
+
+    let count = client.count_tokens(prompt()).await.unwrap();
+    assert_eq!(count.context_management.unwrap().original_input_tokens, 8);
+    assert_eq!(count.meta().request_id.as_deref(), Some("req_1"));
 }
 
 #[tokio::test]
@@ -1064,10 +1308,10 @@ fn newer_payloads_have_constructors() {
     let back: Message =
         serde_json::from_value(serde_json::to_value(&message).unwrap())
             .unwrap();
-    assert_eq!(
+    assert!(matches!(
         back.stop_details.unwrap().kind,
-        message.stop_details.unwrap().kind
-    );
+        Some(StopReason::MaxTokens)
+    ));
 
     let types = [
         Event::content_block_delta(0, Delta::compaction("So far.")),
@@ -1263,10 +1507,39 @@ async fn one_file_is_found_downloaded_and_deleted() {
     assert!(message.contains("not downloadable"), "{message}");
     assert_eq!(client.delete_file(&file).await.unwrap().id, file.id);
 
-    // An id is one path segment, whatever is in it.
+    // An id that is sent is one path segment, slashes and all.
     client.file("../models").await.unwrap_err();
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.last().unwrap().url.path(), "/v1/files/..%2Fmodels");
+}
+
+/// The endpoint takes no `thread`. A new one's request is whole, and counted;
+/// a continuation's is not, and refused.
+#[tokio::test]
+async fn a_thread_is_counted_whole_or_not_at_all() {
+    let (server, client) = setup().await;
+    Mock::given(path("/v1/messages/count_tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(include_str!(
+            "../test/data/count_tokens/plain.response.json"
+        )))
+        .mount(&server)
+        .await;
+    let conversation = prompt()
+        .add_message((Role::Assistant, "Hi."))
+        .unwrap()
+        .add_message((Role::User, "Bye."))
+        .unwrap();
+    let count = client.count_tokens(conversation.on_thread(None)).await;
+    assert_eq!(count.unwrap(), 8);
+    let body = sent(&server, 0).await;
+    assert_eq!(body.get("thread"), None);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+
+    let continued = conversation.on_thread(Some("msg_1".into()));
+    let error = client.count_tokens(continued).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(error.to_string().contains("full conversation"), "{error}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1319,4 +1592,513 @@ async fn a_lost_thread_is_replayed_in_full() {
     assert_eq!(replayed["messages"].as_array().unwrap().len(), 3);
     assert_eq!(replayed["thread"], json!({ "type": "create" }));
     assert!(replayed.get("system").is_some());
+}
+
+const SKILL: &str = include_str!("../test/data/skills/created.json");
+const SKILL_ID: &str = "skill_016zdDusPD2XdFTfADxB7uW6";
+const SKILL_VERSION: &str = include_str!("../test/data/skills/version.json");
+const SKILL_VERSION_ID: &str = "skver_013bu3PJT2ZTDP4p7WJ3LwBd";
+
+/// Both uploads: every file a `files[]` part named by its path, and the label
+/// on a new skill only.
+#[tokio::test]
+async fn skill_uploads_send_forms() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/skills"))
+        .and(header("x-api-key", key().as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SKILL))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/skills/{SKILL_ID}/versions")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SKILL_VERSION))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let files = Files::from([("SKILL.md", "Florp."), ("lib/a.py", "pass")]);
+    let upload = files.clone().display_name("Zorblax greeting");
+    let skill = client.create_skill(upload).await.unwrap();
+    assert_eq!(skill.id.as_str(), SKILL_ID);
+    let version = client.create_skill_version(&skill, files).await.unwrap();
+    assert_eq!(version.id.as_str(), SKILL_VERSION_ID);
+
+    let requests = server.received_requests().await.unwrap();
+    for request in &requests {
+        let types: Vec<_> =
+            request.headers.get_all("content-type").iter().collect();
+        assert_eq!(types.len(), 1, "{types:?}");
+        let sent = types[0].to_str().unwrap();
+        assert!(sent.starts_with("multipart/form-data; boundary="), "{sent}");
+        let form = String::from_utf8(request.body.clone()).unwrap();
+        for part in [
+            "name=\"files[]\"; filename=\"SKILL.md\"\r\n\r\nFlorp.",
+            "name=\"files[]\"; filename=\"lib/a.py\"\r\n\r\npass",
+        ] {
+            assert!(form.contains(part), "no {part:?} in {form}");
+        }
+    }
+    let label = "name=\"display_name\"\r\n\r\nZorblax greeting";
+    let has_label =
+        |n: usize| String::from_utf8_lossy(&requests[n].body).contains(label);
+    assert!(has_label(0) && !has_label(1));
+}
+
+/// Under their directory, as the API documents, one added later included.
+#[tokio::test]
+async fn skill_files_go_up_under_their_directory() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SKILL))
+        .mount(&server)
+        .await;
+
+    let files = Files::from(("SKILL.md", "Florp."))
+        .directory("greeting")
+        .file(".env.example", "KEY=");
+    client.create_skill(files).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let form = String::from_utf8(requests[0].body.clone()).unwrap();
+    for name in ["greeting/SKILL.md", "greeting/.env.example"] {
+        let part = format!("name=\"files[]\"; filename=\"{name}\"");
+        assert!(form.contains(&part), "no {part:?} in {form}");
+    }
+}
+
+/// The filter goes on every page, not only the first.
+#[tokio::test]
+async fn skills_from_walks_every_page_of_a_source() {
+    let (server, client) = setup().await;
+    let page = |next: Option<&str>| {
+        json!({
+            "data": [serde_json::from_str::<Value>(SKILL).unwrap()],
+            "next_page": next,
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/v1/skills"))
+        .and(query_param("page", "page_2"))
+        .and(query_param("limit", "100"))
+        .and(query_param("source", "custom"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page(None)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/skills"))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(page(Some("page_2"))),
+        )
+        .mount(&server)
+        .await;
+
+    let custom = client.skills_from(SkillSource::Custom);
+    assert_eq!(custom.try_collect::<Vec<_>>().await.unwrap().len(), 2);
+
+    // By hand too, limit included.
+    let query = skills::Query::default()
+        .source(SkillSource::Custom)
+        .limit(5);
+    let first = client.skills_page(query.clone()).await.unwrap();
+    let next = query.next(&first).unwrap();
+    assert_eq!(next, query.clone().page("page_2"));
+    let last = skills::Page::default();
+    assert_eq!(query.next(&last), None);
+
+    client.skills_page(skills::Query::default()).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.last().unwrap().url.query(), None);
+}
+
+#[tokio::test]
+async fn skill_versions_are_listed_found_downloaded_and_deleted() {
+    let (server, client) = setup().await;
+    let versions = format!("/v1/skills/{SKILL_ID}/versions");
+    let version = format!("{versions}/{SKILL_VERSION_ID}");
+    let get = |url: String, body: &'static str| {
+        Mock::given(method("GET"))
+            .and(path(url))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+    };
+    get(format!("/v1/skills/{SKILL_ID}"), SKILL).await;
+    get(
+        versions.clone(),
+        include_str!("../test/data/skills/versions.json"),
+    )
+    .await;
+    get(format!("{versions}/latest"), SKILL_VERSION).await;
+    get(format!("{version}/content"), "PK").await;
+    let delete = |url: String, body: ResponseTemplate| {
+        Mock::given(method("DELETE"))
+            .and(path(url))
+            .respond_with(body)
+            .up_to_n_times(1)
+            .mount(&server)
+    };
+    delete(
+        version.clone(),
+        ResponseTemplate::new(200).set_body_string(include_str!(
+            "../test/data/skills/version_deleted.json"
+        )),
+    )
+    .await;
+    delete(
+        version,
+        ResponseTemplate::new(400).set_body_string(include_str!(
+            "../test/data/skills/only_version.error.json"
+        )),
+    )
+    .await;
+    delete(
+        format!("/v1/skills/{SKILL_ID}"),
+        ResponseTemplate::new(200)
+            .set_body_string(include_str!("../test/data/skills/deleted.json")),
+    )
+    .await;
+
+    let skill = client.skill(SKILL_ID).await.unwrap();
+    let query = TokenQuery::default().limit(1);
+    let page = client.skill_versions_page(&skill, query).await.unwrap();
+    assert_eq!(page.next().unwrap().page, page.next_page);
+
+    let latest = client.skill_version(&skill, "latest").await.unwrap();
+    let zip = client
+        .download_skill_version(&skill, &latest)
+        .await
+        .unwrap();
+    assert_eq!(zip, b"PK");
+    let gone = client.delete_skill_version(&skill, &latest).await.unwrap();
+    assert_eq!(gone.id, latest.id);
+    let Error::Anthropic(AnthropicError::InvalidRequest { message, .. }) =
+        client
+            .delete_skill_version(&skill, &latest)
+            .await
+            .unwrap_err()
+    else {
+        panic!("expected the API's refusal");
+    };
+    assert!(message.contains("only version"), "{message}");
+    assert_eq!(client.delete_skill(&skill).await.unwrap().id, skill.id);
+
+    // An id that is sent is one path segment, slashes and all.
+    client.skill("../models").await.unwrap_err();
+    let requests = server.received_requests().await.unwrap();
+    let last = requests.last().unwrap().url.path();
+    assert_eq!(last, "/v1/skills/..%2Fmodels");
+}
+
+/// A list whose next page is the one just asked for ends its stream with an
+/// error, after its items, instead of fetching that page forever.
+#[tokio::test]
+async fn a_stuck_list_ends_its_stream_with_an_error() {
+    let page = |item: &str| {
+        let item: Value = serde_json::from_str(item).unwrap();
+        json!({
+            "data": [item], "next_page": "same",
+            "has_more": true, "first_id": "same", "last_id": "same",
+        })
+    };
+    let batch = batch_meta("in_progress", None).to_string();
+    for (url, item) in [
+        ("/v1/files", FILE),
+        ("/v1/skills", SKILL),
+        ("/v1/skills/skill_1/versions", SKILL_VERSION),
+        ("/v1/messages/batches", batch.as_str()),
+    ] {
+        let (server, client) = setup().await;
+        Mock::given(method("GET"))
+            .and(path(url))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(item)))
+            // The first page, and the one it names, once.
+            .expect(2)
+            .mount(&server)
+            .await;
+        // Bounded, or a stream that never ends would hang the test.
+        macro_rules! outcomes {
+            ($stream:expr) => {
+                $stream.map(|item| item.map(drop)).take(5).collect().await
+            };
+        }
+        let outcomes: Vec<Result<(), Error>> = match url {
+            "/v1/files" => outcomes!(client.files()),
+            "/v1/skills" => outcomes!(client.skills()),
+            "/v1/messages/batches" => outcomes!(client.batches()),
+            _ => outcomes!(client.skill_versions("skill_1")),
+        };
+        assert!(
+            matches!(
+                &outcomes[..],
+                [Ok(()), Ok(()), Err(Error::UnexpectedResponse { .. })]
+            ),
+            "{url}: {outcomes:?}"
+        );
+    }
+}
+
+/// A custom endpoint's own `limit` (the old `MODELS_URL` had one) is replaced,
+/// not repeated; what is not ours is kept.
+#[tokio::test]
+async fn a_query_replaces_the_endpoints_own() {
+    use misanthropic::model::{self, Lifecycle};
+
+    let (server, mut client) = setup().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [], "has_more": false,
+        })))
+        .mount(&server)
+        .await;
+    let sent = async |client: &Client, query: model::Query| {
+        client.models_page(query).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        requests.last().unwrap().url.query().unwrap().to_owned()
+    };
+    let url = |query| {
+        let mut url = url::Url::clone(&client.models_url);
+        url.set_query(Some(query));
+        std::sync::Arc::new(url)
+    };
+    let own = url("team=a%26b&limit=1000&before_id=m&lifecycle[]=active");
+    client.models_url = own;
+
+    let query = model::Query::default();
+    // Nothing asked for: the endpoint's stand.
+    let untouched = "team=a%26b&limit=1000&before_id=m&lifecycle[]=active";
+    assert_eq!(sent(&client, query.clone()).await, untouched);
+    let query = query.limit(5).after("n").lifecycle(Lifecycle::Retired);
+    assert_eq!(
+        sent(&client, query).await,
+        "team=a%26b&limit=5&after_id=n&lifecycle%5B%5D=retired"
+    );
+}
+
+/// An empty id would name no one, and the request would go on as if none had
+/// been asked for.
+#[tokio::test]
+async fn an_empty_workspace_or_profile_is_refused() {
+    let (server, client) = setup().await;
+    for client in [
+        client.clone().workspace_id(""),
+        client.clone().user_profile_id(""),
+        client.clone().workspace_id("a\nb"),
+    ] {
+        let error = client.message(prompt()).await.unwrap_err();
+        assert!(error.to_string().contains("header value"), "{error}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// The MCP and advisor blocks can be made for a mock, outside the crate where
+/// their variants are `#[non_exhaustive]`.
+#[test]
+fn mcp_and_advisor_blocks_have_constructors() {
+    use misanthropic::{
+        prompt::message::{AdvisorToolResultContent, Block, Content},
+        response::IncompleteBlock,
+        stream::Event,
+        tool::{McpTool, McpToolListing, Use},
+    };
+
+    let call = || Use::new("search", json!({ "q": "x" })).with_id("mcptoolu_1");
+    let tools = [McpTool::new("search", json!({ "type": "object" }))];
+    let content = Content(vec![
+        McpToolListing::new("wiki", tools).into(),
+        Block::mcp_tool_use(call(), "wiki"),
+        Block::mcp_tool_result("mcptoolu_1", "Found.", false),
+        Block::advisor_tool_result(
+            "srvtoolu_1",
+            AdvisorToolResultContent::result("Close it first.", None),
+        ),
+    ]);
+    let wire = serde_json::to_value(&content).unwrap();
+    let kinds: Vec<_> = wire
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "mcp_tool_listing",
+            "mcp_tool_use",
+            "mcp_tool_result",
+            "advisor_tool_result"
+        ]
+    );
+    assert!(Event::mcp_tool_use(call(), "wiki").is_mcp_tool_use());
+    let part = IncompleteBlock::mcp_tool_use("mcptoolu_1", "a", "wiki", "{");
+    let part = serde_json::to_value(part).unwrap();
+    assert_eq!(part["type"], "incomplete_mcp_tool_use");
+}
+
+/// With nobody to read the log, a body is serialized once, to be sent.
+#[tokio::test]
+async fn a_body_is_not_copied_for_a_log_no_one_reads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Counted(AtomicUsize);
+
+    impl serde::Serialize for Counted {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            serializer.serialize_unit()
+        }
+    }
+
+    let (server, client) = setup().await;
+    let body = Counted::default();
+    client.post_raw(server.uri(), &body).await.unwrap();
+    assert_eq!(body.0.load(Ordering::Relaxed), 1);
+}
+
+/// `reqwest` would send `x-api-key` on to wherever a redirect points. Within
+/// one host it is followed, as for the slash the API's own 307 drops.
+#[tokio::test]
+async fn a_redirect_never_takes_the_key_to_another_host() {
+    let (server, client) = setup().await;
+    let client = client.workspace_id("wrkspc_1").user_profile_id("uprof_1");
+    let (elsewhere, _) = setup().await;
+    let redirect = |to: String| {
+        ResponseTemplate::new(307).insert_header("location", to.as_str())
+    };
+    Mock::given(path("/v1/messages/count_tokens"))
+        .respond_with(redirect(format!("{}/v1/messages", elsewhere.uri())))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/models"))
+        .respond_with(redirect(elsewhere.uri()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/messages"))
+        .respond_with(redirect("/v1/messages/".into()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/messages/"))
+        .and(header("x-api-key", key().as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(include_str!(
+            "../test/data/system_after_server_tool.response.json"
+        )))
+        .mount(&server)
+        .await;
+
+    for client in [
+        client.clone(),
+        Client {
+            key: Key::bearer("not-a-token".into()).unwrap().into(),
+            ..client.clone()
+        },
+    ] {
+        for error in [
+            client.count_tokens(prompt()).await.unwrap_err(),
+            client.models().await.unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::HTTP(_)), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("which is not followed"), "{message}");
+            assert!(message.contains(&elsewhere.uri()), "{message}");
+        }
+    }
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+
+    client.message(prompt()).await.unwrap();
+}
+
+/// Nor does `models`, which collects its list, go on forever, nor stop short
+/// in silence at a page that says there are more and not where.
+#[tokio::test]
+async fn a_list_that_cannot_go_on_is_an_error() {
+    let first: Value = serde_json::from_str(include_str!(
+        "../test/data/models/list_beta.response.json"
+    ))
+    .unwrap();
+    let page = |last_id: Option<&str>| {
+        let mut page = first.clone();
+        page["has_more"] = true.into();
+        page["last_id"] = last_id.into();
+        page
+    };
+    let empty = json!({ "data": [], "has_more": true });
+    for (pages, requests) in [
+        (vec![page(Some("m")), page(Some("m"))], 2),
+        (vec![page(Some("m")), empty.clone()], 2),
+        (vec![page(None)], 1),
+        (vec![empty], 1),
+    ] {
+        let (server, client) = setup().await;
+        for (n, page) in pages.iter().enumerate() {
+            let mock = Mock::given(method("GET")).and(path("/v1/models"));
+            let mock = match n {
+                0 => mock.and(query_param_is_missing("after_id")),
+                _ => mock.and(query_param("after_id", "m")),
+            };
+            mock.respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .mount(&server)
+                .await;
+        }
+        let error = client.models().await.unwrap_err();
+        assert!(matches!(error, Error::UnexpectedResponse { .. }), "{error}");
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), requests, "{pages:?}");
+    }
+}
+
+/// An id that `url` would drop or resolve, and so name another endpoint, is an
+/// error, and so is a file name that would break its header. Nothing is sent.
+#[tokio::test]
+async fn an_id_that_is_no_path_segment_is_refused_unsent() {
+    let (server, client) = setup().await;
+    let refused = |error: Error| {
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    };
+    for id in ["", ".", "..", ".\t.", "a\nb"] {
+        refused(client.skill(id).await.unwrap_err());
+        refused(client.delete_skill(id).await.unwrap_err());
+        let version = client.delete_skill_version(SKILL_ID, id).await;
+        refused(version.unwrap_err());
+        let version = client.skill_version(id, "latest").await;
+        refused(version.unwrap_err());
+        let content = client.download_skill_version(id, "latest").await;
+        refused(content.unwrap_err());
+        let version = client
+            .create_skill_version(id, ("SKILL.md", "Florp."))
+            .await;
+        refused(version.unwrap_err());
+        let versions = client.skill_versions(id).try_next().await;
+        refused(versions.unwrap_err());
+
+        refused(client.file(id).await.unwrap_err());
+        refused(client.download_file(id).await.unwrap_err());
+        refused(client.delete_file(id).await.unwrap_err());
+        refused(client.batch_meta(id).await.unwrap_err());
+        refused(client.batch_results(id).await.unwrap_err());
+        refused(client.batch_cancel(id).await.unwrap_err());
+        refused(client.batch_delete(id).await.unwrap_err());
+    }
+    for id in ["", ".", ".."] {
+        refused(client.model(id).await.unwrap_err());
+    }
+    for name in ["a\r\nb.md", "a\nb.md"] {
+        refused(client.create_skill((name, "x")).await.unwrap_err());
+        refused(client.upload_file((name, "x")).await.unwrap_err());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let error = client.skill("..").await.unwrap_err();
+    assert_eq!(error.to_string(), r#"".." is not a valid id"#);
+    assert_eq!(serde_json::to_value(&error).unwrap()["value"], "..");
+
+    // Already escaped, it is escaped again, not resolved.
+    client.skill("%2e%2e").await.unwrap_err();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].url.path(), "/v1/skills/%252e%252e");
 }

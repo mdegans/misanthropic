@@ -170,6 +170,20 @@ fn ptc() -> Reply {
     )))
 }
 
+/// A live turn that calls a web search and `get_time` at once: the search
+/// waits for the client call's result. No tool here serves `get_time`, so the
+/// box answers it with an error result.
+fn waiting() -> Reply {
+    captured(include_str!("../../test/data/waiting/mixed.response.json"))
+}
+
+/// The live answer to [`waiting`]'s result: the search's, then text.
+fn waited() -> Reply {
+    captured(include_str!(
+        "../../test/data/waiting/answered.response.json"
+    ))
+}
+
 /// [`ptc`]'s turn, stopped `pause_turn` instead: a paused turn carrying a
 /// client call.
 fn ptc_paused() -> Reply {
@@ -272,6 +286,20 @@ fn paused_on_result() -> Reply {
     mock::message(
         response::Message::builder(Model::default(), turn)
             .stop_reason(StopReason::PauseTurn)
+            .build(),
+    )
+}
+
+/// A turn of captured `blocks`, stopping for `reason`.
+fn mcp_turn(blocks: &[&str], reason: StopReason) -> Reply {
+    let mut turn = AssistantMessage::text("asking the wiki…");
+    for json in blocks {
+        turn.content
+            .push(serde_json::from_str::<Block>(json).unwrap());
+    }
+    mock::message(
+        response::Message::builder(Model::default(), turn)
+            .stop_reason(reason)
             .build(),
     )
 }
@@ -490,7 +518,7 @@ impl Hook {
             Hook::Push(roles) if first => {
                 let mailbox = slot.lock().unwrap();
                 let mailbox = mailbox.as_ref().expect("the box connected");
-                mailbox.send("job done", roles.to_vec()).unwrap();
+                mailbox.send("job done", roles.to_vec(), None).unwrap();
                 vec![turn.into()]
             }
             Hook::Verdict if first => vec![(Role::System, "verdict").into()],
@@ -1028,7 +1056,7 @@ fn rows() -> Vec<Row> {
             .roles("UAUA")
             .dispatched(["a"])
             .last("done")
-            .extra(|run| assert!(!result(run.turn(2), 0).is_error)),
+            .extra(|run| assert!(!result(run.turn(2), 0).is_error())),
         row("tool_use_parallel")
             .reply(calls(&["a", "b"]))
             .reply(mock::text("done"))
@@ -1054,7 +1082,7 @@ fn rows() -> Vec<Row> {
             .requests(2)
             .roles("UAUA")
             .dispatched(["a"])
-            .extra(|run| assert!(result(run.turn(2), 0).is_error)),
+            .extra(|run| assert!(result(run.turn(2), 0).is_error())),
         row("unknown_method")
             .reply(
                 mock::text("calling").call(
@@ -1065,7 +1093,7 @@ fn rows() -> Vec<Row> {
             .reply(mock::text("oops"))
             .requests(2)
             .roles("UAUA")
-            .extra(|run| assert!(result(run.turn(2), 0).is_error)),
+            .extra(|run| assert!(result(run.turn(2), 0).is_error())),
         // Refusals: a finished turn never runs client calls.
         row("refusal_with_call")
             .reply(calls(&["r"]).refusal("cyber", "no"))
@@ -1332,6 +1360,26 @@ fn rows() -> Vec<Row> {
                 assert_eq!(run.sent_roles(1), "UA", "the resume");
                 assert_settled(run.turn(1));
             }),
+        // An MCP call in flight is the API's to finish, and never dispatched.
+        row("mcp_pause_resume")
+            .reply(mcp_turn(
+                &[include_str!(
+                    "../../test/data/server_tools/mcp_tool_use.json"
+                )],
+                StopReason::PauseTurn,
+            ))
+            .reply(mcp_turn(
+                &[include_str!(
+                    "../../test/data/server_tools/mcp_tool_result.json"
+                )],
+                StopReason::EndTurn,
+            ))
+            .requests(2)
+            .roles("UA")
+            .extra(|run| {
+                assert_eq!(run.sent_roles(1), "UA", "the resume");
+                assert_settled(run.turn(1));
+            }),
         row("pause_at_budget_cap")
             .budget(0, HandBack)
             .reply(paused())
@@ -1377,6 +1425,58 @@ fn rows() -> Vec<Row> {
                 }
                 assert_settled(run.turn(5));
             }),
+        // A server call beside a client one waits for its result (captured):
+        // the result goes back, and nothing with it.
+        row("waiting_server_call")
+            .beats(["go", "next"])
+            .reply(waiting())
+            .reply(waited())
+            .reply(mock::text("ok"))
+            .requests(3)
+            .roles("UAUAUA")
+            .extra(|run| {
+                let (calls, results) = answered(run, 1);
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls, results);
+                assert_eq!(run.turn(2).content.len(), 1, "results alone");
+                assert_eq!(run.sent_roles(1), "UAU");
+            }),
+        row("waiting_server_call_out_of_budget")
+            .budget(0, HandBack)
+            .beats(["go", "next"])
+            .reply(waiting())
+            .reply(mock::text("ok"))
+            .requests(2)
+            .roles("UA"),
+        row("waiting_server_call_out_of_budget_later")
+            .budget(1, FinalWord)
+            .reply(calls(&["a"]))
+            .reply(waiting())
+            .requests(2)
+            .roles("UAU")
+            .dispatched(["a"]),
+        row("waiting_server_call_on_final_word")
+            .budget(1, FinalWord)
+            .reply(calls(&["a"]))
+            .reply(calls(&["b"]))
+            .reply(waiting())
+            .requests(3)
+            .roles("UAUAU")
+            .dispatched(["a"]),
+        row("waiting_server_call_survives_a_transport_error")
+            .resume()
+            .reply(waiting())
+            .status(529)
+            .reply(waited())
+            .stops([Kind::Transport])
+            .requests(3)
+            .roles("UAUA"),
+        row("waiting_server_call_then_a_discard")
+            .reply(waiting())
+            .reply(waited().stop_reason(StopReason::SchemaEnforcementFailed))
+            .stops([Kind::Discarded])
+            .requests(2)
+            .roles("U"),
         row("ptc_paused_turn_carrying_calls")
             .reply(ptc_paused())
             .reply(ptc_resumed())
@@ -1404,7 +1504,7 @@ fn rows() -> Vec<Row> {
             .dispatched(["a"])
             .extra(|run| {
                 let synthetic = result(run.turn(4), 0);
-                assert!(synthetic.is_error && synthetic.tool_use_id == "b");
+                assert!(synthetic.is_error() && synthetic.tool_use_id == "b");
             }),
         row("budget_hand_back_then_beat")
             .budget(1, HandBack)
@@ -1466,7 +1566,7 @@ fn rows() -> Vec<Row> {
                     Some(Choice::Any { .. })
                 )));
                 let synthetic = result(run.turn(6), 0);
-                assert!(synthetic.is_error && synthetic.tool_use_id == "c");
+                assert!(synthetic.is_error() && synthetic.tool_use_id == "c");
             }),
         row("final_word_refused")
             .budget(1, FinalWord)

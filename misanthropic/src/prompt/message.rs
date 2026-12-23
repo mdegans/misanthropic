@@ -9,6 +9,8 @@ use std::borrow::Cow;
 use base64::engine::{Engine as _, general_purpose};
 use serde::{Deserialize, Serialize};
 
+pub use super::browser_state::{BrowserChange, BrowserState, BrowserTab};
+
 use crate::{
     FileId,
     prompt::{Citation, Effort},
@@ -453,16 +455,15 @@ impl<R> RoleMessage<R> {
         }
     }
 
-    /// Whether any [`Content`] [`Block`] is a
-    /// [`ServerToolUse`](Block::ServerToolUse).
+    /// Whether any [`Content`] [`Block`] is a call the API runs (see
+    /// [`Block::server_side_use`]).
     fn has_server_tool_use(&self) -> bool {
-        self.content
-            .iter()
-            .any(|b| matches!(b, Block::ServerToolUse { .. }))
+        self.content.iter().any(|b| b.server_side_use().is_some())
     }
 
     /// Ids of this turn's in-flight [`ServerToolUse`](Block::ServerToolUse)
-    /// calls: answered by no server-tool result in the turn, and not waiting
+    /// and [`McpToolUse`](Block::McpToolUse) calls: answered by no
+    /// server-tool result in the turn, and not waiting
     /// on a client [`ToolUse`](Block::ToolUse) they made ([programmatic tool
     /// calling], by its [`caller`](crate::tool::Use::caller)). Non-empty on a
     /// paused turn — which only an assistant continuation may follow (see
@@ -492,10 +493,8 @@ impl<R> RoleMessage<R> {
             .collect();
         blocks
             .iter()
-            .filter_map(|block| match block {
-                Block::ServerToolUse { call } => Some(call.id.as_ref()),
-                _ => None,
-            })
+            .filter_map(Block::server_side_use)
+            .map(|call| call.id.as_ref())
             .filter(move |id| !settled.contains(id))
     }
 
@@ -594,7 +593,8 @@ impl Message {
     ///   exceptions on an [`Assistant`](Role::Assistant) tail — a
     ///   [`BadTransition`] otherwise:
     ///   - two adjacent `Assistant` turns when the first carries a
-    ///     [`ServerToolUse`](Block::ServerToolUse) block (a paused turn and its
+    ///     [`ServerToolUse`](Block::ServerToolUse) or
+    ///     [`McpToolUse`](Block::McpToolUse) block (a paused turn and its
     ///     continuation);
     ///   - `Assistant` → `System` when the first
     ///     [ends in a server-tool *result*](Self::ends_in_server_tool_result).
@@ -608,20 +608,28 @@ impl Message {
     ///     `system` is a 400; probed on `count_tokens`, 2026-12-23).
     /// - only an `Assistant` continuation may follow a turn with a server
     ///   tool [still in flight](Self::unfinished_server_tool_uses) — an
-    ///   [`UnfinishedServerToolUse`] otherwise. A `server_tool_use` left
-    ///   without its result 400s once any other turn follows (verified live);
-    ///   a programmatic call awaiting client results is not in flight. One
-    ///   that a model made before it [declined](Block::Fallback) counts too:
-    ///   take it out with [`Content::drop_declined`], unless the prompt is
+    ///   [`UnfinishedServerToolUse`] otherwise. A `server_tool_use` or
+    ///   `mcp_tool_use` left without its result 400s once any other turn
+    ///   follows, with one exception (both verified live): the model called
+    ///   client tools beside it, and `next` is their results and [nothing
+    ///   else]. The API then runs the [waiting] call, and the next assistant
+    ///   turn has its result
+    ///   ([`check_turn_order`](crate::Prompt::check_turn_order) sees to it).
+    ///   A programmatic call awaiting client results is not in flight. One that a model made before it
+    ///   [declined](Block::Fallback) counts too: take it out with
+    ///   [`Content::drop_declined`], unless the prompt is
     ///   [`resumable`](crate::Prompt::resumable), whose
     ///   [`check_turn_order`](crate::Prompt::check_turn_order) allows it.
     /// - every client [`ToolUse`](Block::ToolUse) in this turn is answered by
     ///   a matching leading [`ToolResult`](Block::ToolResult) in `next` — an
-    ///   [`UnansweredToolUse`] otherwise (#102).
+    ///   [`UnansweredToolUse`] otherwise (#102). A
+    ///   [`running`](tool::Result::running) one answers it.
     ///
     /// The within-message "results lead" rule is *not* pairwise and is checked
     /// per message by [`Prompt::check_turn_order`](crate::Prompt::check_turn_order).
     ///
+    /// [waiting]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#when-a-server-tool-is-still-waiting>
+    /// [nothing else]: Block::ToolResult
     /// [`TurnOrderError`]: crate::prompt::TurnOrderError
     /// [`BadTransition`]: crate::prompt::TurnOrderError::BadTransition
     /// [`UnansweredToolUse`]: crate::prompt::TurnOrderError::UnansweredToolUse
@@ -669,14 +677,14 @@ impl Message {
             });
         }
 
-        // An in-flight server tool admits only its continuation.
-        if next.role != Assistant {
-            let blocks = match resumable {
-                true => self.content.after_fallback(),
-                false => &self.content,
-            };
+        // An in-flight server tool admits only its continuation, or the
+        // results of the client calls made beside it.
+        let answers = next.role == User
+            && next.has_only_tool_results()
+            && self.client_tool_use_ids().next().is_some();
+        if next.role != Assistant && !answers {
             let unfinished: Vec<String> =
-                self.without_result(blocks).map(String::from).collect();
+                self.in_flight(resumable).map(String::from).collect();
             if !unfinished.is_empty() {
                 return Err(TurnOrderError::UnfinishedServerToolUse {
                     message: self.clone(),
@@ -704,6 +712,37 @@ impl Message {
         }
 
         Ok(())
+    }
+
+    /// [`Self::unfinished_server_tool_uses`], in a
+    /// [resumable](crate::Prompt::resumable) prompt or not: there the API
+    /// skips those of a model that declined.
+    pub(crate) fn in_flight(
+        &self,
+        resumable: bool,
+    ) -> impl Iterator<Item = &str> {
+        self.without_result(match resumable {
+            true => self.content.after_fallback(),
+            false => &self.content,
+        })
+    }
+
+    /// Add a whole `call`, one of the three kinds of tool use, unless it is
+    /// here already.
+    pub(crate) fn push_call(&mut self, call: Block) {
+        fn id(block: &Block) -> Option<&str> {
+            let call = block.tool_use().or(block.server_side_use())?;
+            Some(&call.id)
+        }
+        if !self.content.iter().any(|block| id(block) == id(&call)) {
+            self.content.push(call);
+        }
+    }
+
+    /// Whether this holds [`ToolResult`](Block::ToolResult)s and nothing else.
+    pub(crate) fn has_only_tool_results(&self) -> bool {
+        !self.content.is_empty()
+            && self.content.iter().all(Block::is_tool_result)
     }
 
     /// Whether this turn may be the first: a user turn, or an assistant turn
@@ -762,10 +801,19 @@ impl Message {
 
     /// Ids of the *client* [`Block::ToolUse`] calls in this turn — the ones
     /// the caller must answer with a `tool_result` in the next turn.
-    /// [`ServerToolUse`](Block::ServerToolUse) is excluded: the API answers
-    /// those itself.
+    /// [`ServerToolUse`](Block::ServerToolUse) and
+    /// [`McpToolUse`](Block::McpToolUse) are excluded: the API answers those
+    /// itself.
     pub(crate) fn client_tool_use_ids(&self) -> impl Iterator<Item = &str> {
         self.content.tool_uses().map(|call| call.id.as_ref())
+    }
+
+    /// Every client [`Block::ToolResult`]'s result in this turn.
+    pub(crate) fn tool_results(&self) -> impl Iterator<Item = &tool::Result> {
+        self.content.iter().filter_map(|b| match b {
+            Block::ToolResult { result } => Some(result),
+            _ => None,
+        })
     }
 
     /// Ids answered by the *leading* run of [`Block::ToolResult`] blocks (the
@@ -947,16 +995,14 @@ where
 
         let content = self.content.markdown_events_custom(options);
         let role = match self.content.last() {
-            Some(Block::ToolResult {
-                result: tool::Result { is_error, .. },
-            }) => {
+            Some(Block::ToolResult { result }) => {
                 if !options.tool_results {
                     return Box::new(std::iter::empty());
                 }
 
                 // Readable results say each one's error themselves, so a
                 // message of several is not headed by its last one's
-                if *is_error && !options.readable_tools {
+                if result.is_error() && !options.readable_tools {
                     "Error"
                 } else {
                     "Tool"
@@ -1152,9 +1198,9 @@ impl Content {
     }
 
     /// Every client [`tool::Use`] ([`Block::ToolUse`]), in order. Server tool
-    /// calls ([`Block::ServerToolUse`]) are not included — the API runs those.
-    /// Nor are the calls of a model that declined (before a
-    /// [`Block::Fallback`]): they are never to be run.
+    /// calls ([`Block::ServerToolUse`], [`Block::McpToolUse`]) are not
+    /// included — the API runs those. Nor are the calls of a model that
+    /// declined (before a [`Block::Fallback`]): they are never to be run.
     /// Raw: a response's [`tool_uses`] is the stop-reason-gated view, the one
     /// to dispatch from.
     ///
@@ -1201,10 +1247,9 @@ impl Content {
             Block::Thought { .. }
             | Block::RedactedThought { .. }
             | Block::ToolUse { .. } => false,
-            Block::ServerToolUse { call } => {
-                answered.contains(call.id.as_ref())
-            }
-            _ => true,
+            block => block
+                .server_side_use()
+                .is_none_or(|call| answered.contains(call.id.as_ref())),
         };
         let mut kept: Vec<Block> = Vec::with_capacity(self.len());
         let mut dropped = Vec::new();
@@ -1225,6 +1270,19 @@ impl Content {
         }
         self.0.splice(0..0, kept);
         dropped
+    }
+
+    /// Every [`Block::McpToolListing`], in order: one for each MCP server the
+    /// API asked for its tools. Use it to [`pin`] a list.
+    ///
+    /// [`pin`]: crate::tool::McpToolset::pin
+    pub fn mcp_tool_listings(
+        &self,
+    ) -> impl Iterator<Item = &tool::McpToolListing> {
+        self.0.iter().filter_map(|block| match block {
+            Block::McpToolListing { listing } => Some(listing),
+            _ => None,
+        })
     }
 
     /// Push a [`Delta`] into the final [`Block`]. The types must be compatible
@@ -1848,6 +1906,108 @@ pub enum Block {
         /// Why.
         trigger: super::FallbackTrigger,
     },
+    /// A call the API made to a tool of an [`McpServer`] (`mcp_tool_use`).
+    /// Like [`ServerToolUse`](Block::ServerToolUse), it is not yours to
+    /// answer: its [`McpToolResult`](Block::McpToolResult) follows in the same
+    /// assistant turn. The [`id`](tool::Use::id) has an `mcptoolu_` prefix.
+    ///
+    /// [`McpServer`]: crate::tool::McpServer
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    McpToolUse {
+        /// The call, its [`name`](tool::Use::name) as the server lists it.
+        #[serde(flatten)]
+        call: tool::Use,
+        /// The [`McpServer::name`](crate::tool::McpServer::name) called.
+        server_name: Cow<'static, str>,
+    },
+    /// Result of an [`McpToolUse`](Block::McpToolUse) (`mcp_tool_result`),
+    /// after it in the assistant turn. Third-party content: don't trust it.
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    McpToolResult {
+        /// The [`id`](tool::Use::id) of the
+        /// [`McpToolUse`](Block::McpToolUse) this answers.
+        tool_use_id: Cow<'static, str>,
+        /// Whether the tool reported an error. The model sees it, and the
+        /// turn goes on.
+        #[serde(default)]
+        is_error: bool,
+        /// What the tool returned.
+        #[serde(default)]
+        content: McpToolResultContent,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// The tools an [`McpServer`] had when the API asked for them
+    /// (`mcp_tool_listing`), which starts a response under
+    /// [`Beta::McpClient20260915`] or later. So the first block of a response
+    /// is not always the model's. Send it back unchanged.
+    ///
+    /// [`McpServer`]: crate::tool::McpServer
+    /// [`Beta::McpClient20260915`]: crate::Beta::McpClient20260915
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    McpToolListing {
+        /// The server and its tools.
+        #[serde(flatten)]
+        listing: tool::McpToolListing,
+    },
+    /// Advice from the [`Advisor`](crate::tool::Advisor)
+    /// (`advisor_tool_result`), in the assistant turn right after its
+    /// [`ServerToolUse`](Block::ServerToolUse) block.
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    AdvisorToolResult {
+        /// The [`id`](tool::Use::id) of the
+        /// [`ServerToolUse`](Block::ServerToolUse) this answers.
+        tool_use_id: Cow<'static, str>,
+        /// The advice, or an error.
+        content: AdvisorToolResultContent,
+    },
+    /// The browser's tabs after a call, in the content of a browser
+    /// toolset's [`tool::Result`] and nowhere else. See [`BrowserState`].
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    BrowserState {
+        /// The tabs, and what changed.
+        #[serde(flatten)]
+        state: BrowserState,
+    },
+}
+
+/// The `content` of a [`Block::McpToolResult`].
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[serde(untagged)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum McpToolResultContent {
+    /// [`Text`](Block::Text) blocks and, with [`Beta::McpClient20261121`],
+    /// base64 [`Image`](Block::Image)s. An image the API [leaves out] becomes
+    /// a text block that says so.
+    ///
+    /// [`Beta::McpClient20261121`]: crate::Beta::McpClient20261121
+    /// [leaves out]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector#handle-images-that-the-api-leaves-out>
+    Blocks(Content),
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    Other(serde_json::Value),
+}
+
+impl Default for McpToolResultContent {
+    /// No blocks.
+    fn default() -> Self {
+        Self::Blocks(Content(Vec::new()))
+    }
+}
+
+impl<T> From<T> for McpToolResultContent
+where
+    T: Into<Content>,
+{
+    fn from(content: T) -> Self {
+        Self::Blocks(content.into())
+    }
 }
 
 /// The `content` of a [`Block::CodeExecutionToolResult`]: the captured output
@@ -2520,6 +2680,95 @@ impl ToolSearchToolResultContent {
     }
 }
 
+/// The `content` of a [`Block::AdvisorToolResult`]. Which of the first two it
+/// is [depends on the advisor]: Claude Opus 4.6 to 4.8, Sonnet 4.6 and
+/// Sonnet 5 advise in the open, and the rest encrypted.
+///
+/// [depends on the advisor]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#result-variants>
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[serde(tag = "type")]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum AdvisorToolResultContent {
+    /// Advice to read.
+    #[serde(rename = "advisor_result")]
+    #[non_exhaustive]
+    Result {
+        /// The advice.
+        text: Cow<'static, str>,
+        /// Why the advisor stopped. Only sent when the tool sets
+        /// [`max_tokens`](crate::tool::Advisor::max_tokens).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<response::StopReason>,
+    },
+    /// Advice only the model that asked can read.
+    #[serde(rename = "advisor_redacted_result")]
+    #[non_exhaustive]
+    Redacted {
+        /// The advice, encrypted. Send it back unchanged.
+        encrypted_content: Cow<'static, str>,
+        /// Why the advisor stopped. Only sent when the tool sets
+        /// [`max_tokens`](crate::tool::Advisor::max_tokens).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<response::StopReason>,
+    },
+    /// The advisor could not be consulted, and the turn went on without.
+    #[serde(rename = "advisor_tool_result_error")]
+    #[non_exhaustive]
+    Error {
+        /// The error code: `"max_uses_exceeded"`, `"prompt_too_long"`,
+        /// `"too_many_requests"`, `"overloaded"`, `"model_not_found"`,
+        /// `"execution_time_exceeded"`, or `"unavailable"`.
+        error_code: Cow<'static, str>,
+    },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl AdvisorToolResultContent {
+    /// A [`Result`](Self::Result): advice in the open.
+    pub fn result(
+        text: impl Into<Cow<'static, str>>,
+        stop_reason: Option<response::StopReason>,
+    ) -> Self {
+        Self::Result {
+            text: text.into(),
+            stop_reason,
+        }
+    }
+
+    /// A [`Redacted`](Self::Redacted) result. Made-up content does for a
+    /// test, but the API refuses it.
+    pub fn redacted(
+        encrypted_content: impl Into<Cow<'static, str>>,
+        stop_reason: Option<response::StopReason>,
+    ) -> Self {
+        Self::Redacted {
+            encrypted_content: encrypted_content.into(),
+            stop_reason,
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(error_code: impl Into<Cow<'static, str>>) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+        }
+    }
+
+    /// The advice, if it is in the open.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Result { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+}
+
 /// A pointer to a deferred tool discovered by the [tool-search
 /// tool](crate::tool::ServerMethodDef::tool_search_regex), naming a tool whose full
 /// definition lives in the request's tools array with
@@ -2584,6 +2833,12 @@ impl Block {
                 ..
             } | Self::TextEditorCodeExecutionToolResult {
                 content: TextEditorCodeExecutionResultContent::Other(_),
+                ..
+            } | Self::McpToolResult {
+                content: McpToolResultContent::Other(_),
+                ..
+            } | Self::AdvisorToolResult {
+                content: AdvisorToolResultContent::Other(_),
                 ..
             }
         )
@@ -2730,6 +2985,46 @@ impl Block {
         }
     }
 
+    /// An [`McpToolUse`](Block::McpToolUse): `call`, to a tool of the MCP
+    /// server `server_name`. (The API makes these and their results, and the
+    /// advisor's: the constructors are for providers and tests.)
+    pub fn mcp_tool_use(
+        call: tool::Use,
+        server_name: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::McpToolUse {
+            call,
+            server_name: server_name.into(),
+        }
+    }
+
+    /// An [`McpToolResult`](Block::McpToolResult) for the call
+    /// `tool_use_id`, an error or not.
+    pub fn mcp_tool_result(
+        tool_use_id: impl Into<Cow<'static, str>>,
+        content: impl Into<McpToolResultContent>,
+        is_error: bool,
+    ) -> Self {
+        Self::McpToolResult {
+            tool_use_id: tool_use_id.into(),
+            is_error,
+            content: content.into(),
+            cache_control: None,
+        }
+    }
+
+    /// An [`AdvisorToolResult`](Block::AdvisorToolResult) for the call
+    /// `tool_use_id`.
+    pub fn advisor_tool_result(
+        tool_use_id: impl Into<Cow<'static, str>>,
+        content: AdvisorToolResultContent,
+    ) -> Self {
+        Self::AdvisorToolResult {
+            tool_use_id: tool_use_id.into(),
+            content,
+        }
+    }
+
     /// Is a [`Thought`] and also complete (signature is not empty).
     ///
     /// [`Thought`]: Block::Thought
@@ -2738,14 +3033,28 @@ impl Block {
     }
 
     /// Is a server-tool *result* block (the output half of a
-    /// [`ServerToolUse`](Self::ServerToolUse), any server tool) — see
+    /// [`ServerToolUse`](Self::ServerToolUse), any server tool, or an
+    /// [`McpToolUse`](Self::McpToolUse)) — see
     /// [`server_tool_result_id`](Self::server_tool_result_id).
     pub fn is_server_tool_result(&self) -> bool {
         self.server_tool_result_id().is_some()
     }
 
-    /// The [`ServerToolUse`](Self::ServerToolUse) id a server-tool result
-    /// block answers; `None` for any other block. Exhaustive on purpose: a new
+    /// The call, if it is one the API runs itself: a
+    /// [`ServerToolUse`](Self::ServerToolUse) or an
+    /// [`McpToolUse`](Self::McpToolUse).
+    pub fn server_side_use(&self) -> Option<&tool::Use> {
+        match self {
+            Self::ServerToolUse { call } | Self::McpToolUse { call, .. } => {
+                Some(call)
+            }
+            _ => None,
+        }
+    }
+
+    /// The [`ServerToolUse`](Self::ServerToolUse) or
+    /// [`McpToolUse`](Self::McpToolUse) id a server-tool result block
+    /// answers; `None` for any other block. Exhaustive on purpose: a new
     /// [`Block`] variant fails to compile until it's classified result /
     /// not-result, because turn-order legality (a [`System`](Role::System)
     /// turn may follow an assistant turn ending in one of these; only a
@@ -2757,9 +3066,9 @@ impl Block {
             | Self::ToolSearchToolResult { tool_use_id, .. }
             | Self::CodeExecutionToolResult { tool_use_id, .. }
             | Self::BashCodeExecutionToolResult { tool_use_id, .. }
-            | Self::TextEditorCodeExecutionToolResult { tool_use_id, .. } => {
-                Some(tool_use_id)
-            }
+            | Self::TextEditorCodeExecutionToolResult { tool_use_id, .. }
+            | Self::McpToolResult { tool_use_id, .. }
+            | Self::AdvisorToolResult { tool_use_id, .. } => Some(tool_use_id),
             Self::Text { .. }
             | Self::Thought { .. }
             | Self::RedactedThought { .. }
@@ -2771,7 +3080,10 @@ impl Block {
             | Self::ToolUse { .. }
             | Self::ToolResult { .. }
             | Self::ServerToolUse { .. }
+            | Self::McpToolUse { .. }
+            | Self::McpToolListing { .. }
             | Self::ToolReference { .. }
+            | Self::BrowserState { .. }
             | Self::Fallback { .. } => None,
         }
     }
@@ -2815,6 +3127,10 @@ impl Block {
                 }
                 | Block::ServerToolUse {
                     call: tool::Use { input, .. },
+                }
+                | Block::McpToolUse {
+                    call: tool::Use { input, .. },
+                    ..
                 },
                 Delta::Json { partial_json },
             ) => {
@@ -2951,6 +3267,21 @@ impl Block {
                     Block::TextEditorCodeExecutionToolResult { .. } => {
                         stringify!(Block::TextEditorCodeExecutionToolResult)
                     }
+                    Block::McpToolUse { .. } => {
+                        stringify!(Block::McpToolUse)
+                    }
+                    Block::McpToolResult { .. } => {
+                        stringify!(Block::McpToolResult)
+                    }
+                    Block::McpToolListing { .. } => {
+                        stringify!(Block::McpToolListing)
+                    }
+                    Block::AdvisorToolResult { .. } => {
+                        stringify!(Block::AdvisorToolResult)
+                    }
+                    Block::BrowserState { .. } => {
+                        stringify!(Block::BrowserState)
+                    }
                     Block::ToolReference { .. } => {
                         stringify!(Block::ToolReference)
                     }
@@ -3003,7 +3334,8 @@ impl Block {
     /// false for thought blocks (which are automatically cached) and the
     /// others that carry no `cache_control`.
     ///
-    /// On a [`ToolResult`](Block::ToolResult) it replaces any marker inside
+    /// On a [`ToolResult`](Block::ToolResult) or
+    /// [`McpToolResult`](Block::McpToolResult) it replaces any marker inside
     /// the result's content: Anthropic takes one per tool result, on it or
     /// on one of its content blocks (see
     /// [`CacheError::Nested`](crate::prompt::CacheError::Nested)).
@@ -3029,11 +3361,16 @@ impl Block {
     /// Remove the markers inside a tool result's content, returning whether
     /// there were any.
     fn uncache_content(&mut self) -> bool {
-        let Self::ToolResult { result } = self else {
-            return false;
+        let content = match self {
+            Self::ToolResult { result } => &mut result.content,
+            Self::McpToolResult {
+                content: McpToolResultContent::Blocks(content),
+                ..
+            } => content,
+            _ => return false,
         };
-        let cached = result.content.has_cache();
-        result.content.uncache();
+        let cached = content.has_cache();
+        content.uncache();
         cached
     }
 
@@ -3053,6 +3390,10 @@ impl Block {
     ) -> impl Iterator<Item = (usize, &CacheControl)> {
         let content: &[Block] = match self {
             Self::ToolResult { result } => &result.content,
+            Self::McpToolResult {
+                content: McpToolResultContent::Blocks(content),
+                ..
+            } => content,
             _ => &[],
         };
         content
@@ -3067,11 +3408,15 @@ impl Block {
         if let Some(Some(_)) = self.cache_slot() {
             return true;
         }
-        let Self::ToolResult { result } = self else {
-            return false;
+        let content = match self {
+            Self::ToolResult { result } => result.content.0.as_slice(),
+            Self::McpToolResult {
+                content: McpToolResultContent::Blocks(content),
+                ..
+            } => content.0.as_slice(),
+            _ => return false,
         };
         // A loop, not an iterator: this is a `const fn`.
-        let content = result.content.0.as_slice();
         let mut i = 0;
         while i < content.len() {
             if let Some(Some(_)) = content[i].cache_slot() {
@@ -3104,7 +3449,15 @@ impl Block {
             }
             | Self::ServerToolUse {
                 call: tool::Use { cache_control, .. },
-            } => Some(cache_control),
+            }
+            | Self::McpToolUse {
+                call: tool::Use { cache_control, .. },
+                ..
+            }
+            | Self::BrowserState {
+                state: BrowserState { cache_control, .. },
+            }
+            | Self::McpToolResult { cache_control, .. } => Some(cache_control),
             Self::Thought { .. }
             | Self::RedactedThought { .. }
             | Self::WebSearchToolResult { .. }
@@ -3113,6 +3466,8 @@ impl Block {
             | Self::CodeExecutionToolResult { .. }
             | Self::BashCodeExecutionToolResult { .. }
             | Self::TextEditorCodeExecutionToolResult { .. }
+            | Self::AdvisorToolResult { .. }
+            | Self::McpToolListing { .. }
             | Self::ToolReference { .. }
             | Self::Fallback { .. } => None,
         }
@@ -3139,7 +3494,15 @@ impl Block {
             }
             | Self::ServerToolUse {
                 call: tool::Use { cache_control, .. },
-            } => Some(cache_control),
+            }
+            | Self::McpToolUse {
+                call: tool::Use { cache_control, .. },
+                ..
+            }
+            | Self::BrowserState {
+                state: BrowserState { cache_control, .. },
+            }
+            | Self::McpToolResult { cache_control, .. } => Some(cache_control),
             Self::Thought { .. }
             | Self::RedactedThought { .. }
             | Self::WebSearchToolResult { .. }
@@ -3148,6 +3511,8 @@ impl Block {
             | Self::CodeExecutionToolResult { .. }
             | Self::BashCodeExecutionToolResult { .. }
             | Self::TextEditorCodeExecutionToolResult { .. }
+            | Self::AdvisorToolResult { .. }
+            | Self::McpToolListing { .. }
             | Self::ToolReference { .. }
             | Self::Fallback { .. } => None,
         }
@@ -3188,6 +3553,11 @@ impl Block {
             | Self::CodeExecutionToolResult { .. }
             | Self::BashCodeExecutionToolResult { .. }
             | Self::TextEditorCodeExecutionToolResult { .. }
+            | Self::AdvisorToolResult { .. }
+            | Self::BrowserState { .. }
+            | Self::McpToolUse { .. }
+            | Self::McpToolResult { .. }
+            | Self::McpToolListing { .. }
             | Self::ToolReference { .. }
             | Self::Fallback { .. } => 0,
         }
@@ -3225,7 +3595,9 @@ impl crate::markdown::ToMarkdown for Block {
             Block::ToolUse { call } if options.readable_tools => {
                 call.markdown_events_custom(options)
             }
-            Block::ToolUse { .. } | Block::ServerToolUse { .. } => {
+            Block::ToolUse { .. }
+            | Block::ServerToolUse { .. }
+            | Block::McpToolUse { .. } => {
                 if options.tool_use {
                     Box::new(
                         [
@@ -3285,9 +3657,11 @@ impl crate::markdown::ToMarkdown for Block {
                     " (redacted)",
                 ))
             }
-            // Nor is a handover: which model answered is metadata.
+            // Nor is a handover: which model answered is metadata. An
+            // `mcp_tool_listing` repeats definitions.
             Block::RedactedThought { .. }
             | Block::ToolReference { .. }
+            | Block::McpToolListing { .. }
             | Block::Fallback { .. } => Box::new(std::iter::empty()),
             Block::Compaction { .. } if !options.compaction => {
                 Box::new(std::iter::empty())
@@ -3323,7 +3697,10 @@ impl crate::markdown::ToMarkdown for Block {
             | Block::ToolSearchToolResult { .. }
             | Block::CodeExecutionToolResult { .. }
             | Block::BashCodeExecutionToolResult { .. }
-            | Block::TextEditorCodeExecutionToolResult { .. } => {
+            | Block::TextEditorCodeExecutionToolResult { .. }
+            | Block::McpToolResult { .. }
+            | Block::AdvisorToolResult { .. }
+            | Block::BrowserState { .. } => {
                 if options.tool_results {
                     Box::new(
                         [
@@ -3404,6 +3781,18 @@ impl From<DocumentSource> for Block {
 impl From<SearchResult> for Block {
     fn from(result: SearchResult) -> Self {
         Self::SearchResult { result }
+    }
+}
+
+impl From<tool::McpToolListing> for Block {
+    fn from(listing: tool::McpToolListing) -> Self {
+        Self::McpToolListing { listing }
+    }
+}
+
+impl From<BrowserState> for Block {
+    fn from(state: BrowserState) -> Self {
+        Self::BrowserState { state }
     }
 }
 
@@ -4337,6 +4726,9 @@ pub(crate) mod tests {
                 "tool_use_id": "srvtoolu_1",
                 "content": { "type": "bash_code_execution_tool_result_error",
                     "error_code": "unavailable" } }),
+            json!({ "type": "browser_state", "tabs": [{
+                "tab_id": "tab-1", "title": "A page", "active": true,
+                "url": "https://example.com/" }] }),
         ]
         .into_iter()
         .map(|value| serde_json::from_value(value).unwrap());
@@ -4366,6 +4758,9 @@ pub(crate) mod tests {
             include_str!(
                 "../../test/data/server_tools/text_editor_code_execution_error.json"
             ),
+            include_str!("../../test/data/server_tools/advisor_result.json"),
+            include_str!("../../test/data/server_tools/advisor_error.json"),
+            include_str!("../../test/data/server_tools/computer_tool_use.json"),
         ]
         .into_iter()
         .map(|json| serde_json::from_str(json).unwrap());
@@ -5018,6 +5413,90 @@ pub(crate) mod tests {
     // `test/data/server_tools/` through `utils::roundtrip`, which asserts an
     // exact serialize-back. See `test/data/README.md` for the capture
     // discipline and per-fixture provenance.
+
+    /// The API takes one marker per `mcp_tool_result`, on it or on one of its
+    /// blocks, and none on a listing (live, 2026-12-23).
+    #[test]
+    fn mcp_blocks_cache_like_the_api() {
+        let block = |json| serde_json::from_str::<Block>(json).unwrap();
+        let mut result = block(include_str!(
+            "../../test/data/server_tools/mcp_tool_result.json"
+        ));
+        let Block::McpToolResult {
+            content: McpToolResultContent::Blocks(content),
+            ..
+        } = &mut result
+        else {
+            panic!("expected McpToolResult: {result:?}");
+        };
+        content.cache();
+        assert!(result.is_cached());
+        assert!(result.cache());
+        assert_eq!(result.content_cache_controls().count(), 0);
+        assert!(result.uncache());
+        assert!(!result.is_cached());
+
+        assert!(
+            block(include_str!(
+                "../../test/data/server_tools/mcp_tool_use.json"
+            ))
+            .cache()
+        );
+        assert!(
+            !block(include_str!(
+                "../../test/data/server_tools/mcp_tool_listing.json"
+            ))
+            .cache()
+        );
+    }
+
+    /// A string, no content at all (both of which the API takes back) and a
+    /// shape we don't know.
+    #[test]
+    fn mcp_tool_result_content_forms() {
+        let parse = |rest: &str| {
+            let json = format!(
+                r#"{{"type":"mcp_tool_result","tool_use_id":"m"{rest}}}"#
+            );
+            match serde_json::from_str(&json).unwrap() {
+                Block::McpToolResult { content, .. } => content,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(parse(""), McpToolResultContent::default());
+        assert_eq!(parse(r#","content":"hi""#), "hi".into());
+        let unknown = r#"[{"type":"hologram"}]"#;
+        let content = parse(&format!(r#","content":{unknown}"#));
+        assert!(matches!(content, McpToolResultContent::Other(_)));
+        assert_eq!(serde_json::to_string(&content).unwrap(), unknown);
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn mcp_blocks_render_like_server_tools() {
+        use crate::markdown::{Options, ToMarkdown};
+
+        let content: Content = [
+            include_str!("../../test/data/server_tools/mcp_tool_listing.json"),
+            include_str!("../../test/data/server_tools/mcp_tool_use.json"),
+            include_str!("../../test/data/server_tools/mcp_tool_result.json"),
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_str::<Block>(json).unwrap())
+        .collect();
+        assert_eq!(content.to_string(), "", "hidden by default");
+        let shown = content
+            .markdown_custom(Options {
+                tool_use: true,
+                tool_results: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .to_string();
+        assert!(shown.contains("mcp_tool_use"), "{shown}");
+        assert!(shown.contains("Available pages"), "{shown}");
+        assert!(!shown.contains("mcp_tool_listing"), "{shown}");
+    }
 
     #[test]
     fn server_tool_use_block_roundtrip() {
@@ -5722,6 +6201,7 @@ pub(crate) mod tests {
             incomplete_content: None,
             context_management: None,
             input_transformations: None,
+            meta: Default::default(),
         };
 
         let message: Message = response.into();

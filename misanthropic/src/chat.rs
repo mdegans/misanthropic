@@ -502,8 +502,11 @@ impl<State> Default for Config<State> {
 
 impl<State, T: Transport> Chat<State, T> {
     /// A driver for `transport`, seeded with `prompt` and driving `toolbox`.
-    /// The `prompt` should *not* carry tools — [`run`](Chat::run) installs
-    /// the box's method definitions itself.
+    ///
+    /// The `prompt` may carry the tools the API runs (web search, an MCP
+    /// toolset, …), which are kept. Of those *you* run it should have none:
+    /// [`run`](Chat::run) puts the box's definitions in their place — see
+    /// [`ToolBox::prepare`].
     pub fn new(transport: T, prompt: Prompt, toolbox: ToolBox) -> Self {
         Self {
             transport,
@@ -892,6 +895,10 @@ impl<State, T: Transport> Chat<State, T> {
         // paused — a hand-back must drop it whole. A resumed prompt may start
         // on one.
         let mut paused_at = self.paused_tail_start();
+        // Whether the last seated turn called client tools beside a server
+        // tool, which waits for their results: until the reply has its own,
+        // nothing else may follow, as if the turn had paused.
+        let mut waited = self.prompt.waiting_turn().is_some();
         let resumable = self.prompt.is_resumable();
         loop {
             log::trace!("quiesce round {rounds}: calling the model");
@@ -976,6 +983,16 @@ impl<State, T: Transport> Chat<State, T> {
                 return Ok(());
             }
 
+            let waiting = !calls.is_empty()
+                && self.prompt.last_turn().is_some_and(|turn| {
+                    turn.in_flight(resumable).next().is_some()
+                });
+            if std::mem::replace(&mut waited, waiting) {
+                // Seated, so this turn has what was waited for.
+                paused_at = None;
+            }
+            let held = paused || waiting;
+
             // The paused turn starts where it was first seated — a later
             // continuation (a separate turn after a flushed note) doesn't
             // move it — and only this round's seating counts, so a hook that
@@ -986,7 +1003,7 @@ impl<State, T: Transport> Chat<State, T> {
                 .prompt
                 .last_turn()
                 .is_some_and(Message::paused_on_compaction);
-            paused_at = (paused && !compacted)
+            paused_at = (held && !compacted)
                 .then(|| {
                     paused_at.or_else(|| {
                         self.prompt
@@ -1001,19 +1018,21 @@ impl<State, T: Transport> Chat<State, T> {
                 .flatten();
 
             if rounds >= self.config.max_tool_calls {
-                if paused {
+                if held {
                     // The wire forbids abandoning an in-flight server tool:
                     // a `server_tool_use` without its result 400s the moment
                     // any turn follows it (verified live — see the
-                    // count_tokens placement probes). The only legal exit is
-                    // to drop the paused turn entirely; with it go any
-                    // continuations merged into it. The policy doesn't get a
+                    // count_tokens placement probes), and one that waits
+                    // for client results 400s when anything else comes with
+                    // them. The only legal exit is to drop the turn entirely;
+                    // with it go any continuations merged into it, and calls
+                    // that did not run. The policy doesn't get a
                     // FinalWord here — a fresh call could just pause again.
                     // (A compaction leaves nothing in flight: it is kept.)
                     if paused_at.is_some() {
                         log::warn!(
-                            "budget exhausted mid-pause: dropping the \
-                             in-flight server-tool turn (the wire forbids \
+                            "budget exhausted with a server tool in \
+                             flight: dropping its turn (the wire forbids \
                              abandoning it in place)"
                         );
                     }
@@ -1039,8 +1058,12 @@ impl<State, T: Transport> Chat<State, T> {
     /// Where the paused turn a seeded prompt ends on starts — its tail an
     /// assistant turn awaiting a server tool — so a hand-back can drop it
     /// whole: the first assistant turn after the last user turn (a note
-    /// flushed mid-pause may split it).
+    /// flushed mid-pause may split it). Or the turn whose server tool waits
+    /// under the client results the prompt ends on.
     fn paused_tail_start(&self) -> Option<usize> {
+        if let Some(at) = self.prompt.waiting_turn() {
+            return Some(at);
+        }
         let messages = &self.prompt.messages;
         let tail = self.prompt.last_turn()?;
         if tail.role != Role::Assistant
@@ -1247,10 +1270,7 @@ impl<State, T: Transport> Chat<State, T> {
     /// dropping the continuation) the paused turn starting at `paused_at`.
     /// Both go back to `pending_system` — see `restore_tail`.
     fn settle(&mut self, paused_at: Option<usize>) {
-        let in_flight = self.prompt.last_turn().is_some_and(|tail| {
-            tail.role == Role::Assistant
-                && tail.unfinished_server_tool_uses().next().is_some()
-        });
+        let in_flight = !self.prompt.unfinished_server_tool_uses().is_empty();
         self.restore_tail(paused_at.filter(|_| in_flight));
     }
 
@@ -1372,11 +1392,23 @@ impl<State, T: Transport> Chat<State, T> {
     }
 
     /// Dispatch each call through the [`ToolBox`] and seat all results as one
-    /// user turn.
+    /// user turn. A toolset's calls stop at the first that fails, as
+    /// [`Use::not_executed`] has it.
     async fn dispatch(&mut self, calls: Vec<Use>) -> Result<(), Stop> {
         let mut results = Vec::with_capacity(calls.len());
+        // Toolsets with a failed call: the rest of their batch must not run.
+        let mut failed = Vec::new();
         for call in calls {
-            results.push(Block::from(self.toolbox.call(call).await));
+            let toolset = call.toolset_name.clone();
+            let result = if toolset.is_some() && failed.contains(&toolset) {
+                call.not_executed()
+            } else {
+                self.toolbox.call(call).await
+            };
+            if result.is_error() {
+                failed.push(toolset);
+            }
+            results.push(Block::from(result));
         }
         self.seat((Role::User, Content(results))).map(drop)
     }
@@ -1424,7 +1456,16 @@ impl<State, T: Transport> Chat<State, T> {
         }
         let response = response?;
 
-        match response.disposition() {
+        // One whose server tool waits for client results is as good as paused.
+        let waits = || {
+            let turn = Message::from(response.inner.clone());
+            turn.unfinished_server_tool_uses().next().is_some()
+        };
+        let disposition = match response.disposition() {
+            Disposition::ToolUse if waits() => Disposition::Paused,
+            disposition => disposition,
+        };
+        match disposition {
             Disposition::Clipped => {
                 cold_path();
                 log::warn!("final word clipped at max_tokens: handing back");
@@ -1462,15 +1503,12 @@ impl<State, T: Transport> Chat<State, T> {
             .iter()
             .map(|call| {
                 Block::from(
-                    tool::Result::new(
-                        call.id.clone(),
-                        format!(
-                            "Not run: this turn already used {} consecutive \
-                             tool-call rounds (the loop's budget). Stop \
-                             calling tools and wait for the user.",
-                            self.config.max_tool_calls
-                        ),
-                    )
+                    call.result(format!(
+                        "Not run: this turn already used {} consecutive \
+                         tool-call rounds (the loop's budget). Stop calling \
+                         tools and wait for the user.",
+                        self.config.max_tool_calls
+                    ))
                     .error(),
                 )
             })
@@ -1515,6 +1553,7 @@ fn awaits_model(prompt: &Prompt) -> bool {
 fn takes_a_beat(prompt: &Prompt) -> bool {
     let beat = Message::from((Role::User, "…"));
     prompt.check_turn_order().is_ok()
+        && prompt.unfinished_server_tool_uses().is_empty()
         && prompt.last_turn().is_none_or(|tail| {
             tail.role == Role::User
                 || tail.may_precede_if(&beat, prompt.is_resumable()).is_ok()
@@ -1680,7 +1719,7 @@ mod tests {
         assert_eq!(prompt.messages[2].role, Role::User);
         let result = prompt.messages[2].content.iter().next().unwrap();
         if let Block::ToolResult { result } = result {
-            assert!(!result.is_error, "unexpected error result: {result:?}");
+            assert!(!result.is_error(), "unexpected error result: {result:?}");
         } else {
             panic!("expected a tool result block, got: {result:?}");
         }
@@ -1705,7 +1744,7 @@ mod tests {
         assert_eq!(last.role, Role::User);
         assert!(matches!(
             last.content.iter().last().unwrap(),
-            Block::ToolResult { result } if result.is_error
+            Block::ToolResult { result } if result.is_error()
         ));
     }
 
@@ -2059,7 +2098,7 @@ mod tests {
         let last = prompt.messages.last().unwrap();
         assert!(matches!(
             last.content.iter().next().unwrap(),
-            Block::ToolResult { result } if result.is_error
+            Block::ToolResult { result } if result.is_error()
                 && result.tool_use_id == "call_3"
         ));
         prompt.check_turn_order().unwrap();
@@ -2161,7 +2200,7 @@ mod tests {
         )
         .on_assistant(move |_: &mut (), msg: AssistantMessage| {
             if let Some(mailbox) = pusher.lock().unwrap().take() {
-                mailbox.send("job done", [role]).unwrap();
+                mailbox.send("job done", [role], None).unwrap();
             }
             [msg.into()]
         });
@@ -2551,6 +2590,88 @@ mod tests {
         assert_eq!(error.prompt.messages.len(), 2, "the beat was taken back");
     }
 
+    /// A computer whose `type` fails, and that remembers what it ran.
+    #[cfg(all(feature = "mock", feature = "computer"))]
+    struct Desktop(Arc<Mutex<Vec<String>>>);
+
+    #[cfg(all(feature = "mock", feature = "computer"))]
+    #[async_trait::async_trait]
+    impl Tool for Desktop {
+        fn name(&self) -> &str {
+            "desktop"
+        }
+
+        fn definitions(&self) -> Vec<MethodDef> {
+            vec![tool::ComputerToolset::latest().into()]
+        }
+
+        async fn call(&mut self, call: Use) -> tool::Result {
+            self.0.lock().unwrap().push(call.name.to_string());
+            match call.name.as_ref() {
+                "type" => call.result("Error: no focus.").error(),
+                _ => call.result("OK"),
+            }
+        }
+    }
+
+    /// Nothing of a toolset's batch runs after a call that fails, while
+    /// another tool's calls still do.
+    #[cfg(all(feature = "mock", feature = "computer"))]
+    #[test]
+    fn a_failed_action_stops_its_batch() {
+        use crate::mock::{self, MockTransport};
+        use tool::computer::{Click, Known};
+
+        let call =
+            |known: Known, id: &'static str| Use::from(known).with_id(id);
+        let text = |text: &'static str| Known::Type { text: text.into() };
+        let echo = Use::new("toolbox__Echo__echo", serde_json::json!({}));
+        let transport = Arc::new(
+            MockTransport::new()
+                .then(
+                    mock::text("On it.")
+                        .call(call(Known::LeftClick(Click::default()), "1"))
+                        .call(call(text("hi"), "2"))
+                        .call(call(Known::Screenshot, "3"))
+                        .call(echo.with_id("4")),
+                )
+                .then(mock::text("done")),
+        );
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let toolbox = ToolBox::new()
+            .add(Desktop(ran.clone()))
+            .add(Echo::default());
+        let chat = Chat::new(transport, Prompt::default(), toolbox);
+        let (parts, ()) =
+            futures::executor::block_on(chat.run((), beats(vec![user("go")])))
+                .unwrap();
+
+        assert_eq!(*ran.lock().unwrap(), ["left_click", "type"]);
+        let results: Vec<_> = parts.prompt.messages[2]
+            .content
+            .iter()
+            .map(|block| match block {
+                Block::ToolResult { result } => (
+                    result.is_error(),
+                    result.toolset_name.as_deref(),
+                    result.content.to_string(),
+                ),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let halted =
+            "Not executed: an earlier computer action in this turn failed.";
+        assert_eq!(
+            results,
+            [
+                (false, Some("computer"), "OK".into()),
+                (true, Some("computer"), "Error: no focus.".into()),
+                (true, Some("computer"), halted.into()),
+                (false, None, "echoed".into()),
+            ]
+        );
+    }
+
     /// A tool that answers every call with a result marked 5-minute.
     #[cfg(feature = "mock")]
     struct Marked;
@@ -2634,7 +2755,7 @@ mod tests {
         let slot = Arc::new(Mutex::new(None));
         let toolbox = ToolBox::new().add(Pusher(Arc::clone(&slot)));
         let mailbox = slot.lock().unwrap().take().unwrap();
-        mailbox.send("job done", [Role::User]).unwrap();
+        mailbox.send("job done", [Role::User], None).unwrap();
         let prompt = hour_system()
             .add_message((Role::User, "hi"))
             .unwrap()

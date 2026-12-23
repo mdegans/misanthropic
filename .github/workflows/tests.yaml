@@ -153,6 +153,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-features --all-targets
 
+      # The default features, which --all-features hides: `partial-eq` and
+      # `log` are off, and an import or an example can need one unnoticed.
+      # See `just test-default`.
+      - name: Clippy With Default Features
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo clippy -p misanthropic -- -D warnings
+          cargo clippy -p misanthropic --all-targets -- -D warnings
+          cargo check -p misanthropic --examples
+
       # Never combined with --all-features, which overrides it (#143). The
       # lib-only clippy is the featureless build; see `just test-no-default`.
       # Ubuntu only, like the per-feature loop below: a missing cfg-gate is
@@ -173,6 +183,12 @@ jobs:
         run: |
           cargo clippy -p misanthropic --no-default-features --features json-schema
           cargo test -p misanthropic --verbose --no-default-features --features json-schema
+
+      # `batch` (and `client`) without `log`: test builds turn `log` on, so
+      # only the lib shows a lint that needs it off.
+      - name: Clippy Batch Without Default Features
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy -p misanthropic --no-default-features --features batch
 
       - name: Test With all Features
         run: cargo test --all-features --verbose
@@ -221,7 +237,7 @@ jobs:
           done
 
       # Doc-tests the agent skill files so their code blocks can't drift from
-      # the public API. Runs only the doctests (the skills module is doc-only).
+      # the public API. Runs only the doctests (the skill_docs module is doc-only).
       - name: Test Skill Docs
         run: cargo test -p misanthropic --features __skills --doc --verbose
 
