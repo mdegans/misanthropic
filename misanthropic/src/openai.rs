@@ -631,7 +631,12 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
             | Block::BashCodeExecutionToolResult { .. }
             | Block::TextEditorCodeExecutionToolResult { .. }
             | Block::ToolReference { .. }
-            | Block::Fallback { .. } => {}
+            | Block::Fallback { .. }
+            | Block::McpToolUse { .. }
+            | Block::McpToolResult { .. }
+            | Block::McpToolListing { .. }
+            | Block::AdvisorToolResult { .. }
+            | Block::BrowserState { .. } => {}
         }
     }
 

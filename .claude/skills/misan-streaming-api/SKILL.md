@@ -219,7 +219,7 @@ let events = Stream::replay(include_str!(
 
 Every `Event` variant, shown as a `match`. `Event` is `#[non_exhaustive]`, so
 outside the crate a `_` arm is required; the **drift guard** is the unit test
-`skills::tests`, which fails when an `Event` variant (a new server event, say)
+`skill_docs::tests`, which fails when an `Event` variant (a new server event, say)
 isn't named in this list.
 
 ```rust
@@ -239,6 +239,7 @@ match event {
     Event::Message { message } => {}                   // via with_message()
     Event::ToolUse { tool_use } => {}                  // via with_tool_use(); display only
     Event::ServerToolUse { tool_use } => {}            // via with_tool_use(); server tool (e.g. web_search)
+    Event::McpToolUse { tool_use, server_name, .. } => {}  // via with_tool_use(); a remote MCP server's tool, run by the API
     Event::JsonObject { index, value } => {}           // via with_json(); element of the outermost array
     _ => {}                                            // #[non_exhaustive]
 }
@@ -248,7 +249,7 @@ match event {
 ## Delta types (`stream::Delta`)
 
 A `match` over every `Delta` kind (`#[non_exhaustive]`, hence the `_` arm) —
-also drift-guarded by `skills::tests`, so a new delta kind (Anthropic adds
+also drift-guarded by `skill_docs::tests`, so a new delta kind (Anthropic adds
 these over time) fails the tests until it is documented here.
 
 ```rust
@@ -272,7 +273,7 @@ match delta {
 ## Stream error types (`stream::Error`)
 
 Errors carry the offending SSE event for context where applicable. Every
-variant, as a `match` (`#[non_exhaustive]`, hence the `_` arm; `skills::tests`
+variant, as a `match` (`#[non_exhaustive]`, hence the `_` arm; `skill_docs::tests`
 fails until a new variant is named here):
 
 ```rust

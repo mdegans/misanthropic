@@ -18,6 +18,12 @@ pub use input_transformation::{
     BindingMismatch, InputTransformation, KnownInputTransformation,
 };
 
+mod count;
+pub use count::{CountedContext, TokenCount};
+
+pub(crate) mod meta;
+pub use meta::{Meta, RateLimit, RateLimits};
+
 pub(crate) mod message;
 pub use message::{
     AppliedEdit, Builder, CacheCreation, Container, ContextManagement,
@@ -175,6 +181,7 @@ mod tests {
                 incomplete_content: None,
                 context_management: None,
                 input_transformations: None,
+                meta: Default::default(),
             },
         }
     }

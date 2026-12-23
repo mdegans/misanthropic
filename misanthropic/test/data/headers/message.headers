@@ -1,0 +1,15 @@
+anthropic-ratelimit-input-tokens-limit: 50000
+anthropic-ratelimit-input-tokens-remaining: 50000
+anthropic-ratelimit-input-tokens-reset: 2026-12-23T20:04:12Z
+anthropic-ratelimit-output-tokens-limit: 10000
+anthropic-ratelimit-output-tokens-remaining: 10000
+anthropic-ratelimit-output-tokens-reset: 2026-12-23T20:04:12Z
+anthropic-ratelimit-requests-limit: 50
+anthropic-ratelimit-requests-remaining: 49
+anthropic-ratelimit-requests-reset: 2026-12-23T20:04:11Z
+anthropic-ratelimit-tokens-limit: 60000
+anthropic-ratelimit-tokens-remaining: 60000
+anthropic-ratelimit-tokens-reset: 2026-12-23T20:04:12Z
+request-id: req_011CZkZCu8hGbp5mYRQgUmz9
+anthropic-organization-id: 00000000-0000-0000-0000-000000000000
+anthropic-workspace-id: wrkspc_01AbCdEfGhJkLmNpQrStUvWx

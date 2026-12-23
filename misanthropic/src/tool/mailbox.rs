@@ -6,7 +6,8 @@
 //! [`Result`](crate::tool::Result) in the next message. A [`Notification`] is
 //! the *other* shape: a beat a tool emits on its own schedule (a backgrounded
 //! job reporting in, a periodic reminder), seated by the driver as a [`Message`]
-//! at whichever [`Role`] the model supports.
+//! at whichever [`Role`] the model supports. One that reports the outcome of an
+//! earlier call [names it](Notification::completes).
 //!
 //! A [`Mailbox`] *owns* a channel: a [`Tool`] sends through it and the owner
 //! takes the consumer end once via [`subscribe`](Mailbox::subscribe). Clones and
@@ -18,7 +19,7 @@
 //!
 //! [`Message`]: crate::prompt::message::Message
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, sync::Arc};
 
 use futures::{StreamExt, channel::mpsc, stream::FusedStream};
 
@@ -35,6 +36,7 @@ use crate::prompt::message::{Content, Role};
 /// [`preferred_roles`]: Self::preferred_roles
 #[derive(Debug, Clone)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[non_exhaustive]
 pub struct Notification {
     /// Authoritative origin, stamped by the [`Mailbox`]. A nested
     /// [`ToolBox`](crate::tool::ToolBox) composes it as `parent/child/leaf`.
@@ -44,6 +46,41 @@ pub struct Notification {
     /// Roles the tool would like this seated as, best first. The driver resolves
     /// it against the model; an empty list defers entirely to the driver.
     pub preferred_roles: Vec<Role>,
+    /// The [`Use::id`](crate::tool::Use::id) of the call whose background work
+    /// this completes, or [`None`] for a push no call started (a reminder, a
+    /// tool that is only subscribed to).
+    ///
+    /// On a model with [async tools], a driver that answered that call with
+    /// [`Result::running`](crate::tool::Result::running) may use this to seat
+    /// the push as the call's late result. [`Chat`] doesn't: it seats every
+    /// push as a message.
+    ///
+    /// [async tools]: crate::model::Capabilities::async_tools
+    /// [`Chat`]: <https://docs.rs/misanthropic/latest/misanthropic/chat/struct.Chat.html>
+    pub completes: Option<Cow<'static, str>>,
+}
+
+/// A [`Mailbox`] makes them; these are for a driver's tests.
+impl Notification {
+    /// A push from `source` that [completes](Self::completes) no call.
+    pub fn new(
+        source: impl Into<Arc<str>>,
+        content: impl Into<Content>,
+        preferred_roles: impl Into<Vec<Role>>,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            content: content.into(),
+            preferred_roles: preferred_roles.into(),
+            completes: None,
+        }
+    }
+
+    /// Set the id of the call this [completes](Self::completes).
+    pub fn completes(mut self, call: impl Into<Cow<'static, str>>) -> Self {
+        self.completes = Some(call.into());
+        self
+    }
 }
 
 /// [`Mailbox::send`] failed because every [`Notifications`] consumer has been
@@ -110,15 +147,22 @@ impl Mailbox {
 
     /// Push a [`Notification`], stamping the [`source`](Self::source). Errors
     /// only if every consumer has dropped — see [`MailboxClosed`].
+    ///
+    /// `completes` is the id of the call whose background work this reports,
+    /// or [`None`] if no call started it: see [`Notification::completes`]. A
+    /// `#[method]` gets its call's id from a `#[call_id]` parameter, and
+    /// [`Tool::call`](crate::tool::Tool::call) from its [`Use`].
+    ///
+    /// [`Use`]: crate::tool::Use
     pub fn send(
         &self,
         content: impl Into<Content>,
         preferred_roles: impl Into<Vec<Role>>,
+        completes: Option<Cow<'static, str>>,
     ) -> Result<(), MailboxClosed> {
         let note = Notification {
-            source: Arc::clone(&self.source),
-            content: content.into(),
-            preferred_roles: preferred_roles.into(),
+            completes,
+            ..Notification::new(self.source.clone(), content, preferred_roles)
         };
         self.tx
             .unbounded_send(note)
@@ -250,11 +294,14 @@ mod tests {
         assert!(clone.subscribe().is_none());
         assert_eq!(clone.source(), "tool");
 
-        mailbox.send("one", vec![Role::User]).unwrap();
-        clone.send("two", vec![]).unwrap();
-        assert_eq!(notes.recv().await.unwrap().content.to_string(), "one");
+        mailbox.send("one", [Role::User], None).unwrap();
+        clone.send("two", [], Some("toolu_1".into())).unwrap();
+        let one = notes.recv().await.unwrap();
+        assert_eq!(one.content.to_string(), "one");
+        assert_eq!(one.completes, None);
         let two = notes.next().await.unwrap();
         assert!(two.preferred_roles.is_empty());
+        assert_eq!(two.completes.as_deref(), Some("toolu_1"));
         assert!(matches!(notes.try_recv(), Err(TryRecvError::Empty)));
 
         drop((mailbox, clone));
@@ -263,12 +310,27 @@ mod tests {
         assert!(matches!(notes.try_recv(), Err(TryRecvError::Closed)));
     }
 
+    /// A driver's test makes the same note the mailbox does.
+    #[test]
+    fn a_note_can_be_built() {
+        let mut mailbox = Mailbox::new("bash");
+        let mut notes = mailbox.subscribe().unwrap();
+        mailbox
+            .send("done", [Role::User], Some("toolu_1".into()))
+            .unwrap();
+        assert_eq!(
+            notes.try_recv().unwrap(),
+            Notification::new("bash", "done", [Role::User])
+                .completes("toolu_1")
+        );
+    }
+
     #[test]
     fn send_without_a_subscriber_hands_the_note_back() {
         let mut mailbox = Mailbox::new("tool");
         drop(mailbox.subscribe());
 
-        let MailboxClosed(note) = mailbox.send("lost", vec![]).unwrap_err();
+        let MailboxClosed(note) = mailbox.send("lost", [], None).unwrap_err();
         assert_eq!(note.content.to_string(), "lost");
         assert_eq!(
             MailboxClosed(note).to_string(),

@@ -389,6 +389,21 @@ impl Meta {
     /// How long a batch may take before it expires.
     const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
+    /// Take one off a count of [`Self::stats`], which stops at zero (and logs
+    /// an error) if the API counted fewer than its results hold.
+    fn one_fewer(
+        &mut self,
+        #[cfg_attr(not(feature = "log"), allow(unused_variables))] name: &str,
+        count: fn(&mut Stats) -> &mut u32,
+    ) {
+        let count = count(&mut self.stats);
+        #[cfg(feature = "log")]
+        if *count == 0 {
+            log::error!("meta.stats.{name} underflowed for batch: {}", self.id);
+        }
+        *count = count.saturating_sub(1);
+    }
+
     /// The metadata of a batch submitted now, for tests: still
     /// [`InProgress`](Status::InProgress), and expiring in 24 hours.
     ///
@@ -915,21 +930,9 @@ impl<P> Ready<P> {
 
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
-            let succeeded = self
-                .pending
+            self.pending
                 .meta
-                .stats
-                .succeeded
-                .checked_sub(1)
-                .unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
-                    log::error!(
-                        "meta.stats.succeeded underflowed for batch: {}",
-                        self.pending.meta.id
-                    );
-                    0
-                });
-            self.pending.meta.stats.succeeded = succeeded;
+                .one_fewer("succeeded", |s| &mut s.succeeded);
 
             let prompt =
                 self.pending.prompts.prompts.remove(&id).expect(
@@ -975,21 +978,7 @@ impl<P> Ready<P> {
 
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
-            let errored = self
-                .pending
-                .meta
-                .stats
-                .errored
-                .checked_sub(1)
-                .unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
-                    log::error!(
-                        "meta.stats.errored underflowed for batch: {}",
-                        self.pending.meta.id
-                    );
-                    0
-                });
-            self.pending.meta.stats.errored = errored;
+            self.pending.meta.one_fewer("errored", |s| &mut s.errored);
 
             let prompt =
                 self.pending.prompts.prompts.remove(&id).expect(
@@ -1033,21 +1022,7 @@ impl<P> Ready<P> {
 
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
-            let canceled = self
-                .pending
-                .meta
-                .stats
-                .canceled
-                .checked_sub(1)
-                .unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
-                    log::error!(
-                        "meta.stats.canceled underflowed for batch: {}",
-                        self.pending.meta.id
-                    );
-                    0
-                });
-            self.pending.meta.stats.canceled = canceled;
+            self.pending.meta.one_fewer("canceled", |s| &mut s.canceled);
 
             let prompt =
                 self.pending.prompts.prompts.remove(&id).expect(
@@ -1085,21 +1060,7 @@ impl<P> Ready<P> {
 
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
-            let expired = self
-                .pending
-                .meta
-                .stats
-                .expired
-                .checked_sub(1)
-                .unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
-                    log::error!(
-                        "meta.stats.expired underflowed for batch: {}",
-                        self.pending.meta.id
-                    );
-                    0
-                });
-            self.pending.meta.stats.expired = expired;
+            self.pending.meta.one_fewer("expired", |s| &mut s.expired);
 
             let prompt =
                 self.pending.prompts.prompts.remove(&id).expect(
@@ -1727,6 +1688,7 @@ mod tests {
                 incomplete_content: None,
                 context_management: None,
                 input_transformations: None,
+                meta: Default::default(),
             }),
         );
         results.insert(
@@ -1924,6 +1886,7 @@ mod tests {
             incomplete_content: None,
             context_management: None,
             input_transformations: None,
+            meta: Default::default(),
         }));
         assert!(ok.is_ok());
 

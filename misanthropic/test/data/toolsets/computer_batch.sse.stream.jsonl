@@ -1,0 +1,29 @@
+{"Ok":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011CiKB5fY7tq4L1YW4zc3KB","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":4484,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":4,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}           }}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}      }}
+{"Ok":{"type": "ping"}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I'll run"}    }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" that batch as"} }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" specified."}            }}
+{"Ok":{"type":"content_block_stop","index":0     }}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_011wdVVhWUiu1huqDyfFdLoS","name":"left_click","input":{},"toolset_name":"computer","caller":{"type":"direct"}}        }}
+{"Ok":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}       }}
+{"Ok":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"coordinate\":[100,50],\"text\":\"shift\"}"}      }}
+{"Ok":{"type":"content_block_stop","index":1             }}
+{"Ok":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_01XiRR24tat4J8F2HXPSHhoL","name":"type","input":{},"toolset_name":"computer","caller":{"type":"direct"}}       }}
+{"Ok":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}    }}
+{"Ok":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"text\":\"hello\"}"}             }}
+{"Ok":{"type":"content_block_stop","index":2         }}
+{"Ok":{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_012MtVrhezFoWgFPH2XH155b","name":"key","input":{},"toolset_name":"computer","caller":{"type":"direct"}}     }}
+{"Ok":{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":""}}}
+{"Ok":{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"text\":\"Return\",\"repeat\":2}"}      }}
+{"Ok":{"type":"content_block_stop","index":3}}
+{"Ok":{"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"toolu_01QQdP1XLGscNVY8HgAMUsrz","name":"scroll","input":{},"toolset_name":"computer","caller":{"type":"direct"}}        }}
+{"Ok":{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":""}               }}
+{"Ok":{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"coordinate\":[100,50],\"scroll_direction\":\"down\",\"scroll_amount\":3}"}         }}
+{"Ok":{"type":"content_block_stop","index":4       }}
+{"Ok":{"type":"content_block_start","index":5,"content_block":{"type":"tool_use","id":"toolu_0187Pn2F6YdoRWAoNts97xJN","name":"screenshot","input":{},"toolset_name":"computer","caller":{"type":"direct"}}         }}
+{"Ok":{"type":"content_block_delta","index":5,"delta":{"type":"input_json_delta","partial_json":""}          }}
+{"Ok":{"type":"content_block_delta","index":5,"delta":{"type":"input_json_delta","partial_json":"{}"}             }}
+{"Ok":{"type":"content_block_stop","index":5   }}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":4484,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":184,"output_tokens_details":{"thinking_tokens":0}}    }}
+{"Ok":{"type":"message_stop"              }}

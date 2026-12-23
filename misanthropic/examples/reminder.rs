@@ -115,6 +115,7 @@ impl Reminder {
             let _ = self.mailbox.send(
                 "[reminder] Keep answers concise and on-task.",
                 vec![Role::System, Role::User],
+                None, // no call started this
             );
         }
         Ok(())

@@ -167,6 +167,8 @@ impl Session {
             }
             prompt.tools = None;
             prompt.tool_choice = None;
+            // Each needs its toolset in `tools`.
+            prompt.mcp_servers = None;
         } else if let Some(choice) = &options.tool_choice {
             prompt.tool_choice = Some(choice.clone());
         } else if has_tools {
@@ -234,6 +236,14 @@ impl Session {
             total: TokenCounts::default(),
             dump: None,
         }
+    }
+
+    /// The conversation as it is saved: without the tokens of its MCP
+    /// servers, which nobody reading a transcript needs.
+    pub fn saved(&self) -> Prompt {
+        let mut prompt = self.prompt.clone();
+        prompt.forget_mcp_tokens();
+        prompt
     }
 
     /// Save to `path` after every exchange (shown in the banner).
@@ -344,7 +354,9 @@ impl Session {
             && reply.inner.content.iter().any(|block| {
                 matches!(
                     block,
-                    Block::ToolUse { .. } | Block::ServerToolUse { .. }
+                    Block::ToolUse { .. }
+                        | Block::ServerToolUse { .. }
+                        | Block::McpToolUse { .. }
                 )
             })
         {
@@ -376,7 +388,11 @@ impl Session {
                 let n = receipts.len();
                 self.prompt
                     .seat((Role::User, Content(receipts)), &mut self.pending)?;
-                Ok(Reply::Caught(n))
+                // A server call beside them runs now, before anyone speaks.
+                Ok(match self.paused_tail() {
+                    true => Reply::Paused,
+                    false => Reply::Caught(n),
+                })
             }
             Disposition::Paused => Ok(Reply::Paused),
             Disposition::Clipped => Ok(Reply::Cut(format!(
@@ -388,35 +404,11 @@ impl Session {
         }
     }
 
-    /// Whether the conversation ends in a paused turn: an assistant turn
-    /// with a server tool call that has no result yet. The model must be
-    /// let finish it before anything else is said.
+    /// Whether the API has a server tool still to run in the turn the
+    /// conversation ends on: paused, or waiting for the receipts of the calls
+    /// beside it. The model must be let finish before anything else is said.
     pub fn paused_tail(&self) -> bool {
-        let Some(last) = self
-            .prompt
-            .messages
-            .last()
-            .filter(|m| m.role == Role::Assistant)
-        else {
-            return false;
-        };
-        // Server results answer by `tool_use_id`; read it off the wire
-        // shape, which every result block shares.
-        let blocks: Vec<serde_json::Value> = last
-            .content
-            .iter()
-            .filter_map(|block| serde_json::to_value(block).ok())
-            .collect();
-        let answered: Vec<&str> = blocks
-            .iter()
-            .filter_map(|b| b.get("tool_use_id").and_then(|id| id.as_str()))
-            .collect();
-        last.content.iter().any(|block| match block {
-            Block::ServerToolUse { call } => {
-                !answered.contains(&call.id.as_ref())
-            }
-            _ => false,
-        })
+        !self.prompt.unfinished_server_tool_uses().is_empty()
     }
 
     /// What the browser is shown: the visible messages, less the blocks
@@ -541,7 +533,7 @@ fn describe_choice(choice: Option<&tool::Choice>) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use misanthropic::tool::CustomMethodDef;
+    use misanthropic::tool::{CustomMethodDef, McpServer};
 
     use super::*;
 
@@ -698,7 +690,7 @@ pub(crate) mod tests {
     #[test]
     fn clear_tools_strips_tools_and_choice() {
         let session = Session::loaded(
-            transcript(),
+            transcript().add_mcp_server(McpServer::new("a", "https://a.test")),
             "dump.json".into(),
             vec![],
             settings(Options {
@@ -709,6 +701,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(session.prompt.tools.is_none());
         assert!(session.prompt.tool_choice.is_none());
+        assert!(session.prompt.mcp_servers.is_none());
     }
 
     #[test]
@@ -899,6 +892,27 @@ pub(crate) mod tests {
             Session::loaded(transcript(), "dump.json".into(), vec![], settings)
                 .unwrap();
         assert!(session.view().system.is_some());
+    }
+
+    /// A search called beside a client tool runs once that has its receipt,
+    /// and only then may the person go on.
+    #[test]
+    fn a_waiting_server_call_is_let_run_first() {
+        let captured = |json| serde_json::from_str(json).unwrap();
+        let mixed: response::Message = captured(include_str!(
+            "../../../misanthropic/test/data/waiting/mixed.response.json"
+        ));
+        let mut session = Session::fresh(Settings::default());
+        session.seat_user("Go.".into()).unwrap();
+        assert_eq!(session.seat_reply(mixed).unwrap(), Reply::Paused);
+        assert!(session.paused_tail());
+        assert_eq!(receipts(session.prompt.messages.last().unwrap()).len(), 1);
+        let answered = captured(include_str!(
+            "../../../misanthropic/test/data/waiting/answered.response.json"
+        ));
+        assert_eq!(session.seat_reply(answered).unwrap(), Reply::Done);
+        session.seat_user("Thanks.".into()).unwrap();
+        session.prompt.check_turn_order().unwrap();
     }
 
     #[test]

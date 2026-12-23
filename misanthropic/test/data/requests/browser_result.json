@@ -1,0 +1,189 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 200,
+  "thinking": {
+    "type": "disabled"
+  },
+  "tools": [
+    {
+      "type": "browser_toolset_20260801",
+      "configs": {
+        "read_console": {
+          "enabled": true
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "In one turn, as one batch: navigate to https://example.com, read the page's interactive elements, open a new tab, scroll down at (200, 300), then take a screenshot. Do nothing else."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "I'll run those steps as one batch."
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_0164bwJEMnroVcNR3MV5LqEP",
+          "name": "navigate",
+          "input": {
+            "url": "https://example.com"
+          },
+          "toolset_name": "browser",
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_011PPNgms7KZZcKYBove3CTt",
+          "name": "read_page",
+          "input": {
+            "filter": "interactive"
+          },
+          "toolset_name": "browser",
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01L88kn7CP884Dw5dRDehnfd",
+          "name": "new_tab",
+          "input": {},
+          "toolset_name": "browser",
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01UG7sixKm3hxcX6YS6dMLkC",
+          "name": "scroll",
+          "input": {
+            "target": {
+              "type": "coordinate",
+              "x": 200,
+              "y": 300
+            },
+            "scroll_direction": "down"
+          },
+          "toolset_name": "browser",
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_011wshbqM9wTz2RmwGUbv1FR",
+          "name": "screenshot",
+          "input": {},
+          "toolset_name": "browser",
+          "caller": {
+            "type": "direct"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_0164bwJEMnroVcNR3MV5LqEP",
+          "toolset_name": "browser",
+          "content": [
+            {
+              "type": "text",
+              "text": "Navigated to https://example.com/"
+            },
+            {
+              "type": "browser_state",
+              "tabs": [
+                {
+                  "tab_id": "tab-1",
+                  "title": "Example Domain",
+                  "url": "https://example.com/",
+                  "active": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_011PPNgms7KZZcKYBove3CTt",
+          "toolset_name": "browser",
+          "content": [
+            {
+              "type": "text",
+              "text": "link \"Learn more\" [ref_1]"
+            }
+          ]
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01L88kn7CP884Dw5dRDehnfd",
+          "toolset_name": "browser",
+          "content": [
+            {
+              "type": "browser_state",
+              "tabs": [
+                {
+                  "tab_id": "tab-1",
+                  "title": "Example Domain",
+                  "url": "https://example.com/"
+                },
+                {
+                  "tab_id": "tab-2",
+                  "title": "",
+                  "url": "about:blank",
+                  "active": true
+                }
+              ],
+              "state_changes": [
+                {
+                  "type": "tab_opened",
+                  "tab_id": "tab-2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01UG7sixKm3hxcX6YS6dMLkC",
+          "toolset_name": "browser",
+          "content": [
+            {
+              "type": "text",
+              "text": "OK"
+            }
+          ]
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_011wshbqM9wTz2RmwGUbv1FR",
+          "toolset_name": "browser",
+          "content": [
+            {
+              "type": "image",
+              "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAUAAAADwAQAAAABZVoDGAAAANklEQVR42u3KMQEAAAwCIPuX1gr7BzfpUURRFEVRFEVRFEVRFEVRFEVRFEVRFEVRFEVRFMXPcYUzXKyOfwj7AAAAAElFTkSuQmCC"
+              }
+            }
+          ],
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ]
+}

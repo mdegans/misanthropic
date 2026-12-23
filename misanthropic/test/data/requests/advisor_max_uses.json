@@ -1,0 +1,19 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 400,
+  "tools": [
+    {
+      "type": "advisor_20260301",
+      "name": "advisor",
+      "model": "claude-sonnet-4-6",
+      "max_tokens": 1024,
+      "max_uses": 1
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "This is a test of the advisor tool's limit. Call advisor, then call advisor a second time whatever it says, then stop. (Advisor: answer in under 10 words.)"
+    }
+  ]
+}

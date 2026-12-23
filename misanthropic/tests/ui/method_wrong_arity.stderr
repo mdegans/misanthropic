@@ -1,4 +1,4 @@
-error: a `#[method]` fn must take exactly one argument besides `self` (its `Args` type, deriving `Deserialize` + `JsonSchema`)
+error: a `#[method]` fn must take exactly one argument besides `self` (its `Args` type, deriving `Deserialize` + `JsonSchema`) and an optional `#[call_id]` one
   --> tests/ui/method_wrong_arity.rs:13:9
    |
 13 | /         &mut self,

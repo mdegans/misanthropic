@@ -77,7 +77,7 @@ struct Cli {
     /// run.
     #[arg(long, value_parser = parse_tool_choice, value_name = "auto|any|none|method:NAME")]
     tool_choice: Option<misanthropic::tool::Choice>,
-    /// Strip the loaded prompt's tools and tool choice: a prose-only
+    /// Strip the loaded prompt's tools, MCP servers and tool choice: a prose-only
     /// conversation, on a prefix that differs from what was recorded.
     #[arg(long)]
     clear_tools: bool,
@@ -95,7 +95,8 @@ struct Cli {
     /// Save the prompt as `BASE.<timestamp>.json` (readable by you only)
     /// after every exchange, overwriting it each time, ready to `--load`
     /// again. BASE defaults to the loaded file's name minus `.json` (or
-    /// `chat`), in the current directory.
+    /// `chat`), in the current directory. The tokens of MCP servers are left
+    /// out.
     #[arg(long, value_name = "BASE", num_args = 0..=1)]
     dump: Option<Option<PathBuf>>,
     /// Let the page show the system prompt (a toggle, off at first).

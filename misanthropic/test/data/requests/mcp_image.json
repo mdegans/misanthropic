@@ -1,0 +1,58 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 1000,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Call hf_fs once with operations [{\"cmd\":\"attach\",\"args\":[\"hf://datasets/hf-internal-testing/diffusers-images/repaint/mask_256.png\"]}]. Then say in five words or fewer what the image shows."
+    }
+  ],
+  "mcp_servers": [
+    {
+      "type": "url",
+      "url": "https://huggingface.co/mcp",
+      "name": "hugging-face"
+    }
+  ],
+  "tools": [
+    {
+      "type": "mcp_toolset",
+      "mcp_server_name": "hugging-face",
+      "tools": [
+        {
+          "name": "hf_fs",
+          "description": "Read files on the Hugging Face Hub.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "operations": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "cmd": {
+                      "type": "string"
+                    },
+                    "args": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "cmd",
+                    "args"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "operations"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

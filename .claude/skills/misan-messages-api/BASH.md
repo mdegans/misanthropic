@@ -81,7 +81,8 @@ typed `RichBash` tool (the `#[tool]` Tool/Method split, `derive` + `tokio`)
 exposes `bash__run` (with `background`/`timeout_secs`), `bash__restart`,
 `bash__check_output`, and `bash__kill` as separate flat-schema methods — and a
 backgrounded `run` *calls back*, pushing the result as a `User` notification via
-its `Mailbox` when the job finishes (no polling). See
+its `Mailbox` when the job finishes (no polling). The `Notification` names the
+`run` call that started the job in `completes`. See
 `misanthropic/examples/bash_background.rs`.
 
 Implement `BashSandbox` yourself to back bash with a different isolation

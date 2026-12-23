@@ -52,11 +52,12 @@ const MEMORY_ROOT: &str = "/memories";
 ///
 /// [`model::Model`]: crate::model::Model
 /// [`Caller`]: crate::tool::Caller
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, derive_more::From)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(untagged)]
 pub enum Command {
     /// A command with typed support.
+    #[from]
     Known(Known),
     /// An unrecognized command, kept verbatim so it round-trips. Handle it
     /// yourself or return an error to the model.
@@ -856,7 +857,7 @@ mod tests {
             )
             .await;
 
-        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.is_error(), "{}", result.content);
         assert!(dir.path().join("note.md").exists());
     }
 
@@ -893,7 +894,7 @@ mod tests {
             )
             .await;
 
-        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.is_error(), "{}", result.content);
         assert!(dir.path().join("nested.md").exists());
     }
 
@@ -924,7 +925,7 @@ mod tests {
             }
             other => panic!("expected one text block, got {other:?}"),
         };
-        (result.is_error, text)
+        (result.is_error(), text)
     }
 
     #[cfg(feature = "memory-fs")]

@@ -23,6 +23,9 @@
 // (e.g. the `Notepad` tool). Same trick `serde` uses for `serde_derive`.
 extern crate self as misanthropic;
 
+pub mod account;
+pub use account::{UserProfileId, WorkspaceId};
+
 pub mod beta;
 pub use beta::Beta;
 
@@ -51,9 +54,13 @@ pub use page::Page;
 pub mod prompt;
 pub use prompt::{CachedPrompt, Prompt};
 
-/// Purely for doc testing the skill files
+/// Purely for doc testing the skill files in `.claude/skills` (not the Skills
+/// API, which is [`skills`]).
 #[cfg(feature = "__skills")]
+mod skill_docs;
+
 pub mod skills;
+pub use skills::SkillId;
 
 pub mod stream;
 pub use stream::Stream;
@@ -64,7 +71,7 @@ pub use tool::Tool;
 pub mod response;
 pub use response::Response;
 
-pub(crate) mod timestamp;
+pub mod timestamp;
 
 pub mod version;
 pub use version::ApiVersion;

@@ -1,0 +1,24 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 3000,
+  "thinking": {
+    "type": "disabled"
+  },
+  "tools": [
+    {
+      "type": "computer_toolset_20260801",
+      "allowed_callers": [
+        "direct"
+      ],
+      "cache_control": {
+        "type": "ephemeral"
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "This is a tool-call test. In one turn, as one batch, call each of these tools exactly once, filling in every optional parameter with a plausible value: cursor_position, double_click, hold_key, key, left_click, left_click_drag, left_mouse_down, left_mouse_up, middle_click, mouse_move, right_click, screenshot, scroll, triple_click, type, wait, zoom"
+    }
+  ]
+}

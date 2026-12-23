@@ -1,0 +1,1 @@
+{"type":"error","error":{"type":"invalid_request_error","message":"messages.6.content.0: `tool_result` for `tool_use` id `toolu_01R1JvyxmbzvmsRKAo1q5p79` was sent after the call ended. A `tool_result` without `status: \"running\"` ends a call."},"request_id":"req_011CSYNTHETICSYNTHETIC00"}

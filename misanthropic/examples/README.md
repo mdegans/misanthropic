@@ -35,9 +35,11 @@ the `Chat` loop's tracing: `RUST_LOG=debug just run-example bash_background`.
 | `tool_search` | The tool-search server tool over a large, `defer_loading` tool set. | `client, derive` |
 | `web_search` | The `web_search` server tool. | `client` |
 | `web_fetch` | The `web_fetch` server tool, paired with `web_search`. | `client` |
+| `advisor` | The advisor tool — a small model consults a more capable one mid-turn. | `client` |
 | `code_execution` | The `code_execution` server tool — bash + file editing in a sandbox container. | `client` |
 | `programmatic_tool_calling` | The `code_execution` tool calling a custom `.programmatic()` tool from inside the container (PTC). | `client` |
 | `files` | **The Files API** — upload a file, ask about it with citations, delete it. | `client` |
+| `skills` | **The Skills API** — upload an Agent Skill, let the model use it in the code execution container, delete it. | `client` |
 | `neologism` | A non-streaming `Client::message` call with a custom system prompt. | `client` |
 | `batch_haiku` | **The Batch API** — submit many prompts at half price via `Client::tagged_batch`, poll with `Client::batch_poll`, match results back by id. (To list, cancel or delete batches, see the `batch` module's docs.) | `batch` |
 | `prompt_caching` | **Prompt caching** with `CachedPrompt` — cache the crate's own docs as a frozen prefix, then watch `cache write` flip to `cache read` across turns. | `client` |

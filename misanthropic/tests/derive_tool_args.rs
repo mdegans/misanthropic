@@ -163,7 +163,7 @@ mod hand_written_method {
                 .with_id("id"),
             )
             .await;
-        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.is_error(), "{}", result.content);
         assert_eq!(result.content.to_string(), "Hello, world!");
     }
 }

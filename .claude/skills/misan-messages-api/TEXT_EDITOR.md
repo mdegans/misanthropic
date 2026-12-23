@@ -3,8 +3,8 @@
 The `text_editor` tool (`str_replace_based_edit_tool`, feature `text-editor` for
 the typed `Command` + definition) is the sibling of [`memory`](MEMORY.md):
 another **client-executed predefined tool**. Anthropic defines the schema (added
-by versioned name via `TextEditor::latest()` — `text_editor_20250728`, the
-Claude-4 line); the model emits an ordinary `tool_use` that *you* execute and
+by versioned name via `TextEditor::latest()` — `text_editor_20250728`, the one
+version current models take); the model emits an ordinary `tool_use` that *you* execute and
 answer with a `tool::Result`.
 
 `tool::text_editor::FsEditorBackend` (feature `text-editor-fs`, async on tokio)

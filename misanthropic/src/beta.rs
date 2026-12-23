@@ -108,6 +108,45 @@ pub enum Beta {
     /// [message threads]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
     /// [`Prompt::thread`]: crate::Prompt::thread
     MessageThreads,
+    /// `mcp-client-2025-11-20`: the [MCP connector], configured by an
+    /// [`McpToolset`]. The three `McpClient*` flags are versions of one
+    /// feature: a request takes **exactly one**, and sending two is a 400.
+    ///
+    /// [MCP connector]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector#mcp-beta-headers>
+    /// [`McpToolset`]: crate::tool::McpToolset
+    McpClient20251120,
+    /// `mcp-client-2026-09-15`: [`McpClient20251120`] plus pinned tool lists.
+    /// A response records each tool list the API fetched in a
+    /// [`Block::McpToolListing`]. Not on Claude Platform on AWS or Microsoft
+    /// Foundry.
+    ///
+    /// [`McpClient20251120`]: Self::McpClient20251120
+    /// [`Block::McpToolListing`]: crate::prompt::message::Block::McpToolListing
+    McpClient20260915,
+    /// `mcp-client-2026-11-21`, the current version:
+    /// [`McpClient20260915`](Self::McpClient20260915) plus the images MCP
+    /// tools return, for the model and in the
+    /// [`Block::McpToolResult`](crate::prompt::message::Block::McpToolResult).
+    McpClient20261121,
+    /// `advisor-tool-2026-03-01`: the [`Advisor`](crate::tool::Advisor) tool,
+    /// and its results in a conversation it is no longer offered to.
+    AdvisorTool,
+    /// `computer-use-2025-11-24`: the `computer_20251124` [computer use
+    /// tool], a `tool::Computer`. The toolset that succeeds it needs no flag.
+    ///
+    /// [computer use tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#earlier-tool-versions>
+    ComputerUse20251124,
+    /// `computer-use-2025-01-24`: the `computer_20250124` one before it, for
+    /// Claude Haiku 4.5.
+    ComputerUse20250124,
+    /// `user-profiles-billing-2026-10-01`: a [`BillingPolicy`], which bills
+    /// the customer behind a user profile. Without the flag the API refuses
+    /// a request that sets one, whoever it bills. Attributing requests to a
+    /// [`UserProfileId`] needs no flag.
+    ///
+    /// [`BillingPolicy`]: crate::prompt::BillingPolicy
+    /// [`UserProfileId`]: crate::UserProfileId
+    UserProfilesBilling,
     /// Any other flag, by its exact id.
     Custom(Cow<'static, str>),
 }
@@ -129,6 +168,13 @@ impl Beta {
         Self::ThinkingDisplayTitles,
         Self::ThinkingDisplayUpdates,
         Self::MessageThreads,
+        Self::McpClient20251120,
+        Self::McpClient20260915,
+        Self::McpClient20261121,
+        Self::AdvisorTool,
+        Self::ComputerUse20251124,
+        Self::ComputerUse20250124,
+        Self::UserProfilesBilling,
     ];
 
     /// The flag's id as it is sent in the header.
@@ -156,6 +202,13 @@ impl Beta {
                 "thinking-display-updates-2026-08-18"
             }
             Self::MessageThreads => "message-threads-2026-08-12",
+            Self::McpClient20251120 => "mcp-client-2025-11-20",
+            Self::McpClient20260915 => "mcp-client-2026-09-15",
+            Self::McpClient20261121 => "mcp-client-2026-11-21",
+            Self::AdvisorTool => "advisor-tool-2026-03-01",
+            Self::ComputerUse20251124 => "computer-use-2025-11-24",
+            Self::ComputerUse20250124 => "computer-use-2025-01-24",
+            Self::UserProfilesBilling => "user-profiles-billing-2026-10-01",
             Self::Custom(name) => name,
         }
     }

@@ -1,0 +1,19 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 256,
+  "tools": [
+    {
+      "type": "computer_20250124",
+      "name": "computer",
+      "display_width_px": 1024,
+      "display_height_px": 768,
+      "display_number": 1
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Left click at (100, 50) holding shift."
+    }
+  ]
+}

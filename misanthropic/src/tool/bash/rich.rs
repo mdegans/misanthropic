@@ -16,8 +16,14 @@
 //! the job finishes — so the model is told, instead of polling. `check_output`
 //! remains for peeking at a running job's output meanwhile. The watcher needs
 //! the `tokio` feature (this whole module is gated on it).
+//!
+//! Every watched job gets exactly one such note, which [completes] its `run`
+//! call: also if the job is killed, or can't be watched to its end. So a
+//! driver that waits for it doesn't wait forever.
+//!
+//! [completes]: crate::tool::Notification::completes
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -80,9 +86,16 @@ pub struct RichBash {
     /// [`ToolBox`](crate::tool::ToolBox), `connect` swaps this for the box's
     /// aggregate handle.
     mailbox: Mailbox,
-    /// One completion-watcher task per in-flight background job, aborted on
-    /// `kill` and at teardown.
-    watchers: HashMap<u64, JoinHandle<()>>,
+    /// One completion-watcher per in-flight background job, aborted on `kill`
+    /// and at teardown.
+    watchers: HashMap<u64, Watcher>,
+}
+
+/// The task that waits for a background job, and the `run` call that started
+/// the job, which its one note completes.
+struct Watcher {
+    task: JoinHandle<()>,
+    call_id: Cow<'static, str>,
 }
 
 impl RichBash {
@@ -99,19 +112,42 @@ impl RichBash {
     /// follows the job over an independent connection ([`BashSandbox::watch`])
     /// and pushes the result as a `User` notification when it finishes. A no-op
     /// if the sandbox can't watch out-of-band (jobs stay `check_output`-only).
-    fn watch_job(&mut self, job: u64) {
+    /// `call_id` is the `run` call that started it, which the note
+    /// [completes](crate::tool::Notification::completes).
+    fn watch_job(&mut self, job: u64, call_id: Cow<'static, str>) {
         let Some(future) = self.sandbox.watch(job) else {
             return;
         };
         // A send-only handle on the same channel, owned by the watcher task.
         let mailbox = self.mailbox.derive(self.mailbox.source().to_string());
-        let handle = tokio::spawn(async move {
-            if let Ok(result) = future.await {
-                let _ = mailbox
-                    .send(completion_note(job, &result), vec![Role::User]);
-            }
+        let id = call_id.clone();
+        let task = tokio::spawn(async move {
+            let note = match future.await {
+                Ok(result) => completion_note(job, &result),
+                Err(error) => format!(
+                    "background job {job} can no longer be watched ({error}), \
+                     and may still run: see check_output"
+                ),
+            };
+            // No one is subscribed: there is no one to tell.
+            let _ = mailbox.send(note, [Role::User], Some(id));
         });
-        self.watchers.insert(job, handle);
+        self.watchers.insert(job, Watcher { task, call_id });
+    }
+
+    /// Stop watching `job`, which was killed, and say so in its watcher's
+    /// place unless that had its say already.
+    async fn unwatch_killed(&mut self, job: u64) {
+        let Some(Watcher { task, call_id }) = self.watchers.remove(&job) else {
+            return;
+        };
+        task.abort();
+        // The task sends its note without a pause after the job's end, so a
+        // cancelled one has sent none.
+        if task.await.is_err_and(|error| error.is_cancelled()) {
+            let note = format!("background job {job} was killed");
+            let _ = self.mailbox.send(note, [Role::User], Some(call_id));
+        }
     }
 }
 
@@ -121,7 +157,11 @@ impl RichBash {
     /// long-running, set `background: true` — you'll be notified when it
     /// finishes, so you don't have to wait or poll.
     #[method]
-    async fn run(&mut self, args: Run) -> Result<Content, Content> {
+    async fn run(
+        &mut self,
+        args: Run,
+        #[call_id] call_id: Cow<'static, str>,
+    ) -> Result<Content, Content> {
         let command = Command::Known(Known::Run {
             command: args.command.into(),
             background: args.background,
@@ -134,7 +174,7 @@ impl RichBash {
                 if result.running
                     && let Some(job) = result.job
                 {
-                    self.watch_job(job);
+                    self.watch_job(job, call_id);
                 }
                 Ok(result.render().into())
             }
@@ -169,9 +209,7 @@ impl RichBash {
     async fn kill(&mut self, args: Kill) -> Result<Content, Content> {
         match self.sandbox.kill(args.job).await {
             Ok(()) => {
-                if let Some(handle) = self.watchers.remove(&args.job) {
-                    handle.abort();
-                }
+                self.unwatch_killed(args.job).await;
                 Ok(format!("killed background job {}", args.job).into())
             }
             Err(e) => Err(e.to_string().into()),
@@ -188,8 +226,8 @@ impl RichBash {
     /// Abort outstanding watchers, then tear the sandbox down.
     #[on_teardown]
     async fn stop(&mut self, _prompt: &mut Prompt) -> Result<(), BoxError> {
-        for (_, handle) in self.watchers.drain() {
-            handle.abort();
+        for (_, watcher) in self.watchers.drain() {
+            watcher.task.abort();
         }
         self.sandbox.teardown().await?;
         Ok(())
@@ -239,11 +277,21 @@ mod tests {
 
     /// A scripted sandbox: `run` of a command starting with `bg` backgrounds
     /// as job 7, `fail` makes every operation error, and `watch` (when on)
-    /// resolves at once with a finished job.
+    /// resolves at once with a finished job, or as `watched` says.
     #[derive(Default)]
     struct Fake {
         fail: bool,
         watch: bool,
+        watched: Watched,
+    }
+
+    /// How watching a job goes.
+    #[derive(Clone, Copy, Default)]
+    enum Watched {
+        #[default]
+        Finishes,
+        Fails,
+        Runs,
     }
 
     impl Fake {
@@ -317,8 +365,16 @@ mod tests {
         ) -> Option<
             futures::future::BoxFuture<'static, Result<ExecResult, BashError>>,
         > {
+            let watched = self.watched;
             self.watch.then(|| {
-                Box::pin(async {
+                Box::pin(async move {
+                    match watched {
+                        Watched::Finishes => {}
+                        Watched::Fails => {
+                            return Err(BashError::Backend("gone".into()));
+                        }
+                        Watched::Runs => std::future::pending().await,
+                    }
                     Ok(ExecResult {
                         stdout: "built".into(),
                         stderr: "1 warning".into(),
@@ -338,7 +394,7 @@ mod tests {
         let result = tool
             .call(Use::new(format!("bash__{method}"), input).with_id("id"))
             .await;
-        (result.is_error, result.content.to_string())
+        (result.is_error(), result.content.to_string())
     }
 
     #[test]
@@ -384,6 +440,7 @@ mod tests {
         assert!(!err);
         let note = notes.recv().await.expect("a completion note");
         assert_eq!(note.preferred_roles, [Role::User]);
+        assert_eq!(note.completes.as_deref(), Some("id"), "the run call");
         assert_eq!(
             note.content.to_string(),
             "background job 7 finished (exit 0):\nbuilt\n1 warning"
@@ -398,6 +455,42 @@ mod tests {
         assert!(!err && text.contains("restarted"), "{text}");
 
         tool.on_teardown(&mut prompt).await.unwrap();
+    }
+
+    /// A driver that answered `run` with a running result waits for the note
+    /// that completes it: one comes however the job ends, and only one.
+    #[tokio::test]
+    async fn a_killed_or_lost_job_completes_its_call() {
+        for (watched, kill, says) in [
+            (Watched::Runs, true, "background job 7 was killed"),
+            (Watched::Fails, false, "can no longer be watched"),
+            (Watched::Fails, true, "can no longer be watched"),
+            (Watched::Finishes, true, "background job 7 finished"),
+        ] {
+            let mut tool = RichBash::new(Fake {
+                watch: true,
+                watched,
+                ..Default::default()
+            });
+            let mut notes = Tool::subscribe(&mut tool).unwrap();
+            call(&mut tool, "run", json!({ "command": "bg a" })).await;
+            let ended = !matches!(watched, Watched::Runs);
+            let mut note = None;
+            if ended {
+                note = notes.recv().await;
+            }
+            if kill {
+                call(&mut tool, "kill", json!({ "job": 7 })).await;
+            }
+            if !ended {
+                note = notes.recv().await;
+            }
+            let note = note.unwrap();
+            assert_eq!(note.completes.as_deref(), Some("id"), "{says}");
+            let text = note.content.to_string();
+            assert!(text.contains(says), "{text}");
+            assert!(notes.try_recv().is_err(), "one note");
+        }
     }
 
     #[tokio::test]

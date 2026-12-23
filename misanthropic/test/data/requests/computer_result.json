@@ -1,0 +1,170 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 200,
+  "thinking": {
+    "type": "disabled"
+  },
+  "tools": [
+    {
+      "type": "computer_toolset_20260801",
+      "configs": {
+        "zoom": {
+          "enabled": true
+        },
+        "wait": {
+          "enabled": false
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "In one turn, as one batch: left click at (100, 50) holding shift, type hello, press Return twice with one key call, scroll down 3 at (100, 50), then take a screenshot. Do nothing else."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "I'll run that batch as one call."
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01MoCA6UWGrdVzMZgZdkDhFS",
+          "name": "left_click",
+          "input": {
+            "coordinate": [
+              100,
+              50
+            ],
+            "text": "shift"
+          },
+          "toolset_name": "computer",
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01PwDd4hYZbdmJHY65TjbssM",
+          "name": "type",
+          "input": {
+            "text": "hello"
+          },
+          "toolset_name": "computer",
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01NxjdLT2Xu4vSaZeAauouEj",
+          "name": "key",
+          "input": {
+            "text": "Return",
+            "repeat": 2
+          },
+          "toolset_name": "computer",
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01QrtGZCdGth4J12EXqg4pDd",
+          "name": "scroll",
+          "input": {
+            "coordinate": [
+              100,
+              50
+            ],
+            "scroll_direction": "down",
+            "scroll_amount": 3
+          },
+          "toolset_name": "computer",
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_016Xuqqv8bNrHbJRBMuUVCAb",
+          "name": "screenshot",
+          "input": {},
+          "toolset_name": "computer",
+          "caller": {
+            "type": "direct"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01MoCA6UWGrdVzMZgZdkDhFS",
+          "toolset_name": "computer",
+          "content": [
+            {
+              "type": "text",
+              "text": "OK"
+            }
+          ]
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01PwDd4hYZbdmJHY65TjbssM",
+          "toolset_name": "computer",
+          "content": [
+            {
+              "type": "text",
+              "text": "OK"
+            }
+          ]
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01NxjdLT2Xu4vSaZeAauouEj",
+          "toolset_name": "computer",
+          "content": [
+            {
+              "type": "text",
+              "text": "OK"
+            }
+          ]
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01QrtGZCdGth4J12EXqg4pDd",
+          "toolset_name": "computer",
+          "content": [
+            {
+              "type": "text",
+              "text": "OK"
+            }
+          ]
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_016Xuqqv8bNrHbJRBMuUVCAb",
+          "toolset_name": "computer",
+          "content": [
+            {
+              "type": "image",
+              "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAUAAAADwAQAAAABZVoDGAAAANklEQVR42u3KMQEAAAwCIPuX1gr7BzfpUURRFEVRFEVRFEVRFEVRFEVRFEVRFEVRFEVRFMXPcYUzXKyOfwj7AAAAAElFTkSuQmCC"
+              }
+            }
+          ],
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ]
+}

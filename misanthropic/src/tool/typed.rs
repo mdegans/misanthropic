@@ -82,6 +82,24 @@ pub trait ToolArgs:
     /// [strict tool use]: <https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/strict-tool-use>
     const STRICT: bool = false;
 
+    /// Read `Self` from a call's [`Use::input`], or say why not in words the
+    /// model can correct itself by, naming the offending field.
+    fn from_input(
+        input: serde_json::Value,
+    ) -> std::result::Result<Self, Content> {
+        // `serde_path_to_error` augments the message with the path to the
+        // offending field.
+        serde_path_to_error::deserialize(input).map_err(|err| {
+            let path = err.path().to_string();
+            let message = err.into_inner().to_string();
+            if path.is_empty() {
+                format!("Invalid arguments: {message}").into()
+            } else {
+                format!("Invalid arguments at `{path}`: {message}").into()
+            }
+        })
+    }
+
     /// JSON Schema for `Self`, with subschemas inlined and sanitized for
     /// Anthropic. See [`schema_for`](crate::prompt::output::schema_for) —
     /// which explains why inlining matters under [`STRICT`](Self::STRICT) —
@@ -145,7 +163,8 @@ pub trait ToolArgs:
 ///
 /// Return `Ok` with anything `Into<Content>` (a `&str`, `String`, image
 /// [`Block`](crate::prompt::message::Block), …) for success, or `Err` for an
-/// error result — [`Typed`] attaches the `tool_use_id` and sets `is_error`.
+/// error result — [`Typed`] attaches the `tool_use_id` and marks the
+/// error.
 #[async_trait::async_trait]
 pub trait Method<S: Send>: Send + Sync {
     /// The arguments this method takes.
@@ -161,20 +180,22 @@ pub trait Method<S: Send>: Send + Sync {
 
 /// Object-safe erasure of a [`Method`] so methods with different
 /// [`Args`](Method::Args) types share one `Vec<Box<dyn ErasedMethod<S>>>`.
-/// Blanket-implemented for every [`Method`]; you never implement this directly.
+/// Blanket-implemented for every [`Method`]. Implement it directly only for a
+/// method that needs the [`Use`] itself, as `#[tool]` does for one with a
+/// `#[call_id]` parameter.
 #[async_trait::async_trait]
 pub trait ErasedMethod<S>: Send + Sync {
     /// Method name (cheap; for routing). See [`ToolArgs::NAME`].
     fn name(&self) -> &'static str;
     /// The wire [`CustomMethodDef`] (builds the schema). See [`ToolArgs::definition`].
     fn definition(&self) -> CustomMethodDef;
-    /// Deserialize `input` into the method's `Args` and run it, returning the
-    /// result content and whether it is an error.
+    /// Read the method's `Args` from the `call` (see
+    /// [`ToolArgs::from_input`]) and run it. `Err` is an error result.
     async fn dispatch(
         &self,
         state: &mut S,
-        input: serde_json::Value,
-    ) -> (Content, bool);
+        call: Use,
+    ) -> std::result::Result<Content, Content>;
 }
 
 #[async_trait::async_trait]
@@ -190,28 +211,9 @@ impl<S: Send, M: Method<S>> ErasedMethod<S> for M {
     async fn dispatch(
         &self,
         state: &mut S,
-        input: serde_json::Value,
-    ) -> (Content, bool) {
-        // `serde_path_to_error` augments the message with the path to the
-        // offending field so the model can correct itself.
-        let args: M::Args = match serde_path_to_error::deserialize(input) {
-            Ok(args) => args,
-            Err(err) => {
-                let path = err.path().to_string();
-                let message = err.into_inner().to_string();
-                let content = if path.is_empty() {
-                    format!("Invalid arguments: {message}")
-                } else {
-                    format!("Invalid arguments at `{path}`: {message}")
-                };
-                return (content.into(), true);
-            }
-        };
-
-        match self.run(state, args).await {
-            Ok(content) => (content, false),
-            Err(content) => (content, true),
-        }
+        call: Use,
+    ) -> std::result::Result<Content, Content> {
+        self.run(state, M::Args::from_input(call.input)?).await
     }
 }
 
@@ -299,15 +301,20 @@ pub async fn dispatch_methods<M: Methods + Send>(
     let target = call.name.rsplit(ToolBox::SEP).next().unwrap_or(&call.name);
     match handlers.iter().find(|m| m.name() == target) {
         Some(method) => {
-            let (content, is_error) = method.dispatch(tool, call.input).await;
-            let result = tool::Result::new(call.id, content);
-            if is_error { result.error() } else { result }
+            // `dispatch` takes the call: what answers it is filled in after.
+            let mut result = call.result(Content(Vec::new()));
+            let outcome = method.dispatch(tool, call).await;
+            let failed = outcome.is_err();
+            result.content = outcome.unwrap_or_else(|content| content);
+            if failed { result.error() } else { result }
         }
-        None => tool::Result::new(
-            call.id,
-            format!("Method `{}` not found on `{}`.", call.name, M::NAME),
-        )
-        .error(),
+        None => call
+            .result(format!(
+                "Method `{}` not found on `{}`.",
+                call.name,
+                M::NAME
+            ))
+            .error(),
     }
 }
 
@@ -443,14 +450,14 @@ mod tests {
         let r = tool
             .call(call_with("push", serde_json::json!({"note": "hi"})))
             .await;
-        assert!(!r.is_error, "{}", r.content);
+        assert!(!r.is_error(), "{}", r.content);
         assert_eq!(tool.0.notes, vec!["hi".to_string()]);
 
         // Namespaced suffix routing for the no-arg method.
         let r = tool
             .call(call_with("notes__clear", serde_json::json!({})))
             .await;
-        assert!(!r.is_error, "{}", r.content);
+        assert!(!r.is_error(), "{}", r.content);
         assert!(tool.0.notes.is_empty());
     }
 
@@ -460,7 +467,7 @@ mod tests {
         let r = tool
             .call(call_with("push", serde_json::json!({"note": 123})))
             .await;
-        assert!(r.is_error);
+        assert!(r.is_error());
         let msg = r.content.to_string();
         assert!(msg.contains("Invalid arguments"), "got: {msg}");
         assert!(msg.contains("note"), "path should name the field: {msg}");
@@ -470,7 +477,7 @@ mod tests {
     async fn unknown_method_is_error() {
         let mut tool = Typed(Notes::default());
         let r = tool.call(call_with("nope", serde_json::json!({}))).await;
-        assert!(r.is_error);
+        assert!(r.is_error());
     }
 
     #[test]
@@ -570,7 +577,7 @@ mod tests {
         let r = tool
             .call(call_with("push", serde_json::json!({"note": "hi"})))
             .await;
-        assert!(!r.is_error, "{}", r.content);
+        assert!(!r.is_error(), "{}", r.content);
         assert_eq!(tool.0.notes, vec!["hi".to_string()]);
     }
 

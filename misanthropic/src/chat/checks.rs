@@ -151,7 +151,7 @@ pub(crate) fn assert_in_flight_paused(
     for id in tail.unfinished_server_tool_uses() {
         let from = received.iter().rev().find(|response| {
             response.inner.content.iter().any(|block| {
-                matches!(block, Block::ServerToolUse { call } if call.id == id)
+                block.server_side_use().is_some_and(|call| call.id == id)
             })
         });
         if let Some(response) = from {
@@ -174,6 +174,12 @@ pub(crate) fn assert_beat_may_follow(prompt: &Prompt) {
     let Some(tail) = prompt.last_turn() else {
         return;
     };
+    assert_eq!(
+        prompt.unfinished_server_tool_uses(),
+        Vec::<&str>::new(),
+        "the next beat would come between a server tool and its result:\n{}",
+        render(prompt)
+    );
     let beat = Message::from((Role::User, "next"));
     if tail.role != Role::User
         && let Err(error) = tail.may_precede_if(&beat, prompt.is_resumable())

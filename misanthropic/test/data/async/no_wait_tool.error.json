@@ -1,0 +1,1 @@
+{"type":"error","error":{"type":"invalid_request_error","message":"tools: a request with a running or late result needs an entry for the wait tool. Add `{\"type\": \"wait_20261101\", \"name\": \"wait\"}` to `tools`."},"request_id":"req_011CSYNTHETICSYNTHETIC00"}

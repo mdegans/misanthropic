@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::{
     CacheMissReason, Diagnostics, IncompleteBlock, InputTransformation,
-    Iteration, IterationKind,
+    Iteration, IterationKind, Meta, meta::Attached,
 };
 use crate::{
     model,
@@ -130,6 +130,9 @@ pub struct Message {
     /// [`Beta::ThinkingBindingControls`]: crate::Beta::ThinkingBindingControls
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_transformations: Option<Vec<InputTransformation>>,
+    /// See [`Self::meta`].
+    #[serde(skip)]
+    pub(crate) meta: Attached,
 }
 
 /// The [context edits] applied to a request, on
@@ -263,6 +266,29 @@ impl Container {
 }
 
 impl Message {
+    /// The [`Meta`]data of the HTTP response the message came in: its request
+    /// id, and what is left of the rate limits. Empty if it did not come
+    /// straight from one.
+    ///
+    /// ```rust,no_run
+    /// # use misanthropic::response;
+    /// # fn example(message: response::Message) {
+    /// if let Some(id) = &message.meta().request_id {
+    ///     println!("request {id}");
+    /// }
+    /// # }
+    /// ```
+    pub fn meta(&self) -> &Meta {
+        self.meta.get()
+    }
+
+    /// Attach this [`Meta`]data, for providers and tests. It is not part of
+    /// the message: see [`Meta`].
+    pub fn with_meta(mut self, meta: Meta) -> Self {
+        self.meta = meta.into();
+        self
+    }
+
     /// Apply a [`MessageDelta`] with metadata to the message.
     pub fn apply_delta(&mut self, delta: MessageDelta) {
         if let Some(stop_reason) = delta.stop_reason {
@@ -525,6 +551,7 @@ impl Message {
                 incomplete_content: None,
                 context_management: None,
                 input_transformations: None,
+                meta: Attached::default(),
             },
         }
     }
@@ -627,6 +654,12 @@ impl Builder {
         self
     }
 
+    /// The [`Meta`]data of the response — see [`Message::meta`].
+    pub fn meta(mut self, meta: Meta) -> Self {
+        self.message.meta = meta.into();
+        self
+    }
+
     /// Finish. Infallible — every field has a sane provider-side default.
     pub fn build(self) -> Message {
         self.message
@@ -635,7 +668,9 @@ impl Builder {
 
 /// Reason the model stopped generating tokens. A reason this crate doesn't
 /// know is an [`Other`](Self::Other) and round-trips.
-#[derive(Clone, Debug, Serialize, Deserialize, derive_more::IsVariant)]
+#[derive(
+    Clone, Debug, Hash, Serialize, Deserialize, derive_more::IsVariant,
+)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 // Test-only (`strum` is a dev-dep): lets `test_disposition` visit every
 // variant.
@@ -2247,6 +2282,7 @@ mod tests {
             incomplete_content: None,
             context_management: None,
             input_transformations: None,
+            meta: Default::default(),
         }
     }
 
@@ -2378,6 +2414,7 @@ mod tests {
             incomplete_content: None,
             context_management: None,
             input_transformations: None,
+            meta: Default::default(),
         };
 
         let expected = "### Assistant\n\nHello, **world**!";

@@ -1,0 +1,16 @@
+{"Ok":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011CiKMHmX3HXLVciv3ApJkq","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2925,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":17,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}      }}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01GzGfyjpvhM7xezCyDhWfBm","name":"web_search","input":{},"caller":{"type":"direct"}}       }}
+{"Ok":{"type": "ping"}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query"}              }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\": \"rus"}   }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"t progr"}              }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"amming "}   }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"languag"}    }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"e\"}"}     }}
+{"Ok":{"type":"content_block_stop","index":0               }}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01Hwv8W2efEZ9CVYubn7Rj5t","name":"get_time","input":{},"caller":{"type":"direct"}} }}
+{"Ok":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}}
+{"Ok":{"type":"content_block_stop","index":1            }}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2925,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":74,"output_tokens_details":{"thinking_tokens":0}}               }}
+{"Ok":{"type":"message_stop"            }}

@@ -10,6 +10,14 @@ use crate::prompt::message::Content;
 mod toolbox;
 pub use toolbox::ToolBox;
 
+mod mcp;
+#[cfg(any(
+    all(feature = "client", feature = "log"),
+    feature = "markdown"
+))]
+pub(crate) use mcp::redact as redact_mcp_servers;
+pub use mcp::{McpServer, McpTool, McpToolConfig, McpToolListing, McpToolset};
+
 mod mailbox;
 pub use mailbox::{
     Mailbox, MailboxClosed, Notification, Notifications, TryRecvError,
@@ -17,6 +25,9 @@ pub use mailbox::{
 
 mod typed;
 pub use typed::{ErasedMethod, Method, Methods, ToolArgs, Typed};
+
+mod wait;
+pub use wait::{Wait, WaitInput, WaitVersion};
 
 /// Shared `impl Tool` body for [`Typed`] and `#[tool]`-generated tools. Not a
 /// stable API; named by generated code only.
@@ -69,6 +80,24 @@ pub mod text_editor;
 /// adapter. Bring your own sandbox, or enable `bash-container` for `DockerSandbox`.
 #[cfg(feature = "bash")]
 pub mod bash;
+
+mod advisor;
+pub use advisor::{Advisor, AdvisorVersion};
+
+#[cfg(feature = "computer")]
+pub mod computer;
+#[cfg(feature = "computer")]
+pub use computer::{Computer, ComputerToolset};
+
+#[cfg(feature = "browser")]
+pub mod browser;
+#[cfg(feature = "browser")]
+pub use browser::BrowserToolset;
+
+#[cfg(any(feature = "computer", feature = "browser"))]
+mod toolset;
+#[cfg(any(feature = "computer", feature = "browser"))]
+pub use toolset::{CommandError, MemberConfig, ScrollDirection};
 
 /// Pure path/text helpers shared by the file-oriented client-executed tools'
 /// filesystem backends (`memory::FsMemoryBackend`, `text_editor::FsEditorBackend`).
@@ -186,14 +215,14 @@ impl Choice {
 /// Most are **server-executed**: the API runs them internally and returns a
 /// [`Block::ServerToolUse`] plus the tool's result block *in the response* —
 /// you never handle execution and never return a [`tool::Result`]. Long-running
-/// ones may pause the turn; see [`StopReason::PauseTurn`]. The exception is the
-/// memory tool (the `Memory` variant, behind the `memory` feature), which is
-/// **client-executed**: the API defines it but the model emits an ordinary
-/// [`Use`] you run yourself, exactly like a custom tool.
+/// ones may pause the turn; see [`StopReason::PauseTurn`]. The exceptions are
+/// [`Wait`] and the memory, text editor and bash tools (behind the features of
+/// those names), which are **client-executed**: the API defines them but the
+/// model emits an ordinary [`Use`] you run yourself, exactly like a custom tool.
 ///
-/// The wire `type` is **versioned** (e.g. `web_search_20250305`). Tools with
-/// several current versions carry theirs in the config (e.g.
-/// [`WebSearchVersion`]); the rest have one per variant.
+/// The wire `type` is **versioned** (e.g. `web_search_20250305`). A tool's
+/// config carries its version (e.g. [`WebSearchVersion`]); the two tool
+/// searches have one each.
 ///
 /// [`Prompt::add_tool`]: crate::Prompt::add_tool
 /// [`Into<MethodDef>`]: MethodDef
@@ -224,49 +253,14 @@ pub enum ServerMethodDef {
     /// [`tool_search_bm25`]: ServerMethodDef::tool_search_bm25
     #[serde(rename = "tool_search_tool_bm25_20251119")]
     ToolSearchBm25(ToolSearch<ToolSearchBm25Name>),
-    /// Anthropic's [memory tool] (`memory_20250818`) — a *client-side*
-    /// predefined tool. The API defines it but does **not** run it: the model
-    /// emits an ordinary [`Use`] (`name: "memory"`) whose input is a
-    /// [`memory::Command`], and *you* execute it (e.g. with
-    /// [`memory::FsMemoryBackend`]) and answer with a [`tool::Result`] — just
-    /// like a custom tool. So it *defines* like a server tool and *executes*
-    /// like a custom one. See [`Memory`].
+    /// The tools of an [`McpServer`] (`mcp_toolset`): many tools, which the
+    /// API runs through its [MCP connector]. A call is a
+    /// [`Block::McpToolUse`].
     ///
-    /// [memory tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool>
-    /// [`memory::Command`]: crate::tool::memory::Command
-    /// [`memory::FsMemoryBackend`]: crate::tool::memory::FsMemoryBackend
-    /// [`tool::Result`]: Result
-    #[cfg(feature = "memory")]
-    #[serde(rename = "memory_20250818")]
-    Memory(Memory),
-    /// Anthropic's [text editor tool] (`text_editor_20250728`, the Claude-4
-    /// line) — a *client-side* predefined tool, like [`Memory`]. The API
-    /// defines it but does **not** run it: the model emits an ordinary [`Use`]
-    /// (`name: "str_replace_based_edit_tool"`) whose input is a
-    /// [`text_editor::Command`], and *you* execute it (e.g. with
-    /// [`text_editor::FsEditorBackend`]) and answer with a [`tool::Result`].
-    /// See [`TextEditor`].
-    ///
-    /// [text editor tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool>
-    /// [`text_editor::Command`]: crate::tool::text_editor::Command
-    /// [`text_editor::FsEditorBackend`]: crate::tool::text_editor::FsEditorBackend
-    /// [`tool::Result`]: Result
-    #[cfg(feature = "text-editor")]
-    #[serde(rename = "text_editor_20250728")]
-    TextEditor(TextEditor),
-    /// Anthropic's [bash tool] (`bash_20250124`) — a *client-side* predefined
-    /// tool, like [`Memory`]. The API defines it but does **not** run it: the
-    /// model emits an ordinary [`Use`] (`name: "bash"`) whose input is a
-    /// [`bash::Command`], and *you* execute it in a sandbox (e.g. with the
-    /// `bash-container` `DockerSandbox`) and answer with a [`tool::Result`]. See
-    /// [`Bash`].
-    ///
-    /// [bash tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/bash-tool>
-    /// [`bash::Command`]: crate::tool::bash::Command
-    /// [`tool::Result`]: Result
-    #[cfg(feature = "bash")]
-    #[serde(rename = "bash_20250124")]
-    Bash(Bash),
+    /// [MCP connector]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector>
+    /// [`Block::McpToolUse`]: crate::prompt::message::Block::McpToolUse
+    #[serde(rename = "mcp_toolset")]
+    McpToolset(McpToolset),
     // The configs below carry their own versioned `type`. Serde wants untagged
     // variants last.
     /// Anthropic's [web search tool] (`web_search_*`, see
@@ -301,6 +295,88 @@ pub enum ServerMethodDef {
     /// [`code_execution_20260120`]: AllowedCaller::code_execution_20260120
     #[serde(untagged)]
     CodeExecution(CodeExecution),
+    /// Anthropic's [wait tool] (`wait_*`, see [`WaitVersion`]): how the model
+    /// waits for the result of a call answered with [`Result::running`]. You
+    /// answer its calls: see [`Wait`].
+    ///
+    /// [wait tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/make-tool-calls-async#declare-the-wait-tool>
+    /// [`Result::running`]: Result::running
+    #[serde(untagged)]
+    Wait(Wait),
+    /// The [advisor tool] (`advisor_*`): the model consults a more capable
+    /// one mid-turn, and the advice arrives as a
+    /// [`Block::AdvisorToolResult`]. See [`Advisor`].
+    ///
+    /// [advisor tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool>
+    /// [`Block::AdvisorToolResult`]: crate::prompt::message::Block::AdvisorToolResult
+    #[serde(untagged)]
+    Advisor(Advisor),
+    /// The [computer use] toolset (`computer_toolset_*`), *client-side* like
+    /// [`Memory`]: one entry declares 17 tools, and *you* run every call. See
+    /// [`ComputerToolset`].
+    ///
+    /// [computer use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool>
+    #[cfg(feature = "computer")]
+    #[serde(untagged)]
+    ComputerToolset(ComputerToolset),
+    /// The beta [computer use] tool that [`ComputerToolset`] succeeds
+    /// (`computer_*`). See [`Computer`].
+    ///
+    /// [computer use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#earlier-tool-versions>
+    #[cfg(feature = "computer")]
+    #[serde(untagged)]
+    Computer(Computer),
+    /// The [browser use] toolset (`browser_toolset_*`), *client-side* like
+    /// [`Memory`]: one entry declares up to 31 tools, and *you* run every
+    /// call. See [`BrowserToolset`].
+    ///
+    /// [browser use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/browser-use-tool>
+    #[cfg(feature = "browser")]
+    #[serde(untagged)]
+    BrowserToolset(BrowserToolset),
+    /// Anthropic's [memory tool] (`memory_*`, see [`MemoryVersion`]) — a
+    /// *client-side* predefined tool. The API defines it but does **not** run
+    /// it: the model emits an ordinary [`Use`] (`name: "memory"`) whose input
+    /// is a [`memory::Command`], and *you* execute it (e.g. with
+    /// [`memory::FsMemoryBackend`]) and answer with a [`tool::Result`] — just
+    /// like a custom tool. So it *defines* like a server tool and *executes*
+    /// like a custom one. See [`Memory`].
+    ///
+    /// [memory tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool>
+    /// [`memory::Command`]: crate::tool::memory::Command
+    /// [`memory::FsMemoryBackend`]: crate::tool::memory::FsMemoryBackend
+    /// [`tool::Result`]: Result
+    #[cfg(feature = "memory")]
+    #[serde(untagged)]
+    Memory(Memory),
+    /// Anthropic's [text editor tool] (`text_editor_*`, see
+    /// [`TextEditorVersion`]) — a *client-side* predefined tool, like
+    /// [`Memory`]. The API defines it but does **not** run it: the model emits
+    /// an ordinary [`Use`] (`name: "str_replace_based_edit_tool"`) whose input
+    /// is a [`text_editor::Command`], and *you* execute it (e.g. with
+    /// [`text_editor::FsEditorBackend`]) and answer with a [`tool::Result`].
+    /// See [`TextEditor`].
+    ///
+    /// [text editor tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool>
+    /// [`text_editor::Command`]: crate::tool::text_editor::Command
+    /// [`text_editor::FsEditorBackend`]: crate::tool::text_editor::FsEditorBackend
+    /// [`tool::Result`]: Result
+    #[cfg(feature = "text-editor")]
+    #[serde(untagged)]
+    TextEditor(TextEditor),
+    /// Anthropic's [bash tool] (`bash_*`, see [`BashVersion`]) — a
+    /// *client-side* predefined tool, like [`Memory`]. The API defines it but
+    /// does **not** run it: the model emits an ordinary [`Use`] (`name:
+    /// "bash"`) whose input is a [`bash::Command`], and *you* execute it in a
+    /// sandbox (e.g. with the `bash-container` `DockerSandbox`) and answer with
+    /// a [`tool::Result`]. See [`Bash`].
+    ///
+    /// [bash tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/bash-tool>
+    /// [`bash::Command`]: crate::tool::bash::Command
+    /// [`tool::Result`]: Result
+    #[cfg(feature = "bash")]
+    #[serde(untagged)]
+    Bash(Bash),
 }
 
 impl ServerMethodDef {
@@ -341,6 +417,13 @@ impl ServerMethodDef {
         Self::CodeExecution(CodeExecution::default())
     }
 
+    /// The [`Wait`] tool, e.g.
+    /// `ServerMethodDef::wait(Wait::default().max_wait_seconds(600))`. A
+    /// *client-side* tool: you answer its calls yourself.
+    pub fn wait(config: Wait) -> Self {
+        Self::Wait(config)
+    }
+
     /// The [memory](Self::Memory) tool with default configuration. A
     /// *client-side* tool: you execute its [`Command`](memory::Command)s
     /// yourself (the API does not run it). See [`Memory`].
@@ -374,19 +457,58 @@ impl ServerMethodDef {
     /// `"web_search"`) — *not* the versioned `type` tag. Used by
     /// [`ToolBox`] to route client-executed predefined
     /// tools (like [`memory`](Self::Memory)) by their fixed, un-namespaced name.
-    pub fn name(&self) -> &'static str {
+    ///
+    /// Whether you answer its calls, with a [`tool::Result`](Result): the
+    /// memory, text editor and bash tools, [`Wait`], and computer and browser
+    /// use. The API runs the others.
+    pub fn is_client_side(&self) -> bool {
+        // Exhaustive on purpose: a new tool must be classified.
         match self {
+            Self::WebSearch(_)
+            | Self::WebFetch(_)
+            | Self::ToolSearchRegex(_)
+            | Self::ToolSearchBm25(_)
+            | Self::CodeExecution(_)
+            | Self::Advisor(_)
+            | Self::McpToolset(_) => false,
+            Self::Wait(_) => true,
+            #[cfg(feature = "memory")]
+            Self::Memory(_) => true,
+            #[cfg(feature = "text-editor")]
+            Self::TextEditor(_) => true,
+            #[cfg(feature = "bash")]
+            Self::Bash(_) => true,
+            #[cfg(feature = "computer")]
+            Self::ComputerToolset(_) | Self::Computer(_) => true,
+            #[cfg(feature = "browser")]
+            Self::BrowserToolset(_) => true,
+        }
+    }
+
+    /// A client toolset's is its calls' [`toolset_name`](Use::toolset_name):
+    /// their [`name`](Use::name) is a member's, like `"left_click"`. An
+    /// [`McpToolset`](Self::McpToolset) has no name of its own; this is its
+    /// server's.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::McpToolset(c) => &c.mcp_server_name,
             Self::WebSearch(_) => "web_search",
             Self::WebFetch(_) => "web_fetch",
             Self::ToolSearchRegex(_) => "tool_search_tool_regex",
             Self::ToolSearchBm25(_) => "tool_search_tool_bm25",
             Self::CodeExecution(_) => "code_execution",
+            Self::Wait(_) => Wait::NAME,
             #[cfg(feature = "memory")]
             Self::Memory(_) => "memory",
             #[cfg(feature = "text-editor")]
             Self::TextEditor(_) => "str_replace_based_edit_tool",
             #[cfg(feature = "bash")]
             Self::Bash(_) => "bash",
+            Self::Advisor(_) => "advisor",
+            #[cfg(feature = "computer")]
+            Self::ComputerToolset(_) | Self::Computer(_) => computer::TOOLSET,
+            #[cfg(feature = "browser")]
+            Self::BrowserToolset(_) => browser::TOOLSET,
         }
     }
 
@@ -398,12 +520,21 @@ impl ServerMethodDef {
             Self::ToolSearchRegex(c) => c.cache_control.as_ref(),
             Self::ToolSearchBm25(c) => c.cache_control.as_ref(),
             Self::CodeExecution(c) => c.cache_control.as_ref(),
+            Self::Wait(c) => c.cache_control.as_ref(),
+            Self::McpToolset(c) => c.cache_control.as_ref(),
             #[cfg(feature = "memory")]
             Self::Memory(c) => c.cache_control.as_ref(),
             #[cfg(feature = "text-editor")]
             Self::TextEditor(c) => c.cache_control.as_ref(),
             #[cfg(feature = "bash")]
             Self::Bash(c) => c.cache_control.as_ref(),
+            Self::Advisor(c) => c.cache_control.as_ref(),
+            #[cfg(feature = "computer")]
+            Self::ComputerToolset(c) => c.cache_control.as_ref(),
+            #[cfg(feature = "computer")]
+            Self::Computer(c) => c.cache_control.as_ref(),
+            #[cfg(feature = "browser")]
+            Self::BrowserToolset(c) => c.cache_control.as_ref(),
         }
     }
 
@@ -418,19 +549,30 @@ impl ServerMethodDef {
             Self::ToolSearchRegex(c) => c.cache_control = Some(cache_control),
             Self::ToolSearchBm25(c) => c.cache_control = Some(cache_control),
             Self::CodeExecution(c) => c.cache_control = Some(cache_control),
+            Self::Wait(c) => c.cache_control = Some(cache_control),
+            Self::McpToolset(c) => c.cache_control = Some(cache_control),
             #[cfg(feature = "memory")]
             Self::Memory(c) => c.cache_control = Some(cache_control),
             #[cfg(feature = "text-editor")]
             Self::TextEditor(c) => c.cache_control = Some(cache_control),
             #[cfg(feature = "bash")]
             Self::Bash(c) => c.cache_control = Some(cache_control),
+            Self::Advisor(c) => c.cache_control = Some(cache_control),
+            #[cfg(feature = "computer")]
+            Self::ComputerToolset(c) => c.cache_control = Some(cache_control),
+            #[cfg(feature = "computer")]
+            Self::Computer(c) => c.cache_control = Some(cache_control),
+            #[cfg(feature = "browser")]
+            Self::BrowserToolset(c) => c.cache_control = Some(cache_control),
         }
     }
 }
 
-/// The setters every server tool config shares.
+/// The setters every predefined tool config shares.
 macro_rules! server_tool_setters {
     ($config:ident $(<$n:ident>)?) => {
+        cache_setters!($config $(<$n>)?);
+
         impl $(<$n>)? $config $(<$n>)? {
             /// Set which contexts may call this tool: the model
             /// ([`AllowedCaller::direct`]) or code it runs
@@ -452,7 +594,14 @@ macro_rules! server_tool_setters {
                 self.defer_loading = Some(defer_loading);
                 self
             }
+        }
+    };
+}
 
+/// The cache breakpoint setters of a predefined tool's config.
+macro_rules! cache_setters {
+    ($config:ident $(<$n:ident>)?) => {
+        impl $(<$n>)? $config $(<$n>)? {
             /// Set a 5-minute cache breakpoint on this tool. See
             /// [`Prompt::cache`](crate::Prompt::cache).
             pub fn cache(self) -> Self {
@@ -485,8 +634,15 @@ server_tool_setters!(WebSearch);
 server_tool_setters!(WebFetch);
 server_tool_setters!(CodeExecution);
 server_tool_setters!(ToolSearch<N>);
+cache_setters!(Wait);
+#[cfg(feature = "memory")]
+server_tool_setters!(Memory);
+#[cfg(feature = "text-editor")]
+server_tool_setters!(TextEditor);
+#[cfg(feature = "bash")]
+server_tool_setters!(Bash);
 
-/// Bridge the server tool configs straight into a [`MethodDef`], so
+/// Bridge the predefined tool configs straight into a [`MethodDef`], so
 /// [`Prompt::add_tool`] accepts them (`Into` is not transitive).
 macro_rules! server_tool_method_defs {
     ($($config:ty),+ $(,)?) => {$(
@@ -502,9 +658,16 @@ server_tool_method_defs!(
     WebSearch,
     WebFetch,
     CodeExecution,
+    Wait,
     ToolSearch<ToolSearchRegexName>,
     ToolSearch<ToolSearchBm25Name>,
 );
+#[cfg(feature = "memory")]
+server_tool_method_defs!(Memory);
+#[cfg(feature = "text-editor")]
+server_tool_method_defs!(TextEditor);
+#[cfg(feature = "bash")]
+server_tool_method_defs!(Bash);
 
 /// Configuration for the [tool-search] server tools
 /// ([`ServerMethodDef::ToolSearchRegex`] / [`ServerMethodDef::ToolSearchBm25`]).
@@ -558,8 +721,8 @@ impl ToolSearch<ToolSearchBm25Name> {
     }
 }
 
-/// What the versions of a server tool share: each is its wire `type`, a string
-/// that starts with `$prefix`. Serialized by the enum's derive.
+/// What the versions of a predefined tool share: each is its wire `type`, a
+/// string that starts with `$prefix`. Serialized by the enum's derive.
 macro_rules! tool_version {
     ($version:ident, $prefix:literal, { $($known:ident = $name:literal),+ $(,)? }) => {
         impl $version {
@@ -663,6 +826,21 @@ tool_version!(CodeExecutionVersion, "code_execution_", {
     V20250825 = "code_execution_20250825",
     V20260120 = "code_execution_20260120",
     V20260521 = "code_execution_20260521",
+});
+tool_version!(WaitVersion, "wait_", {
+    V20261101 = "wait_20261101",
+});
+#[cfg(feature = "memory")]
+tool_version!(MemoryVersion, "memory_", {
+    V20250818 = "memory_20250818",
+});
+#[cfg(feature = "text-editor")]
+tool_version!(TextEditorVersion, "text_editor_", {
+    V20250728 = "text_editor_20250728",
+});
+#[cfg(feature = "bash")]
+tool_version!(BashVersion, "bash_", {
+    V20250124 = "bash_20250124",
 });
 
 /// A version of the [web search tool], sent as [`WebSearch`]'s `type`. Later
@@ -1344,15 +1522,36 @@ impl CodeExecution {
     }
 }
 
-/// Configuration for Anthropic's [memory tool] ([`ServerMethodDef::Memory`]) — a
-/// *client-side* predefined tool. Added by versioned name with no schema of
-/// your own (construct via [`Memory::latest`]); the model then emits ordinary
-/// [`Use`] blocks (`name: "memory"`) carrying a [`memory::Command`] that you
-/// execute and answer with a [`tool::Result`]. See [`memory::FsMemoryBackend`]
-/// for a ready-made executor.
+/// A version of the [memory tool], sent as [`Memory`]'s `type`. Later versions
+/// compare greater, and a string converts to one.
 ///
-/// The only knob is an optional cache breakpoint. The wire `name` (`"memory"`)
-/// is fixed and supplied automatically.
+/// [memory tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool>
+#[cfg(feature = "memory")]
+#[derive(Clone, Debug, Default, Serialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum MemoryVersion {
+    /// `memory_20250818`: the only version so far.
+    #[default]
+    #[serde(rename = "memory_20250818")]
+    V20250818,
+    /// Any other version, by its wire `type`. A config loaded with one keeps
+    /// only the parameters this crate knows.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+
+/// Configuration for Anthropic's [memory tool] ([`ServerMethodDef::Memory`]) — a
+/// *client-side* predefined tool, with no schema of your own: the model emits
+/// ordinary [`Use`] blocks (`name: "memory"`) carrying a [`memory::Command`]
+/// that you execute and answer with a [`tool::Result`]. See
+/// [`memory::FsMemoryBackend`] for a ready-made executor.
+///
+/// ```
+/// use misanthropic::{Prompt, tool::Memory};
+///
+/// let prompt = Prompt::default().add_tool(Memory::latest().cache());
+/// ```
 ///
 /// [memory tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool>
 /// [`memory::Command`]: crate::tool::memory::Command
@@ -1362,12 +1561,36 @@ impl CodeExecution {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct Memory {
+    /// The tool's version, its wire `type`.
+    #[serde(rename = "type")]
+    pub version: MemoryVersion,
     /// The fixed tool `name` (`"memory"`), supplied automatically by
-    /// [`Default`]. Not meant to be set by hand; use `..Default::default()`.
+    /// [`Default`]. Not meant to be set by hand.
     #[doc(hidden)]
     #[serde(default)]
     pub name: MemoryName,
+    /// Example calls. See [`Self::input_examples`](fn@Self::input_examples).
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(with = "Option<Vec<serde_json::Value>>")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_examples: Option<Vec<memory::Command>>,
+    /// Which contexts may call this tool. See
+    /// [`Self::allowed_callers`](fn@Self::allowed_callers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_callers: Option<Vec<AllowedCaller>>,
+    /// When `Some(true)`, load this tool only when a [tool
+    /// search](ToolSearch) finds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
+    /// When `Some(true)`, enables [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     /// Set a cache breakpoint on this tool. See [`Prompt::cache`].
     ///
     /// [`Prompt::cache`]: crate::Prompt::cache
@@ -1377,57 +1600,122 @@ pub struct Memory {
 
 #[cfg(feature = "memory")]
 impl Memory {
-    /// The newest memory-tool version this crate supports (`memory_20250818`),
-    /// with default configuration. Named `latest` because Anthropic versions
-    /// the tool: when a newer one ships it becomes a new [`ServerMethodDef`] variant
-    /// and this points at it.
+    /// The newest [version](MemoryVersion) this crate supports
+    /// (`memory_20250818`); a later release may point it at a newer one.
     pub fn latest() -> Self {
-        Self::default()
+        Self::default().version(MemoryVersion::V20250818)
+    }
+
+    /// Set the tool's [version](MemoryVersion).
+    pub fn version(mut self, version: impl Into<MemoryVersion>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    /// Set example calls to show the model (see [tool use examples]), in the
+    /// place of any set before. The API does not check them against the
+    /// tool's schema.
+    ///
+    /// [tool use examples]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#providing-tool-use-examples>
+    pub fn input_examples<C>(
+        mut self,
+        examples: impl IntoIterator<Item = C>,
+    ) -> Self
+    where
+        C: Into<memory::Command>,
+    {
+        self.input_examples =
+            Some(examples.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Set [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
     }
 }
 
-/// Bridges the [`Memory`] front-door type straight into a [`MethodDef`] so
-/// [`Prompt::add_tool`] accepts it (`Into` is not transitive, so
-/// `Memory: Into<ServerMethodDef>` alone would not give `Memory: Into<MethodDef>`).
-#[cfg(feature = "memory")]
-impl From<Memory> for MethodDef {
-    fn from(memory: Memory) -> Self {
-        MethodDef::Server(ServerMethodDef::Memory(memory))
-    }
+/// A version of the [text editor tool], sent as [`TextEditor`]'s `type`. Later
+/// versions compare greater, and a string converts to one.
+///
+/// [text editor tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool>
+#[cfg(feature = "text-editor")]
+#[derive(Clone, Debug, Default, Serialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum TextEditorVersion {
+    /// `text_editor_20250728`: the version every current model takes.
+    #[default]
+    #[serde(rename = "text_editor_20250728")]
+    V20250728,
+    /// Any other version, by its wire `type`. A config loaded with one keeps
+    /// only the parameters this crate knows. The versions before
+    /// `text_editor_20250728` were for models since retired, and those before
+    /// `text_editor_20250429` had another tool name, which this crate does not
+    /// send.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
 }
 
 /// Configuration for Anthropic's [text editor tool]
 /// ([`ServerMethodDef::TextEditor`]) — a *client-side* predefined tool, like
-/// [`Memory`]. Added by versioned name with no schema of your own (construct
-/// via [`TextEditor::latest`]); the model then emits ordinary [`Use`] blocks
-/// (`name: "str_replace_based_edit_tool"`) carrying a [`text_editor::Command`]
-/// that you execute and answer with a [`tool::Result`]. See
+/// [`Memory`]: the model emits ordinary [`Use`] blocks (`name:
+/// "str_replace_based_edit_tool"`) carrying a [`text_editor::Command`] that
+/// you execute and answer with a [`tool::Result`]. See
 /// [`text_editor::FsEditorBackend`] for a ready-made executor.
 ///
-/// The wire `name` (`"str_replace_based_edit_tool"`) is fixed and supplied
-/// automatically. The only knobs are an optional [`max_characters`] truncation
-/// cap on `view` and a cache breakpoint.
+/// ```
+/// use misanthropic::{Prompt, tool::TextEditor};
+///
+/// let prompt = Prompt::default()
+///     .add_tool(TextEditor::latest().max_characters(10_000));
+/// ```
 ///
 /// [text editor tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool>
 /// [`text_editor::Command`]: crate::tool::text_editor::Command
 /// [`text_editor::FsEditorBackend`]: crate::tool::text_editor::FsEditorBackend
 /// [`tool::Result`]: Result
-/// [`max_characters`]: TextEditor::max_characters
 #[cfg(feature = "text-editor")]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct TextEditor {
+    /// The tool's version, its wire `type`.
+    #[serde(rename = "type")]
+    pub version: TextEditorVersion,
     /// The fixed tool `name` (`"str_replace_based_edit_tool"`), supplied
-    /// automatically by [`Default`]. Not meant to be set by hand; use
-    /// `..Default::default()`.
+    /// automatically by [`Default`]. Not meant to be set by hand.
     #[doc(hidden)]
     #[serde(default)]
     pub name: TextEditorName,
-    /// Truncate a `view`'s file contents to roughly this many characters, to
-    /// cap the token cost of large files. (`text_editor_20250728`+ only.)
+    /// Truncate what `view` shows. See
+    /// [`Self::max_characters`](fn@Self::max_characters).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_characters: Option<u32>,
+    /// Example calls. See [`Self::input_examples`](fn@Self::input_examples).
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(with = "Option<Vec<serde_json::Value>>")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_examples: Option<Vec<text_editor::Command>>,
+    /// Which contexts may call this tool. See
+    /// [`Self::allowed_callers`](fn@Self::allowed_callers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_callers: Option<Vec<AllowedCaller>>,
+    /// When `Some(true)`, load this tool only when a [tool
+    /// search](ToolSearch) finds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
+    /// When `Some(true)`, enables [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     /// Set a cache breakpoint on this tool. See [`Prompt::cache`].
     ///
     /// [`Prompt::cache`]: crate::Prompt::cache
@@ -1437,48 +1725,123 @@ pub struct TextEditor {
 
 #[cfg(feature = "text-editor")]
 impl TextEditor {
-    /// The newest text-editor version this crate supports
-    /// (`text_editor_20250728`, the Claude-4 line), with default configuration.
-    /// Named `latest` because Anthropic versions the tool: when a newer one
-    /// ships it becomes a new [`ServerMethodDef`] variant and this points at it.
+    /// The newest [version](TextEditorVersion) this crate supports
+    /// (`text_editor_20250728`); a later release may point it at a newer one.
     pub fn latest() -> Self {
-        Self::default()
+        Self::default().version(TextEditorVersion::V20250728)
+    }
+
+    /// Set the tool's [version](TextEditorVersion).
+    pub fn version(mut self, version: impl Into<TextEditorVersion>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    /// Tell the model that a `view` is truncated to roughly this many
+    /// characters (at least 1), to cap the token cost of large files. The
+    /// executor does the truncating.
+    pub fn max_characters(mut self, max_characters: u32) -> Self {
+        self.max_characters = Some(max_characters);
+        self
+    }
+
+    /// Set example calls to show the model (see [tool use examples]), in the
+    /// place of any set before. The API does not check them against the
+    /// tool's schema.
+    ///
+    /// [tool use examples]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#providing-tool-use-examples>
+    pub fn input_examples<C>(
+        mut self,
+        examples: impl IntoIterator<Item = C>,
+    ) -> Self
+    where
+        C: Into<text_editor::Command>,
+    {
+        self.input_examples =
+            Some(examples.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Set [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
     }
 }
 
-/// Bridges the [`TextEditor`] front-door type straight into a [`MethodDef`] so
-/// [`Prompt::add_tool`] accepts it (`Into` is not transitive, so
-/// `TextEditor: Into<ServerMethodDef>` alone would not give
-/// `TextEditor: Into<MethodDef>`).
-#[cfg(feature = "text-editor")]
-impl From<TextEditor> for MethodDef {
-    fn from(editor: TextEditor) -> Self {
-        MethodDef::Server(ServerMethodDef::TextEditor(editor))
-    }
+/// A version of the [bash tool], sent as [`Bash`]'s `type`. Later versions
+/// compare greater, and a string converts to one.
+///
+/// [bash tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/bash-tool>
+#[cfg(feature = "bash")]
+#[derive(Clone, Debug, Default, Serialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum BashVersion {
+    /// `bash_20250124`: the version every current model takes.
+    #[default]
+    #[serde(rename = "bash_20250124")]
+    V20250124,
+    /// Any other version, by its wire `type`. A config loaded with one keeps
+    /// only the parameters this crate knows.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
 }
 
-/// Front-door for the [bash tool] ([`ServerMethodDef::Bash`]) — a *client-side*
-/// predefined tool, like [`Memory`]/[`TextEditor`]. [`latest`](Self::latest)
-/// adds it by versioned name (`bash_20250124`, the model-trained narrow schema
-/// that only elicits `command`/`restart`). For the full
-/// run/restart/check_output/kill vocabulary (background jobs, timeouts) plus
-/// completion callbacks, use the typed
-/// [`RichBash`](crate::tool::bash::RichBash) tool instead.
-/// Execute its [`Command`](crate::tool::bash::Command)s with a
+/// Configuration for Anthropic's [bash tool] ([`ServerMethodDef::Bash`]) — a
+/// *client-side* predefined tool, like [`Memory`] and [`TextEditor`], whose
+/// model-trained schema only elicits `command` and `restart`. Execute its
+/// [`Command`](crate::tool::bash::Command)s with a
 /// [`BashTool`](crate::tool::bash::BashTool) over some
 /// [`BashSandbox`](crate::tool::bash::BashSandbox).
+///
+/// For the full run/restart/check_output/kill vocabulary (background jobs,
+/// timeouts) plus completion callbacks, use the typed
+/// [`RichBash`](crate::tool::bash::RichBash) tool instead.
+///
+/// ```
+/// use misanthropic::{Prompt, tool::Bash};
+///
+/// let prompt = Prompt::default().add_tool(Bash::latest().strict(true));
+/// ```
 ///
 /// [bash tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/bash-tool>
 #[cfg(feature = "bash")]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct Bash {
-    /// The fixed tool `name` (`"bash"`), supplied automatically by [`Default`].
-    /// Not meant to be set by hand; use `..Default::default()`.
+    /// The tool's version, its wire `type`.
+    #[serde(rename = "type")]
+    pub version: BashVersion,
+    /// The fixed tool `name` (`"bash"`), supplied automatically by
+    /// [`Default`]. Not meant to be set by hand.
     #[doc(hidden)]
     #[serde(default)]
     pub name: BashName,
+    /// Example calls. See [`Self::input_examples`](fn@Self::input_examples).
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(with = "Option<Vec<serde_json::Value>>")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_examples: Option<Vec<bash::Command>>,
+    /// Which contexts may call this tool. See
+    /// [`Self::allowed_callers`](fn@Self::allowed_callers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_callers: Option<Vec<AllowedCaller>>,
+    /// When `Some(true)`, load this tool only when a [tool
+    /// search](ToolSearch) finds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
+    /// When `Some(true)`, enables [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     /// Set a cache breakpoint on this tool. See [`Prompt::cache`].
     ///
     /// [`Prompt::cache`]: crate::Prompt::cache
@@ -1488,23 +1851,41 @@ pub struct Bash {
 
 #[cfg(feature = "bash")]
 impl Bash {
-    /// The newest bash-tool version this crate supports (`bash_20250124`), with
-    /// default configuration — the predefined, model-trained schema (only
-    /// `command`/`restart`). Named `latest` because Anthropic versions the tool:
-    /// when a newer one ships it becomes a new [`ServerMethodDef`] variant and
-    /// this points at it.
+    /// The newest [version](BashVersion) this crate supports
+    /// (`bash_20250124`); a later release may point it at a newer one.
     pub fn latest() -> Self {
-        Self::default()
+        Self::default().version(BashVersion::V20250124)
     }
-}
 
-/// Bridges the [`Bash`] front-door type straight into a [`MethodDef`] so
-/// [`Prompt::add_tool`] accepts it (`Into` is not transitive — see
-/// [`From<TextEditor>`](MethodDef)).
-#[cfg(feature = "bash")]
-impl From<Bash> for MethodDef {
-    fn from(bash: Bash) -> Self {
-        MethodDef::Server(ServerMethodDef::Bash(bash))
+    /// Set the tool's [version](BashVersion).
+    pub fn version(mut self, version: impl Into<BashVersion>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    /// Set example calls to show the model (see [tool use examples]), in the
+    /// place of any set before. The API does not check them against the
+    /// tool's schema.
+    ///
+    /// [tool use examples]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#providing-tool-use-examples>
+    pub fn input_examples<C>(
+        mut self,
+        examples: impl IntoIterator<Item = C>,
+    ) -> Self
+    where
+        C: Into<bash::Command>,
+    {
+        self.input_examples =
+            Some(examples.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Set [strict tool use] for this tool's input.
+    ///
+    /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
     }
 }
 
@@ -1586,6 +1967,10 @@ tool_name_marker!(
     /// The fixed `"code_execution"` name for [`CodeExecution`].
     CodeExecutionName => "code_execution"
 );
+tool_name_marker!(
+    /// The fixed `"wait"` name for [`Wait`].
+    WaitName => "wait"
+);
 #[cfg(feature = "memory")]
 tool_name_marker!(
     /// The fixed `"memory"` name for [`Memory`].
@@ -1601,6 +1986,50 @@ tool_name_marker!(
     /// The fixed `"bash"` name for [`Bash`].
     BashName => "bash"
 );
+
+// The advisor and the client toolsets, defined in their own modules. The
+// macros are only in scope here, below their definitions.
+server_tool_setters!(Advisor);
+server_tool_method_defs!(Advisor);
+tool_version!(AdvisorVersion, "advisor_", {
+    V20260301 = "advisor_20260301",
+});
+tool_name_marker!(
+    /// The fixed `"advisor"` name for [`Advisor`].
+    AdvisorName => "advisor"
+);
+#[cfg(feature = "computer")]
+mod computer_impls {
+    use super::*;
+    use computer::{ComputerToolsetVersion, ComputerVersion};
+
+    server_tool_setters!(Computer);
+    server_tool_method_defs!(Computer, ComputerToolset);
+    tool_version!(ComputerToolsetVersion, "computer_toolset_", {
+        V20260801 = "computer_toolset_20260801",
+    });
+    // Not `computer_`, which the toolset's versions start with too.
+    tool_version!(ComputerVersion, "computer_2", {
+        V20250124 = "computer_20250124",
+        V20251124 = "computer_20251124",
+    });
+    tool_name_marker!(
+        /// The fixed `"computer"` name for [`Computer`].
+        ComputerName => "computer"
+    );
+}
+#[cfg(feature = "computer")]
+pub use computer_impls::ComputerName;
+#[cfg(feature = "browser")]
+mod browser_impls {
+    use super::*;
+    use browser::BrowserToolsetVersion;
+
+    server_tool_method_defs!(BrowserToolset);
+    tool_version!(BrowserToolsetVersion, "browser_toolset_", {
+        V20260801 = "browser_toolset_20260801",
+    });
+}
 
 /// Approximate user location used to bias [`WebSearch`] results. Serializes
 /// with `type: "approximate"`.
@@ -2967,6 +3396,7 @@ impl AllowedCaller {
 #[derive(Clone, Debug, Serialize, Deserialize, Hash)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "ToolUse"))]
+#[non_exhaustive]
 pub struct Use {
     /// Unique Id for this tool call.
     ///
@@ -2980,6 +3410,14 @@ pub struct Use {
     pub name: Cow<'static, str>,
     /// Input for the tool.
     pub input: serde_json::Value,
+    /// The [client toolset] whose member [`name`](Self::name) is:
+    /// `"computer"` or `"browser"`. Dispatch on the pair, as the two share
+    /// member names and a custom tool can take one. The [`Result`] must echo
+    /// it: [`Self::result`] does.
+    ///
+    /// [client toolset]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference#client-toolsets>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolset_name: Option<Cow<'static, str>>,
     /// Use prompt caching. See [`Prompt::cache`] for more information.
     ///
     /// [`Prompt::cache`]: crate::prompt::Prompt::cache
@@ -3025,9 +3463,69 @@ impl Use {
             id: Cow::Borrowed(""),
             name: name.into(),
             input,
+            toolset_name: None,
             cache_control: None,
             caller: None,
         }
+    }
+
+    /// Set the [`toolset_name`](Self::toolset_name), making this a call to
+    /// that toolset's member.
+    #[must_use]
+    pub fn with_toolset_name(
+        mut self,
+        toolset_name: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.toolset_name = Some(toolset_name.into());
+        self
+    }
+
+    /// Answer this call: a [`Result`] with its [`id`](Self::id) and
+    /// [`toolset_name`](Self::toolset_name). Chain [`Result::error`] for a
+    /// failure.
+    ///
+    /// ```
+    /// use misanthropic::tool::Use;
+    ///
+    /// let call = Use::new("left_click", serde_json::Value::Null)
+    ///     .with_id("toolu_1")
+    ///     .with_toolset_name("computer");
+    /// let result = call.result("OK");
+    /// assert_eq!(result.tool_use_id, "toolu_1");
+    /// assert_eq!(result.toolset_name.as_deref(), Some("computer"));
+    /// ```
+    pub fn result(&self, content: impl Into<Content>) -> Result {
+        self.answer(Result::new(self.id.clone(), content))
+    }
+
+    /// Answer this call with a failure: [`Result::failed`], with its
+    /// [`toolset_name`](Self::toolset_name).
+    pub fn failed(&self, reason: impl Into<crate::CowStr>) -> Result {
+        self.answer(Result::failed(self.id.clone(), reason))
+    }
+
+    /// `result` of this call, naming its toolset.
+    fn answer(&self, result: Result) -> Result {
+        Result {
+            toolset_name: self.toolset_name.clone(),
+            ..result
+        }
+    }
+
+    /// Answer this call without running it, because an earlier call of the
+    /// same toolset failed. The calls of one turn are a [batch]: run them in
+    /// order, stop at the first failure, and answer each of the rest so.
+    ///
+    /// [batch]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#batch-actions>
+    pub fn not_executed(&self) -> Result {
+        // Each toolset asks for its own words, exactly.
+        self.result(match self.toolset_name.as_deref() {
+            Some("computer") => {
+                "Not executed: an earlier computer action in this turn failed."
+            }
+            _ => "Not executed: an earlier action in this turn failed.",
+        })
+        .error()
     }
 
     /// Set the [`id`](Self::id). Required before echoing a constructed call
@@ -3077,7 +3575,10 @@ impl crate::markdown::ToMarkdown for Use {
                     Event::Text("Tool call".into()),
                     Event::End(TagEnd::Strong),
                     Event::Text(" ".into()),
-                    Event::Code(self.name.as_ref().into()),
+                    Event::Code(match &self.toolset_name {
+                        Some(set) => format!("{set}.{}", self.name).into(),
+                        None => self.name.as_ref().into(),
+                    }),
                     Event::Text(" (".into()),
                     Event::Code(self.id.as_ref().into()),
                     Event::Text(")".into()),
@@ -3125,17 +3626,54 @@ impl std::fmt::Display for Use {
 /// Result of [`CustomMethodDef`] [`Use`] sent back to the [`Assistant`] as a [`User`]
 /// [`Message`].
 ///
+/// # Async calls
+///
+/// A slow call can be answered right away with [`running`](Self::running), and
+/// again under the same [`tool_use_id`](Self::tool_use_id) in later user
+/// messages: more `running` ones as it progresses, then one that ends it
+/// ([`new`](Self::new), [`completed`](Self::completed) or
+/// [`failed`](Self::failed)). The prompt must declare [`Wait`], and the model
+/// must support [async tools] (see [`Capabilities::async_tools`]).
+///
+/// **You own the loop**: running the work, tracking which calls still run,
+/// answering the model's [`Wait`] calls and every timeout. Neither the API nor
+/// this crate keeps any of it: [`Chat`] seats a running result as it would any
+/// other, and sends no later one. See Anthropic's guides to [making tool calls
+/// async] and [managing them].
+///
+/// ```
+/// use misanthropic::{Prompt, prompt::message::Role, tool::{self, Wait}};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let call = tool::Use::new("run_tests", Default::default()).with_id("toolu_1");
+/// # let id = call.id.clone();
+/// let prompt = Prompt::user("Run the tests.")
+///     .add_tool(Wait::default().max_wait_seconds(600))
+///     .add_message((Role::Assistant, call))?
+///     .add_message(tool::Result::running(id.clone(), "Started job 12."))?
+///     .add_message((Role::Assistant, "The tests are running."))?
+///     // ...and when they finish:
+///     .add_message(tool::Result::new(id, "Job 12: 228 passed."))?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// [`Assistant`]: crate::prompt::message::Role::Assistant
 /// [`User`]: crate::prompt::message::Role::User
 /// [`Message`]: crate::prompt::message
-#[derive(Clone, Debug, Serialize, Deserialize, Hash, derive_more::Display)]
+/// [`Chat`]: <https://docs.rs/misanthropic/latest/misanthropic/chat/struct.Chat.html>
+/// [`Capabilities::async_tools`]: crate::model::Capabilities::async_tools
+/// [async tools]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools>
+/// [making tool calls async]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/make-tool-calls-async>
+/// [managing them]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/manage-async-tool-calls>
+#[derive(Clone, Debug, Deserialize, Hash, derive_more::Display)]
+#[serde(try_from = "ResultRepr<'static>")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 // FIXME: On the one hand this can clash with the `Result` type from the
 // standard library, but on the other hand it's what the API uses. We should
 // probably rename this to avoid confusion, since it is confusing.
 #[display("{}", self.content)]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "json-schema", schemars(rename = "ToolResult"))]
+#[non_exhaustive]
 pub struct Result {
     /// Unique Id for this tool call.
     pub tool_use_id: Cow<'static, str>,
@@ -3145,15 +3683,140 @@ pub struct Result {
     /// [`Assistant`](crate::prompt::message::Role::Assistant) what went wrong
     /// and how they can try to fix it.
     pub content: Content,
-    /// Is the result an error message? Optional on the wire (absent means
-    /// `false`), so deserializing externally-authored prompts Just Works.
-    #[serde(default)]
-    pub is_error: bool,
+    /// The [`Use::toolset_name`] of the call this answers. The API refuses a
+    /// result that doesn't match its call; [`Use::result`] copies it.
+    pub toolset_name: Option<Cow<'static, str>>,
     /// Use prompt caching. See [`Prompt::cache`] for more information.
     ///
     /// crate::prompt::Prompt::cache
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<crate::prompt::message::CacheControl>,
+    /// Private, so the two wire fields it stands for are read by method and
+    /// set by constructor.
+    outcome: Outcome,
+}
+
+/// How a call stands: the wire's `is_error` or its `status`. The API refuses a
+/// [`Result`] with both, so this holds one.
+#[derive(Clone, Debug, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+enum Outcome {
+    /// `is_error`, sent even when `false`: dropping it would change the bytes
+    /// of conversations already cached.
+    IsError(bool),
+    /// `status`.
+    Status(Status),
+}
+
+/// How the call a [`Result`] answers stands: its [`status`](Result::status).
+/// See the [values of `status`].
+///
+/// [values of `status`]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/make-tool-calls-async#the-values-of-status>
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "ToolResultStatus"))]
+#[non_exhaustive]
+pub enum Status {
+    /// The call still runs and accepts more results. See [`Result::running`].
+    Running,
+    /// The call has ended. A [`Result`] with no status, and not an
+    /// [error](Result::error), means the same.
+    Completed,
+    /// The call has ended with an error. Means the same as
+    /// [`Result::error`].
+    Failed,
+    /// A status this crate doesn't know, kept so it round-trips.
+    #[serde(untagged)]
+    Other(Cow<'static, str>),
+}
+
+/// The wire shape of a [`Result`], borrowed to serialize one.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+struct ResultRepr<'a> {
+    /// Unique Id for this tool call.
+    tool_use_id: Cow<'a, str>,
+    /// Output of the tool.
+    content: Cow<'a, Content>,
+    /// Is the result an error message? Absent means `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    is_error: Option<bool>,
+    /// How the call stands. Not beside `is_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<Cow<'a, Status>>,
+    /// The client toolset the call was to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toolset_name: Option<Cow<'a, str>>,
+    /// Use prompt caching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_control: Option<Cow<'a, crate::prompt::message::CacheControl>>,
+}
+
+impl Serialize for Result {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let (is_error, status) = match &self.outcome {
+            Outcome::IsError(is_error) => (Some(*is_error), None),
+            Outcome::Status(status) => (None, Some(Cow::Borrowed(status))),
+        };
+        ResultRepr {
+            tool_use_id: Cow::Borrowed(&self.tool_use_id),
+            content: Cow::Borrowed(&self.content),
+            is_error,
+            status,
+            toolset_name: self.toolset_name.as_deref().map(Cow::Borrowed),
+            cache_control: self.cache_control.as_ref().map(Cow::Borrowed),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<ResultRepr<'static>> for Result {
+    type Error = &'static str;
+
+    fn try_from(
+        repr: ResultRepr<'static>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let outcome = match (repr.is_error, repr.status) {
+            // The API's own words.
+            (Some(_), Some(_)) => {
+                return Err("`status` and `is_error` cannot be sent together");
+            }
+            (None, Some(status)) => Outcome::Status(status.into_owned()),
+            (is_error, None) => Outcome::IsError(is_error.unwrap_or_default()),
+        };
+        Ok(Self {
+            tool_use_id: repr.tool_use_id,
+            content: repr.content.into_owned(),
+            toolset_name: repr.toolset_name,
+            cache_control: repr.cache_control.map(Cow::into_owned),
+            outcome,
+        })
+    }
+}
+
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for Result {
+    fn schema_name() -> Cow<'static, str> {
+        "ToolResult".into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        concat!(module_path!(), "::Result").into()
+    }
+
+    fn json_schema(
+        generator: &mut schemars::SchemaGenerator,
+    ) -> schemars::Schema {
+        let mut schema = ResultRepr::json_schema(generator);
+        let both = schemars::json_schema!({
+            "required": ["is_error", "status"]
+        });
+        schema.insert("not".into(), both.to_value());
+        schema
+    }
 }
 
 impl Result {
@@ -3161,8 +3824,12 @@ impl Result {
     /// `content`. A success by default ([`is_error`](Self::is_error) is
     /// `false`); chain [`error`](Self::error) to mark it a failure.
     ///
+    /// It ends the call. To answer now and send the output later, use
+    /// [`running`](Self::running).
+    ///
     /// `id` comes first to match the wire order (`tool_use_id`, then
-    /// `content`). To set a cache breakpoint, convert into a
+    /// `content`). With the call at hand, [`Use::result`] is shorter, and
+    /// needed for a toolset's. To set a cache breakpoint, convert into a
     /// [`Block`](crate::prompt::message::Block) / [`Content`] / `Message` and
     /// use their `cache()` helpers — [`cache_control`](Self::cache_control) is
     /// deliberately not exposed on this builder.
@@ -3173,14 +3840,63 @@ impl Result {
         Self {
             tool_use_id: id.into(),
             content: content.into(),
-            is_error: false,
+            toolset_name: None,
             cache_control: None,
+            outcome: Outcome::IsError(false),
         }
+    }
+
+    /// Say that call `id` is [still running](Status::Running): its first
+    /// answer, which makes the call [async](Self#async-calls), or a later
+    /// [progress update] with the output since the last one.
+    ///
+    /// Say in `content` that the work still runs and what identifies it (`Job
+    /// 12: 120 of 228 tests done so far`); keep the first one short. Only a
+    /// direct call to a custom tool can be async, and the prompt must declare
+    /// [`Wait`]. So there is no [`Use::result`] for it: a [client toolset]'s
+    /// call is never async, and [turn order] refuses it.
+    ///
+    /// [client toolset]: Use::toolset_name
+    /// [turn order]: crate::prompt::TurnOrderError::RunningToolsetCall
+    /// [progress update]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/manage-async-tool-calls#send-progress-updates>
+    pub fn running(
+        id: impl Into<Cow<'static, str>>,
+        content: impl Into<Content>,
+    ) -> Self {
+        Self::new(id, content).with_status(Status::Running)
+    }
+
+    /// End call `id` with [`Status::Completed`], which means the same to the
+    /// API as [`new`](Self::new).
+    pub fn completed(
+        id: impl Into<Cow<'static, str>>,
+        content: impl Into<Content>,
+    ) -> Self {
+        Self::new(id, content).with_status(Status::Completed)
+    }
+
+    /// End call `id` with [`Status::Failed`], which means the same to the API
+    /// as [`error`](Self::error).
+    ///
+    /// `reason` is text because the API takes nothing else here. It refuses an
+    /// empty one too, so a blank `reason` is sent as `The call failed. No
+    /// reason was given.`
+    pub fn failed(
+        id: impl Into<Cow<'static, str>>,
+        reason: impl Into<crate::CowStr>,
+    ) -> Self {
+        let reason: crate::CowStr = reason.into();
+        let content = if reason.trim().is_empty() {
+            Content::text("The call failed. No reason was given.")
+        } else {
+            Content::text(reason)
+        };
+        Self::new(id, content).with_status(Status::Failed)
     }
 
     /// An error [`Result`] for call `id`, taking its
     /// [`content`](Self::content) from `err`'s [`Display`] and marking
-    /// [`is_error`](Self::is_error) `true`. The shorthand for the common
+    /// it an [error](Self::error). The shorthand for the common
     /// "a tool call failed, hand the error back to the model" path.
     ///
     /// The error text reaches the
@@ -3196,15 +3912,45 @@ impl Result {
         Self::new(id, err.to_string()).error()
     }
 
-    /// Mark this result a failure ([`is_error`](Self::is_error) = `true`). The
+    /// Mark this result a failure (the wire's `is_error: true`), in place of
+    /// any [`status`](Self::status). The
     /// [`content`](Self::content) should be written from the [`Assistant`]'s
     /// perspective: what went wrong and how to fix it.
     ///
     /// [`Assistant`]: crate::prompt::message::Role::Assistant
     #[must_use]
     pub fn error(mut self) -> Self {
-        self.is_error = true;
+        self.outcome = Outcome::IsError(true);
         self
+    }
+
+    /// Private: `Failed` needs the content [`failed`](Self::failed) checks.
+    fn with_status(mut self, status: Status) -> Self {
+        self.outcome = Outcome::Status(status);
+        self
+    }
+
+    /// The wire's `status`, if this result carries one.
+    pub fn status(&self) -> Option<&Status> {
+        match &self.outcome {
+            Outcome::Status(status) => Some(status),
+            Outcome::IsError(_) => None,
+        }
+    }
+
+    /// Whether the call ended with an error: the wire's `is_error: true`, or
+    /// [`Status::Failed`].
+    pub fn is_error(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::IsError(true) | Outcome::Status(Status::Failed)
+        )
+    }
+
+    /// Whether the call [still runs](Status::Running) and accepts more
+    /// results. Any other result is final.
+    pub fn is_running(&self) -> bool {
+        matches!(self.outcome, Outcome::Status(Status::Running))
     }
 }
 
@@ -3217,8 +3963,8 @@ impl crate::markdown::ToMarkdown for Result {
         use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 
         if options.tool_results && options.readable_tools {
-            // **Tool result** for `id` (an error), then the content itself,
-            // rendered with the same options
+            // **Tool result** for `id` (an error, or still running), then the
+            // content itself, rendered with the same options
             let head = [
                 Event::Start(Tag::Paragraph),
                 Event::Start(Tag::Strong),
@@ -3227,7 +3973,14 @@ impl crate::markdown::ToMarkdown for Result {
                 Event::Text(" for ".into()),
                 Event::Code(self.tool_use_id.as_ref().into()),
                 Event::Text(
-                    if self.is_error { ", an error" } else { "" }.into(),
+                    if self.is_error() {
+                        ", an error"
+                    } else if self.is_running() {
+                        ", still running"
+                    } else {
+                        ""
+                    }
+                    .into(),
                 ),
                 Event::End(TagEnd::Paragraph),
             ];
@@ -3503,6 +4256,145 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_string(&built).unwrap(), wire);
             assert_eq!(crate::utils::roundtrip::<MethodDef>(wire), built);
+        }
+    }
+
+    /// The client tools' defaults, and `latest`, are the bytes they were
+    /// before the configs carried a version, so a cached prefix survives.
+    #[cfg(all(feature = "memory", feature = "text-editor", feature = "bash"))]
+    #[test]
+    fn client_tool_defaults_are_unchanged() {
+        let cases: [(MethodDef, MethodDef, MethodDef, &str); 3] = [
+            (
+                Memory::default().into(),
+                Memory::latest().into(),
+                ServerMethodDef::memory().into(),
+                r#"{"type":"memory_20250818","name":"memory"}"#,
+            ),
+            (
+                TextEditor::default().into(),
+                TextEditor::latest().into(),
+                ServerMethodDef::text_editor().into(),
+                r#"{"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}"#,
+            ),
+            (
+                Bash::default().into(),
+                Bash::latest().into(),
+                ServerMethodDef::bash().into(),
+                r#"{"type":"bash_20250124","name":"bash"}"#,
+            ),
+        ];
+        for (default, latest, shorthand, wire) in cases {
+            for def in [default, latest, shorthand] {
+                assert_eq!(serde_json::to_string(&def).unwrap(), wire);
+                assert_eq!(crate::utils::roundtrip::<MethodDef>(wire), def);
+            }
+        }
+        let editor: MethodDef =
+            TextEditor::default().max_characters(9).cache().into();
+        assert_eq!(
+            serde_json::to_string(&editor).unwrap(),
+            r#"{"type":"text_editor_20250728","name":"str_replace_based_edit_tool","max_characters":9,"cache_control":{"type":"ephemeral"}}"#,
+        );
+    }
+
+    /// Every parameter, as Haiku 4.5 accepted each of them (2026-12-23).
+    #[cfg(all(feature = "memory", feature = "text-editor", feature = "bash"))]
+    #[test]
+    fn client_tool_parameters_round_trip() {
+        let direct = || [AllowedCaller::direct()];
+        let cases: [(MethodDef, &str); 3] = [
+            (
+                Memory::latest()
+                    .input_examples([memory::Known::View {
+                        path: "/memories".into(),
+                        view_range: None,
+                    }])
+                    .allowed_callers(direct())
+                    .defer_loading(false)
+                    .strict(true)
+                    .cache()
+                    .into(),
+                r#"{"type":"memory_20250818","name":"memory","input_examples":[{"command":"view","path":"/memories"}],"allowed_callers":["direct"],"defer_loading":false,"strict":true,"cache_control":{"type":"ephemeral"}}"#,
+            ),
+            (
+                TextEditor::latest()
+                    .max_characters(100)
+                    .input_examples([text_editor::Known::View {
+                        path: "a.txt".into(),
+                        view_range: Some([1, -1]),
+                    }])
+                    .allowed_callers(direct())
+                    .defer_loading(false)
+                    .strict(true)
+                    .into(),
+                r#"{"type":"text_editor_20250728","name":"str_replace_based_edit_tool","max_characters":100,"input_examples":[{"command":"view","path":"a.txt","view_range":[1,-1]}],"allowed_callers":["direct"],"defer_loading":false,"strict":true}"#,
+            ),
+            (
+                Bash::latest()
+                    .input_examples([bash::Known::Run {
+                        command: "ls".into(),
+                        background: None,
+                        timeout_secs: None,
+                    }])
+                    .allowed_callers(direct())
+                    .defer_loading(false)
+                    .strict(true)
+                    .into(),
+                r#"{"type":"bash_20250124","name":"bash","input_examples":[{"command":"ls"}],"allowed_callers":["direct"],"defer_loading":false,"strict":true}"#,
+            ),
+        ];
+        for (built, wire) in cases {
+            assert_eq!(serde_json::to_string(&built).unwrap(), wire);
+            assert_eq!(crate::utils::roundtrip::<MethodDef>(wire), built);
+        }
+    }
+
+    /// A version the crate doesn't know round-trips, and neither it nor a
+    /// known one claims another tool that shares the prefix.
+    #[cfg(all(feature = "memory", feature = "text-editor", feature = "bash"))]
+    #[test]
+    fn client_tool_versions_round_trip() {
+        for (ty, name) in [
+            ("memory_20990101", "memory"),
+            ("text_editor_20990101", "str_replace_based_edit_tool"),
+            ("bash_20990101", "bash"),
+        ] {
+            let def: ServerMethodDef = crate::utils::roundtrip(&format!(
+                r#"{{"type":"{ty}","name":"{name}"}}"#
+            ));
+            assert_eq!(def.name(), name);
+        }
+        for bad in [
+            r#"{"type":"bash_code_execution_20250825","name":"bash_code_execution"}"#,
+            r#"{"type":"text_editor_20250124","name":"str_replace_editor"}"#,
+            r#"{"type":"memory_20250818","name":"bash"}"#,
+        ] {
+            assert!(serde_json::from_str::<MethodDef>(bad).is_err(), "{bad}");
+        }
+
+        let future = Bash::default().version("bash_20990101");
+        assert!(matches!(future.version, BashVersion::Custom(_)));
+        assert!(future.version > Bash::latest().version);
+        assert_eq!(Bash::default().version("bash_20250124"), Bash::latest());
+
+        assert_eq!(
+            Some(&Memory::latest().version),
+            MemoryVersion::KNOWN.last()
+        );
+        assert_eq!(
+            Some(&TextEditor::latest().version),
+            TextEditorVersion::KNOWN.last()
+        );
+        assert_eq!(Some(&Bash::latest().version), BashVersion::KNOWN.last());
+        for version in MemoryVersion::KNOWN {
+            assert_eq!(serde_json::to_value(version).unwrap(), version.name());
+        }
+        for version in TextEditorVersion::KNOWN {
+            assert_eq!(serde_json::to_value(version).unwrap(), version.name());
+        }
+        for version in BashVersion::KNOWN {
+            assert_eq!(serde_json::to_value(version).unwrap(), version.name());
         }
     }
 
@@ -4377,13 +5269,40 @@ mod tests {
 
         assert_eq!(result.tool_use_id, "test_id");
         assert_eq!(result.content.to_string(), "test_content");
-        assert!(!result.is_error);
+        assert!(!result.is_error());
 
         // `from_error` lifts any `std::error::Error` into an error result.
         let err = "boom".parse::<u32>().unwrap_err();
         let result = Result::from_error("test_id", err);
-        assert!(result.is_error);
+        assert!(result.is_error());
         assert_eq!(result.tool_use_id, "test_id");
+    }
+
+    /// The API answers a toolset's result without its name with a 400, and
+    /// nothing but this says that it is written: see `ResultRepr`.
+    #[test]
+    fn a_toolset_result_keeps_its_name() {
+        let call = Use::new("left_click", serde_json::json!({}))
+            .with_id("toolu_1")
+            .with_toolset_name("computer");
+        for (result, how) in [
+            (call.result("OK"), r#""is_error":false"#),
+            (call.result("No.").error(), r#""is_error":true"#),
+            (call.not_executed(), r#""is_error":true"#),
+            (call.failed("No."), r#""status":"failed""#),
+        ] {
+            let json = serde_json::to_string(&result).unwrap();
+            let named = format!(r#"{how},"toolset_name":"computer""#);
+            assert!(json.contains(&named), "{json}");
+            let back: Result = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, result);
+            assert_eq!(back.toolset_name.as_deref(), Some("computer"));
+        }
+        // Without one the bytes are as they were.
+        let plain = Use::new("a", serde_json::json!({})).with_id("toolu_1");
+        assert!(!plain.failed("").content.is_empty());
+        let json = serde_json::to_string(&plain.result("OK")).unwrap();
+        assert!(!json.contains("toolset_name"), "{json}");
     }
 
     #[test]

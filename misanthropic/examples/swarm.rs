@@ -293,7 +293,7 @@ impl Mail {
             "From: {}\nSubject: {}\n\n{}",
             self.name, letter.subject, letter.body,
         );
-        if recipient.send(envelope, vec![Role::User]).is_err() {
+        if recipient.send(envelope, vec![Role::User], None).is_err() {
             *self
                 .ledger
                 .lock()
@@ -616,6 +616,7 @@ async fn main() -> Result<(), BoxError> {
                                      stamps (balance: {balance}). Carry on."
                                 ),
                                 vec![Role::User],
+                                None,
                             );
                         }
                         print(format!(

@@ -1,0 +1,12 @@
+{"Ok":{"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_011CiKB67Zo5zM5cZqQMAX9i","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1110,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"not_available","speed":"standard"},"diagnostics":null}             }}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01MNCP2we5fc2oKeZB651zQy","name":"advisor","input":{},"caller":{"type":"direct"}}   }}
+{"Ok":{"type": "ping"}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}   }}
+{"Ok":{"type":"content_block_stop","index":0      }}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"advisor_tool_result","tool_use_id":"srvtoolu_01MNCP2we5fc2oKeZB651zQy","content":{"type":"advisor_redacted_result","encrypted_content":"c3ludGhldGlj","stop_reason":"end_turn"}}         }}
+{"Ok":{"type":"content_block_stop","index":1            }}
+{"Ok":{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}       }}
+{"Ok":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"5"}               }}
+{"Ok":{"type":"content_block_stop","index":2}}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2259,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":20,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"iterations":[{"input_tokens":1110,"output_tokens":16,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"message"},{"input_tokens":2726,"output_tokens":415,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"advisor_message","model":"claude-haiku-5-5"},{"input_tokens":1149,"output_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"message"}]}              }}
+{"Ok":{"type":"message_stop"              }}

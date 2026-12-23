@@ -1,0 +1,31 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 500,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Use the tool to list the documentation topics of the GitHub repository serde-rs/serde, then reply with just the first topic."
+    }
+  ],
+  "mcp_servers": [
+    {
+      "type": "url",
+      "url": "https://mcp.deepwiki.com/mcp",
+      "name": "deepwiki"
+    }
+  ],
+  "tools": [
+    {
+      "type": "mcp_toolset",
+      "mcp_server_name": "deepwiki",
+      "default_config": {
+        "enabled": false
+      },
+      "configs": {
+        "read_wiki_structure": {
+          "enabled": true
+        }
+      }
+    }
+  ]
+}

@@ -628,10 +628,7 @@ mod tests {
                 result: tool::Result::new("t1", "Vote recorded"),
             },
             Block::ToolResult {
-                result: tool::Result {
-                    is_error: true,
-                    ..tool::Result::new("t2", "No community")
-                },
+                result: tool::Result::new("t2", "No community").error(),
             },
         ]
         .into();
@@ -821,10 +818,7 @@ mod tests {
         assert!(labelled.contains("**Thinking**") && labelled.contains("plan"));
 
         // An error result says so; readable without tool_results shows nothing
-        let error = tool::Result {
-            is_error: true,
-            ..tool::Result::new("toolu_9", "it broke")
-        };
+        let error = tool::Result::new("toolu_9", "it broke").error();
         let shown = error
             .markdown_custom(Options::transcript())
             .unwrap()
@@ -832,6 +826,14 @@ mod tests {
         assert!(
             shown.contains("**Tool result** for `toolu_9`, an error"),
             "{shown}"
+        );
+        let running = tool::Result::running("toolu_9", "Started job 12.")
+            .markdown_custom(Options::transcript())
+            .unwrap()
+            .to_string();
+        assert!(
+            running.contains("**Tool result** for `toolu_9`, still running"),
+            "{running}"
         );
         assert!(shown.contains("it broke"));
         assert!(

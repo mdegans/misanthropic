@@ -1,0 +1,5 @@
+error: a `#[method]` fn has one call, so at most one `#[call_id]` parameter
+  --> tests/ui/method_two_call_ids.rs:16:9
+   |
+16 |         #[call_id] b: std::borrow::Cow<'static, str>,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,26 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 1024,
+  "thinking": {
+    "type": "disabled"
+  },
+  "tools": [
+    {
+      "type": "computer_toolset_20260801",
+      "configs": {
+        "zoom": {
+          "enabled": true
+        },
+        "wait": {
+          "enabled": false
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "In one turn, as one batch: left click at (100, 50) holding shift, type hello, press Return twice with one key call, scroll down 3 at (100, 50), then take a screenshot. Do nothing else."
+    }
+  ]
+}
