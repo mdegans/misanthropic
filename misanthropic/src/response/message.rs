@@ -1,6 +1,11 @@
 use std::borrow::Cow;
 
-use crate::{model, prompt, stream::MessageDelta};
+use super::{CacheMissReason, Diagnostics};
+use crate::{
+    model,
+    prompt::{self, Skill, Speed},
+    stream::MessageDelta,
+};
 use serde::{Deserialize, Serialize};
 
 /// Errors returned by [`Message::json`].
@@ -34,6 +39,10 @@ pub enum JsonError {
     /// The text block failed to deserialize into the target type.
     #[error("failed to deserialize structured output: {0}")]
     Json(#[from] serde_json::Error),
+    /// The response has a [`StopReason::Other`]: nothing says the output is
+    /// complete or valid.
+    #[error("the model stopped for an unknown reason: {0}")]
+    UnknownStopReason(Cow<'static, str>),
 }
 
 /// A [`prompt::Message`] with additional response metadata.
@@ -88,11 +97,18 @@ pub struct Message {
     /// execution populates it), keeping [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<Box<Container>>,
+    /// Why the prompt cache missed, when the request asked with
+    /// [`Prompt::diagnostics`]. `None` if it didn't, or if nothing diverged;
+    /// see [`Self::cache_miss_reason`].
+    ///
+    /// [`Prompt::diagnostics`]: crate::Prompt::diagnostics
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Box<Diagnostics>>,
 }
 
 /// The [code execution] container backing a response turn (the `container`
-/// field). Its [`id`](Self::id) is what you pass to
-/// [`Prompt::container`](crate::Prompt::container) to resume the same sandbox.
+/// field). Pass it to [`Prompt::container`](crate::Prompt::container) to resume
+/// the same sandbox with the same skills, or just its [`id`](Self::id).
 ///
 /// [code execution]: crate::tool::ServerMethodDef::code_execution
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,6 +123,25 @@ pub struct Container {
     /// When the container expires (RFC 3339). Idle containers are reaped after
     /// ~4.5 minutes; respond before then to keep a paused turn alive.
     pub expires_at: Cow<'static, str>,
+    /// The [`Skill`]s this request loaded, at the versions they resolved to.
+    /// Absent when it loaded none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<Skill>>,
+}
+
+impl Container {
+    /// A container with no skills, for providers (see [`Message::builder`])
+    /// and tests; `expires_at` is an RFC 3339 time.
+    pub fn new(
+        id: impl Into<Cow<'static, str>>,
+        expires_at: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            expires_at: expires_at.into(),
+            skills: None,
+        }
+    }
 }
 
 impl Message {
@@ -168,15 +203,22 @@ impl Message {
             .filter_map(prompt::message::Block::tool_use)
     }
 
+    /// Why the prompt cache could not reuse the previous request's prefix, if
+    /// [`diagnostics`](Self#structfield.diagnostics) says.
+    pub fn cache_miss_reason(&self) -> Option<&CacheMissReason> {
+        self.diagnostics.as_ref()?.cache_miss_reason.as_ref()
+    }
+
     /// What a driver must do next with this turn — see [`Disposition`].
     pub fn disposition(&self) -> Disposition {
-        match self.stop_reason {
+        match &self.stop_reason {
             Some(StopReason::PauseTurn) => Disposition::Paused,
             Some(
                 StopReason::MaxTokens | StopReason::ModelContextWindowExceeded,
             ) => Disposition::Clipped,
             Some(StopReason::SchemaEnforcementFailed) => Disposition::Discard,
             Some(StopReason::ToolUse) => Disposition::ToolUse,
+            Some(StopReason::Other(_)) => Disposition::Unknown,
             Some(
                 StopReason::EndTurn
                 | StopReason::StopSequence
@@ -216,11 +258,14 @@ impl Message {
     {
         use crate::prompt::message::Block;
 
-        match self.stop_reason {
+        match &self.stop_reason {
             Some(StopReason::Refusal) => return Err(JsonError::Refusal),
             Some(StopReason::ToolUse) => return Err(JsonError::ToolUse),
             Some(StopReason::SchemaEnforcementFailed) => {
                 return Err(JsonError::SchemaEnforcementFailed);
+            }
+            Some(StopReason::Other(reason)) => {
+                return Err(JsonError::UnknownStopReason(reason.clone()));
             }
             _ => {}
         }
@@ -270,6 +315,7 @@ impl Message {
                 stop_details: None,
                 usage: Usage::default(),
                 container: None,
+                diagnostics: None,
             },
         }
     }
@@ -334,16 +380,24 @@ impl Builder {
         self
     }
 
+    /// The cache [`Diagnostics`] for the turn.
+    pub fn diagnostics(
+        mut self,
+        diagnostics: impl Into<Option<Box<Diagnostics>>>,
+    ) -> Self {
+        self.message.diagnostics = diagnostics.into();
+        self
+    }
+
     /// Finish. Infallible — every field has a sane provider-side default.
     pub fn build(self) -> Message {
         self.message
     }
 }
 
-/// Reason the model stopped generating tokens.
-#[derive(
-    Clone, Copy, Debug, Serialize, Deserialize, derive_more::IsVariant,
-)]
+/// Reason the model stopped generating tokens. A reason this crate doesn't
+/// know is an [`Other`](Self::Other) and round-trips.
+#[derive(Clone, Debug, Serialize, Deserialize, derive_more::IsVariant)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 // Test-only (`strum` is a dev-dep): lets `test_disposition` visit every
 // variant.
@@ -394,6 +448,11 @@ pub enum StopReason {
     ///
     /// [structured outputs on later models]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models>
     SchemaEnforcementFailed,
+    /// A reason this crate doesn't know, by its wire name — e.g. one
+    /// Anthropic adds after this release. Never treated as a clean finish:
+    /// see [`Disposition::Unknown`].
+    #[serde(untagged)]
+    Other(Cow<'static, str>),
 }
 
 /// What a driver must do next with a response [`Message`] — the pause / clip /
@@ -443,6 +502,9 @@ pub enum StopReason {
 ///         // schema_enforcement_failed: the output never matched the output
 ///         // format or a strict tool's schema. Discard it whole.
 ///         Disposition::Discard => break,
+///         // A stop reason newer than this crate: hand back rather than
+///         // guess.
+///         Disposition::Unknown => break,
 ///         // tool_use, or pause_turn (a server tool still running; resending
 ///         // resumes it): seat the turn, then answer its client calls, if
 ///         // any, in one user turn (results must lead it). The content's
@@ -518,6 +580,11 @@ pub enum Disposition {
     /// parse it or dispatch its calls: discard it whole, and treat it as an
     /// error.
     Discard,
+    /// [`Other`](StopReason::Other): a stop reason this crate doesn't know,
+    /// so nothing says whether the turn is whole. Don't seat it, parse it or
+    /// dispatch its calls unless you know the reason by its
+    /// [`stop_reason`](Message::stop_reason).
+    Unknown,
     /// A complete turn carrying client tool calls
     /// ([`ToolUse`](StopReason::ToolUse)) — see [`Message::tool_uses`].
     /// Also inferred when a provider reports no stop reason but the turn
@@ -560,12 +627,17 @@ pub enum Kind {
 
 /// Structured detail about why a [`Message`] stopped — the `stop_details`
 /// field, populated when [`Message::stop_reason`] is
-/// [`Refusal`](StopReason::Refusal).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// [`Refusal`](StopReason::Refusal). See [refusals].
+///
+/// [refusals]: <https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/handle-streaming-refusals>
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[non_exhaustive]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct StopDetails {
+    /// What the details are of. Always a refusal today, and the default.
+    #[serde(rename = "type", default)]
+    pub kind: StopDetailsKind,
     /// Refusal category, e.g. `"cyber"` or `"bio"`; `null` when the API
     /// doesn't classify the refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,6 +645,39 @@ pub struct StopDetails {
     /// Human-readable explanation of the refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<Cow<'static, str>>,
+}
+
+/// What a [`StopDetails`] describes: its wire `type`.
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum StopDetailsKind {
+    /// A [`StopReason::Refusal`].
+    #[default]
+    Refusal,
+    /// A kind this crate doesn't know, kept so it round-trips.
+    #[serde(untagged)]
+    Other(Cow<'static, str>),
+}
+
+impl StopDetails {
+    /// Set the refusal [`category`](Self::category).
+    pub fn category(mut self, category: impl Into<Cow<'static, str>>) -> Self {
+        self.category = Some(category.into());
+        self
+    }
+
+    /// Set the [`explanation`](Self::explanation).
+    pub fn explanation(
+        mut self,
+        explanation: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.explanation = Some(explanation.into());
+        self
+    }
 }
 
 /// Usage statistics from the API. This is used in multiple contexts, not just
@@ -617,6 +722,11 @@ pub struct Usage {
     /// [`InferenceGeo`](crate::prompt::InferenceGeo) constraint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_geo: Option<Cow<'static, str>>,
+    /// The [`Speed`] the request ran at. Opus 4.6 accepts
+    /// [`Speed::Fast`] with [`Beta::FastMode`](crate::Beta::FastMode) but
+    /// runs at [`Speed::Standard`], and says so here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
 }
 
 /// The numeric token counters of [`Usage`], flattened on the wire and
@@ -653,15 +763,67 @@ pub struct TokenCounts {
 }
 
 impl TokenCounts {
-    /// The two counters every completion has. The optional detail fields
-    /// stay [`Default`] — all fields are `pub`, so assign the ones you have
-    /// (e.g. `cache_read_input_tokens`) and [`Usage`] is a `.into()` away.
+    /// The two counters every completion has. The optional details stay
+    /// `None`; set the ones you have, and [`Usage`] is a `.into()` away.
+    ///
+    /// ```rust
+    /// # use misanthropic::response::{TokenCounts, Usage};
+    /// let usage: Usage = TokenCounts::new(12, 340)
+    ///     .cache_read_input_tokens(2048)
+    ///     .into();
+    /// ```
     pub fn new(input_tokens: u64, output_tokens: u64) -> Self {
         Self {
             input_tokens,
             output_tokens,
             ..Default::default()
         }
+    }
+
+    /// Set
+    /// [`cache_creation_input_tokens`](Self::cache_creation_input_tokens).
+    pub fn cache_creation_input_tokens(
+        mut self,
+        tokens: impl Into<Option<u64>>,
+    ) -> Self {
+        self.cache_creation_input_tokens = tokens.into();
+        self
+    }
+
+    /// Set the [`cache_creation`](Self::cache_creation) breakdown.
+    pub fn cache_creation(
+        mut self,
+        breakdown: impl Into<Option<CacheCreation>>,
+    ) -> Self {
+        self.cache_creation = breakdown.into();
+        self
+    }
+
+    /// Set [`cache_read_input_tokens`](Self::cache_read_input_tokens).
+    pub fn cache_read_input_tokens(
+        mut self,
+        tokens: impl Into<Option<u64>>,
+    ) -> Self {
+        self.cache_read_input_tokens = tokens.into();
+        self
+    }
+
+    /// Set [`output_tokens_details`](Self::output_tokens_details).
+    pub fn output_tokens_details(
+        mut self,
+        details: impl Into<Option<OutputTokensDetails>>,
+    ) -> Self {
+        self.output_tokens_details = details.into();
+        self
+    }
+
+    /// Set [`server_tool_use`](Self::server_tool_use).
+    pub fn server_tool_use(
+        mut self,
+        usage: impl Into<Option<ServerToolUsage>>,
+    ) -> Self {
+        self.server_tool_use = usage.into();
+        self
     }
 
     /// Fold a `message_delta`'s counts over `message_start`'s. They are
@@ -705,6 +867,14 @@ pub struct OutputTokensDetails {
     pub thinking_tokens: u64,
 }
 
+impl OutputTokensDetails {
+    /// A breakdown with this many
+    /// [`thinking_tokens`](Self::thinking_tokens).
+    pub fn new(thinking_tokens: u64) -> Self {
+        Self { thinking_tokens }
+    }
+}
+
 impl std::ops::Add<OutputTokensDetails> for OutputTokensDetails {
     type Output = Self;
 
@@ -730,8 +900,22 @@ pub struct CacheCreation {
     pub ephemeral_1h_input_tokens: u64,
 }
 
+impl CacheCreation {
+    /// Set the tokens written to the 5-minute cache.
+    pub fn ephemeral_5m_input_tokens(mut self, tokens: u64) -> Self {
+        self.ephemeral_5m_input_tokens = tokens;
+        self
+    }
+
+    /// Set the tokens written to the 1-hour cache.
+    pub fn ephemeral_1h_input_tokens(mut self, tokens: u64) -> Self {
+        self.ephemeral_1h_input_tokens = tokens;
+        self
+    }
+}
+
 /// Per-request counts of [`ServerMethodDef`](crate::tool::ServerMethodDef) invocations,
-/// reported in [`Usage::server_tool_use`].
+/// reported in [`TokenCounts::server_tool_use`].
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(default)]
@@ -760,6 +944,26 @@ pub struct ServerToolUsage {
     pub tool_search_requests: Option<u64>,
 }
 
+impl ServerToolUsage {
+    /// Set the number of web searches.
+    pub fn web_search_requests(mut self, n: u64) -> Self {
+        self.web_search_requests = n;
+        self
+    }
+
+    /// Set the number of web fetches.
+    pub fn web_fetch_requests(mut self, n: u64) -> Self {
+        self.web_fetch_requests = n;
+        self
+    }
+
+    /// Set the number of tool searches.
+    pub fn tool_search_requests(mut self, n: impl Into<Option<u64>>) -> Self {
+        self.tool_search_requests = n.into();
+        self
+    }
+}
+
 impl std::ops::Add<ServerToolUsage> for ServerToolUsage {
     type Output = Self;
 
@@ -778,11 +982,32 @@ impl std::ops::Add<ServerToolUsage> for ServerToolUsage {
 }
 
 impl Usage {
-    /// `TokenCounts::apply_delta`, keeping the tier and geo the delta omits.
+    /// Set the [`service_tier`](Self::service_tier) that served the request.
+    pub fn service_tier(mut self, tier: impl Into<Cow<'static, str>>) -> Self {
+        self.service_tier = Some(tier.into());
+        self
+    }
+
+    /// Set the [`inference_geo`](Self::inference_geo) that served the
+    /// request.
+    pub fn inference_geo(mut self, geo: impl Into<Cow<'static, str>>) -> Self {
+        self.inference_geo = Some(geo.into());
+        self
+    }
+
+    /// Set the [`speed`](Self#structfield.speed) the request ran at.
+    pub fn speed(mut self, speed: Speed) -> Self {
+        self.speed = Some(speed);
+        self
+    }
+
+    /// `TokenCounts::apply_delta`, keeping the tier, geo and speed the
+    /// delta omits.
     pub(crate) fn apply_delta(&mut self, delta: Self) {
         self.counts.apply_delta(delta.counts);
         self.service_tier = delta.service_tier.or(self.service_tier.take());
         self.inference_geo = delta.inference_geo.or(self.inference_geo.take());
+        self.speed = delta.speed.or(self.speed.take());
     }
 }
 
@@ -795,6 +1020,7 @@ impl std::ops::Add<Usage> for Usage {
             // Not counts — later (more final) values win.
             service_tier: rhs.service_tier.or(self.service_tier),
             inference_geo: rhs.inference_geo.or(self.inference_geo),
+            speed: rhs.speed.or(self.speed),
         }
     }
 }
@@ -922,6 +1148,50 @@ mod tests {
         );
     }
 
+    /// Live (Haiku 4.5, 2026-12-23): the object form of the request's
+    /// `container` is answered with the skills it loaded, resolved to a
+    /// version; the next request carries both on.
+    #[test]
+    fn captured_container_skills() {
+        let message: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/fields/container_skills.response.json"
+        ));
+        let container = message.container.as_deref().unwrap();
+        let xlsx = Skill::anthropic("xlsx").version("20261204");
+        assert_eq!(container.skills, Some(vec![xlsx.clone()]));
+        assert_eq!(
+            prompt::Container::from(container),
+            prompt::Container::new(container.id.clone()).add_skill(xlsx)
+        );
+    }
+
+    /// The shape the reference documents (2026-12-23), not a capture:
+    /// `type` survives, and one this crate doesn't know does too.
+    #[test]
+    fn stop_details_keep_their_type() {
+        for kind in ["refusal", "future_details"] {
+            crate::utils::roundtrip::<StopDetails>(&format!(
+                r#"{{"type":"{kind}","category":"bio","explanation":"No."}}"#
+            ));
+        }
+        // Saved before the crate kept the type.
+        let old: StopDetails =
+            serde_json::from_str(r#"{"category":"bio"}"#).unwrap();
+        assert_eq!(old, StopDetails::default().category("bio"));
+        assert_eq!(old.kind, StopDetailsKind::Refusal);
+    }
+
+    /// Live (Opus 5.5, 2026-12-23): fast mode, reported in the usage.
+    #[test]
+    fn captured_speed() {
+        let message: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/fields/speed_fast.response.json"
+        ));
+        assert_eq!(message.usage.speed, Some(Speed::Fast));
+        let sum = message.usage + Usage::default();
+        assert_eq!(sum.speed, Some(Speed::Fast));
+    }
+
     /// Live (Haiku 4.5, 2026-09-30): turns that stop with a client call in
     /// them, each round-tripping exactly. A stop sequence matched inside the
     /// call's input truncates it to valid, closed JSON; `max_tokens` leaves
@@ -952,7 +1222,7 @@ mod tests {
         ];
         for (fixture, reason, disposition) in cases {
             let message: Message = crate::utils::roundtrip(fixture);
-            assert_eq!(message.stop_reason, Some(reason));
+            assert_eq!(message.stop_reason.as_ref(), Some(&reason));
             assert_eq!(message.disposition(), disposition);
             assert!(message.tool_use().is_none());
             assert_eq!(message.tool_uses().count(), 0);
@@ -1013,12 +1283,9 @@ mod tests {
     #[test]
     fn test_apply_delta() {
         let mut message: Message = serde_json::from_str(RESPONSE_JSON).unwrap();
-        let delta = MessageDelta {
-            stop_reason: Some(StopReason::MaxTokens),
-            stop_sequence: Some("sequence".into()),
-            stop_details: None,
-            container: None,
-        };
+        let delta = MessageDelta::default()
+            .stop_reason(StopReason::MaxTokens)
+            .stop_sequence("sequence");
 
         message.apply_delta(delta);
 
@@ -1063,8 +1330,9 @@ mod tests {
             StopReason::Refusal,
             StopReason::ModelContextWindowExceeded,
             StopReason::SchemaEnforcementFailed,
+            StopReason::Other("new".into()),
         ] {
-            message.stop_reason = Some(reason);
+            message.stop_reason = Some(reason.clone());
             assert!(ids(&message).is_empty(), "{reason:?} dispatched");
         }
         message.stop_reason = None;
@@ -1118,6 +1386,28 @@ mod tests {
         );
     }
 
+    /// A stop reason this crate doesn't know no longer fails the response:
+    /// it round-trips, dispatches nothing and is never a clean finish.
+    /// (`server_timeout` is real, from the resumable-messages beta.)
+    #[test]
+    fn an_unknown_stop_reason_round_trips_and_never_finishes() {
+        let json = RESPONSE_JSON.replace("end_turn", "server_timeout");
+        let mut message: Message = crate::utils::roundtrip(&json);
+        let reason = StopReason::Other("server_timeout".into());
+        assert_eq!(message.stop_reason, Some(reason));
+        assert_eq!(message.disposition(), Disposition::Unknown);
+        assert!(matches!(
+            message.json::<serde_json::Value>(),
+            Err(JsonError::UnknownStopReason(reason))
+                if reason == "server_timeout"
+        ));
+        message.inner.content.push(
+            crate::tool::Use::new("name", serde_json::json!({})).with_id("id"),
+        );
+        assert_eq!(message.tool_uses().count(), 0);
+        assert_eq!(message.disposition(), Disposition::Unknown);
+    }
+
     #[test]
     fn test_disposition() {
         use strum::IntoEnumIterator;
@@ -1141,6 +1431,7 @@ mod tests {
                 }
                 StopReason::SchemaEnforcementFailed => Disposition::Discard,
                 StopReason::ToolUse => Disposition::ToolUse,
+                StopReason::Other(_) => Disposition::Unknown,
                 StopReason::EndTurn
                 | StopReason::StopSequence
                 | StopReason::Refusal => Disposition::Done,
@@ -1209,6 +1500,7 @@ mod tests {
             stop_details: None,
             usage: Usage::default(),
             container: None,
+            diagnostics: None,
         }
     }
 
@@ -1336,6 +1628,7 @@ mod tests {
             }
             .into(),
             container: None,
+            diagnostics: None,
         };
 
         let expected = "### Assistant\n\nHello, **world**!";

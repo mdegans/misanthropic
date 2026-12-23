@@ -1,0 +1,1 @@
+{"model":"claude-haiku-4-5","tools":[{"type":"code_execution_20260120","name":"code_execution"}],"container":{"skills":[{"type":"anthropic","skill_id":"xlsx"}]},"max_tokens":700,"messages":[{"role":"user","content":"Run `ls /skills` with bash once, then answer only: done"}]}

@@ -564,7 +564,7 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
                 text_parts.push(text.to_string());
             }
             Block::Image { image, .. } => {
-                let data_url = match image {
+                let url = match image {
                     Image::Base64 { media_type, data } => {
                         let mt = match media_type {
                             MediaType::Jpeg => "image/jpeg",
@@ -575,12 +575,11 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
                         format!("data:{};base64,{}", mt, data)
                     }
                     Image::Url { url } => url.to_string(),
+                    // Only Anthropic can read a Files API reference.
+                    Image::File { .. } => continue,
                 };
                 image_parts.push(ChatContentPart::ImageUrl {
-                    image_url: ImageUrl {
-                        url: data_url,
-                        detail: None,
-                    },
+                    image_url: ImageUrl { url, detail: None },
                 });
             }
             Block::ToolUse { call } => {
@@ -605,11 +604,14 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
                     name: None,
                 });
             }
-            // Thought, Document, and server-tool blocks have no OpenAI
-            // chat-completions equivalent in this shim — skip them.
+            // Thought, Document, SearchResult, ContainerUpload and
+            // server-tool blocks have no OpenAI chat-completions equivalent
+            // in this shim — skip them.
             Block::Thought { .. }
             | Block::RedactedThought { .. }
             | Block::Document { .. }
+            | Block::SearchResult { .. }
+            | Block::ContainerUpload { .. }
             | Block::ServerToolUse { .. }
             | Block::WebSearchToolResult { .. }
             | Block::WebFetchToolResult { .. }

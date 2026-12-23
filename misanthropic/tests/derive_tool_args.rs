@@ -20,14 +20,20 @@ struct Push {
 #[tool(name = "clear_all", description = "Erase everything.")]
 struct Clear {}
 
-/// A deferred tool: `#[tool(defer_loading)]` flips
-/// [`ToolArgs::DEFER_LOADING`].
+/// A deferred, eagerly streamed tool: `#[tool(defer_loading)]` flips
+/// [`ToolArgs::DEFER_LOADING`], and `eager_input_streaming`
+/// [`ToolArgs::EAGER_INPUT_STREAMING`].
 #[derive(serde::Deserialize, schemars::JsonSchema, ToolArgs)]
 #[allow(dead_code)]
-#[tool(defer_loading)]
+#[tool(defer_loading, eager_input_streaming)]
 struct Lookup {
     query: String,
 }
+
+/// Opts out of eager streaming in so many words.
+#[derive(serde::Deserialize, schemars::JsonSchema, ToolArgs)]
+#[tool(eager_input_streaming = false)]
+struct Buffered {}
 
 /// A strict tool: `#[tool(strict)]` flips [`ToolArgs::STRICT`].
 #[derive(serde::Deserialize, schemars::JsonSchema, ToolArgs)]
@@ -62,6 +68,19 @@ fn defer_loading_defaults_false_and_is_overridable() {
     // `#[tool(defer_loading)]` flips it and carries onto the `CustomMethodDef`.
     assert!(<Lookup as ToolArgs>::DEFER_LOADING);
     assert_eq!(<Lookup as ToolArgs>::definition().defer_loading, Some(true));
+}
+
+#[test]
+fn eager_input_streaming_is_overridable() {
+    assert_eq!(<Push as ToolArgs>::definition().eager_input_streaming, None);
+    assert_eq!(
+        <Lookup as ToolArgs>::definition().eager_input_streaming,
+        Some(true)
+    );
+    // `= false` is sent, not dropped.
+    let buffered = <Buffered as ToolArgs>::definition();
+    let wire = serde_json::to_value(buffered).unwrap();
+    assert_eq!(wire["eager_input_streaming"], false);
 }
 
 #[test]

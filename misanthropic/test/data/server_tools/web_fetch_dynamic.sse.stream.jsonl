@@ -1,0 +1,30 @@
+{"Ok":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011CiK3424uZVYvdkAZ78K8W","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":5058,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":20,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}     }}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01FnLReGrqV7adCte21ogEjV","name":"code_execution","input":{},"caller":{"type":"direct"}}        }}
+{"Ok":{"type": "ping"}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}  }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"import json\\nresult = await web_"}       }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"fetch({\\\"url\\\": \\\""}}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"https://example.com\\\"})"}  }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\nentry = json.loads("}}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"result)[0]\\nif ent"}             }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ry.get(\\\"error_code\\\""}    }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"):\\n    print(\\\""}              }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ERROR:\\\", entry[\\\""}     }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"error_code\\\"])\\nelse:"}          }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\n    print(entry.get"}       }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"(\\\"title\\\"))"}         }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"}"}  }}
+{"Ok":{"type":"content_block_stop","index":0       }}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_01ULpeTanHQ8LkQQcb3rmQCY","name":"web_fetch","input":{"url":"https://example.com"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01FnLReGrqV7adCte21ogEjV"}}     }}
+{"Ok":{"type":"content_block_stop","index":1     }}
+{"Ok":{"type":"content_block_start","index":2,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_01ULpeTanHQ8LkQQcb3rmQCY","content":{"type":"web_fetch_result","url":"https://example.com","retrieved_at":"2026-12-23T16:57:34+00:00","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"---\nmeta-viewport: width=device-width,initial-scale=1\ntitle: Example Domain\n---\n\nThis domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes."},"title":"Example Domain"}},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01FnLReGrqV7adCte21ogEjV"}}   }}
+{"Ok":{"type":"content_block_stop","index":2           }}
+{"Ok":{"type":"content_block_start","index":3,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01FnLReGrqV7adCte21ogEjV","content":{"type":"code_execution_result","stdout":"Example Domain\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}}}
+{"Ok":{"type":"content_block_stop","index":3         }}
+{"Ok":{"type":"content_block_start","index":4,"content_block":{"type":"text","text":""}           }}
+{"Ok":{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"The title"} }}
+{"Ok":{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":" of https://example.com is \""}     }}
+{"Ok":{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"Example Domain.\""}   }}
+{"Ok":{"type":"content_block_stop","index":4             }}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":{"id":"container_015XcDWERAouDTL482ALiGt7","expires_at":"2026-12-23T18:16:26.890348Z"}},"usage":{"input_tokens":10266,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":147,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":1}}   }}
+{"Ok":{"type":"message_stop"             }}

@@ -379,10 +379,16 @@ impl Delta {
 
 /// Metadata about a message in progress. This does not contain actual text
 /// deltas. That's the [`Delta`] in [`Event::ContentBlockDelta`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// ```rust
+/// # use misanthropic::{response::StopReason, stream::MessageDelta};
+/// let delta = MessageDelta::default().stop_reason(StopReason::EndTurn);
+/// ```
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "partial-eq"), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "MessageDelta"))]
+#[non_exhaustive]
 pub struct MessageDelta {
     /// Stop reason.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -406,6 +412,44 @@ pub struct MessageDelta {
     /// [programmatic tool call]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<Box<crate::response::Container>>,
+}
+
+impl MessageDelta {
+    /// Set the [`stop_reason`](Self::stop_reason).
+    pub fn stop_reason(
+        mut self,
+        stop_reason: impl Into<Option<StopReason>>,
+    ) -> Self {
+        self.stop_reason = stop_reason.into();
+        self
+    }
+
+    /// Set the [`stop_sequence`](Self::stop_sequence).
+    pub fn stop_sequence(
+        mut self,
+        stop_sequence: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.stop_sequence = Some(stop_sequence.into());
+        self
+    }
+
+    /// Set the [`stop_details`](Self::stop_details).
+    pub fn stop_details(
+        mut self,
+        stop_details: impl Into<Box<crate::response::StopDetails>>,
+    ) -> Self {
+        self.stop_details = Some(stop_details.into());
+        self
+    }
+
+    /// Set the [`container`](Self::container).
+    pub fn container(
+        mut self,
+        container: impl Into<Box<crate::response::Container>>,
+    ) -> Self {
+        self.container = Some(container.into());
+        self
+    }
 }
 
 /// Stream error. This can be JSON parsing errors or errors from the API.
@@ -2357,7 +2401,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .expect("with_message yields the whole turn");
-        assert!(message.stop_reason.unwrap().is_max_tokens());
+        assert!(message.stop_reason.as_ref().unwrap().is_max_tokens());
         assert_eq!(message.disposition(), response::Disposition::Clipped);
         // The unclosed call assembles closed, the trailing `, ` dropped.
         let calls: Vec<_> = message.inner.content.tool_uses().collect();
@@ -3272,6 +3316,110 @@ pub(crate) mod tests {
         ));
         let call = message.tool_use().expect("PTC tool_use assembled");
         assert_eq!(call.name, "query_sales");
+    }
+
+    /// Captured live (2026-12-23): `diagnostics` and `usage.speed` arrive in
+    /// `message_start`, `container.skills` in the final `message_delta`, and
+    /// all three survive assembly.
+    #[test]
+    fn streamed_diagnostics_speed_and_skills_survive_assembly() {
+        use crate::prompt::{Skill, Speed};
+
+        let message = assembled(include_str!(
+            "../test/data/fields/diagnostics_system_changed.sse.stream.jsonl"
+        ));
+        let reason = message.cache_miss_reason().unwrap();
+        assert_eq!(reason.missed_input_tokens(), Some(19));
+        assert_eq!(message.usage.speed, Some(Speed::Standard));
+
+        let message = assembled(include_str!(
+            "../test/data/fields/container_skills.sse.stream.jsonl"
+        ));
+        assert_eq!(
+            message.container.unwrap().skills,
+            Some(vec![Skill::anthropic("xlsx").version("20261204")])
+        );
+    }
+
+    /// Captured live (2026-12-23) with `eager_input_streaming`: a finished
+    /// call assembles as usual. One clipped by `max_tokens` stops inside a
+    /// string, and keeps only the arguments that completed.
+    #[test]
+    fn eager_tool_input_assembles() {
+        let done = assembled(include_str!(
+            "../test/data/fields/eager_tool.sse.stream.jsonl"
+        ));
+        let call = done.tool_use().expect("a call");
+        assert_eq!(call.input["name"], "poem.txt");
+        assert!(call.input["text"].as_str().unwrap().ends_with("dream."));
+
+        let clipped = assembled(include_str!(
+            "../test/data/fields/eager_tool_clip.sse.stream.jsonl"
+        ));
+        assert_eq!(clipped.disposition(), response::Disposition::Clipped);
+        let call = clipped.inner.content.tool_uses().next().unwrap();
+        assert_eq!(call.input, serde_json::json!({"name": "poem.txt"}));
+    }
+
+    /// A streamed stop reason this crate doesn't know reaches the message.
+    #[test]
+    fn an_unknown_stop_reason_survives_assembly() {
+        let delta: MessageDelta =
+            serde_json::from_str(r#"{"stop_reason":"server_timeout"}"#)
+                .unwrap();
+        let mut message = assembled(include_str!(
+            "../test/data/fields/eager_tool.sse.stream.jsonl"
+        ));
+        message.apply_delta(delta);
+        assert_eq!(message.disposition(), response::Disposition::Unknown);
+    }
+
+    /// A dynamically filtered web search, captured live
+    /// (`test/data/server_tools/web_search_dynamic.sse.stream.jsonl`): the
+    /// nested search's `caller` names the `code_execution` call that made it,
+    /// and that call's result has its stdout encrypted.
+    #[tokio::test]
+    async fn test_stream_dynamic_web_search_assembles() {
+        use crate::prompt::message::{Block, CodeExecutionResultContent};
+
+        const JSONL: &str = include_str!(
+            "../test/data/server_tools/web_search_dynamic.sse.stream.jsonl"
+        );
+
+        let stream = mock_stream_jsonl(JSONL).with_message();
+        pin_mut!(stream);
+
+        let mut assembled = None;
+        while let Some(event) = stream.next().await {
+            if let Ok(Event::Message { message }) = event {
+                assembled = Some(message);
+            }
+        }
+
+        let message = assembled.expect("stream assembles a message");
+        let mut content = message.inner.content.iter();
+        let Some(Block::ServerToolUse { call: code }) = content.next() else {
+            panic!("expected the code_execution call");
+        };
+        assert!(code.input["code"].as_str().unwrap().contains("web_search"));
+        let Some(Block::ServerToolUse { call: search }) = content.next() else {
+            panic!("expected the nested web_search call");
+        };
+        assert_eq!(search.caller.as_ref().unwrap().tool_id(), Some(&*code.id));
+        assert!(matches!(
+            content.next(),
+            Some(Block::WebSearchToolResult { tool_use_id, .. })
+                if *tool_use_id == search.id
+        ));
+        assert!(matches!(
+            content.next(),
+            Some(Block::CodeExecutionToolResult {
+                tool_use_id,
+                content: CodeExecutionResultContent::Encrypted { .. },
+                ..
+            }) if *tool_use_id == code.id
+        ));
+        assert_eq!(message.inner.unfinished_server_tool_uses().count(), 0);
     }
 
     /// A *resumed* PTC turn, captured live

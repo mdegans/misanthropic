@@ -16,11 +16,16 @@ use serde::{Deserialize, Serialize};
 
 #[allow(unused_imports)] // because lots of conditional compilation
 use crate::{
-    ApiVersion, Beta, Key, Prompt, beta, key, model::Models, response,
+    ApiVersion, Beta, Key, Prompt, beta, key,
+    model::{Model, ModelInfo, Models},
+    response,
 };
 
 #[cfg(all(feature = "batch", feature = "client"))]
-use crate::batch::{self, IdentifiedBatchResult, Prompts};
+use crate::{
+    batch::{self, IdentifiedBatchResult, Prompts},
+    page::Query,
+};
 
 /// Result type for the client. See also [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
@@ -55,14 +60,17 @@ pub struct Client {
     /// Custom endpoint for the token counting API. Defaults to
     /// [`Self::COUNT_TOKENS_URL`].
     pub count_tokens_url: Arc<Url>,
+    /// Custom endpoint for the Files API. Defaults to [`Self::FILES_URL`].
+    pub files_url: Arc<Url>,
     /// The [`Beta`] flags sent in the `anthropic-beta` header of every
     /// request (see [`Self::request_raw`]); none by default, and then no
     /// header is sent. Add to them with [`Self::beta`].
     pub betas: Arc<BTreeSet<Beta>>,
     /// The API version requests ask for, in the `anthropic-version` header.
-    /// Defaults to [`ApiVersion::LATEST`]. A request that sets a parameter
-    /// this version removed is refused before it is sent
-    /// ([`Error::RemovedParameter`]). Set with [`Self::api_version`].
+    /// Defaults to `2023-06-01`, which a later release may change (see
+    /// [`ApiVersion`]). A request that sets a parameter this version removed
+    /// is refused before it is sent ([`Error::RemovedParameter`]). Set with
+    /// [`Self::api_version`].
     pub api_version: ApiVersion,
 }
 
@@ -77,13 +85,15 @@ impl Client {
         "https://api.anthropic.com/v1/messages";
     /// Default URL for the Batch API.
     pub const BATCH_URL: &'static str =
-        "https://api.anthropic.com/v1/messages/batches/";
+        "https://api.anthropic.com/v1/messages/batches";
     /// Default URL for the Models API.
     pub const MODELS_URL: &'static str =
         "https://api.anthropic.com/v1/models?limit=1000";
     /// Default URL for the token counting API.
     pub const COUNT_TOKENS_URL: &'static str =
         "https://api.anthropic.com/v1/messages/count_tokens";
+    /// Default URL for the [Files API](crate::files).
+    pub const FILES_URL: &'static str = "https://api.anthropic.com/v1/files";
 
     /// Create a new [`Client`] from any type that can be converted into a
     /// [`Key`], like a [`String`] or a [`Vec`], but not a `&str`.
@@ -105,7 +115,7 @@ impl Client {
                 " client..."
             ));
             log::debug!(concat!("Crate version: ", env!("CARGO_PKG_VERSION")));
-            log::debug!("Anthropic version: {}", ApiVersion::LATEST);
+            log::debug!("Anthropic version: {}", ApiVersion::default());
         }
 
         // Headers for all requests.
@@ -129,24 +139,24 @@ impl Client {
             count_tokens_url: Arc::new(
                 Url::parse(Self::COUNT_TOKENS_URL).unwrap(),
             ),
+            files_url: Arc::new(Url::parse(Self::FILES_URL).unwrap()),
             betas: Arc::default(),
-            api_version: ApiVersion::LATEST,
+            api_version: ApiVersion::default(),
         }
     }
 
-    /// Ask for another [`ApiVersion`] than the [latest](ApiVersion::LATEST)
-    /// in the `anthropic-version` header of every request.
+    /// Ask for this [`ApiVersion`] in the `anthropic-version` header of every
+    /// request, in place of the [default](ApiVersion::default). Set it even
+    /// to the default if you depend on it: a later release may change that.
     ///
-    /// The latest version removed the sampling parameters, and the client
-    /// refuses a request that sets one ([`Error::RemovedParameter`]). To
-    /// send `temperature`, `top_p` or `top_k`, to an older Claude model or
-    /// to another server that speaks this API, use a version that accepts
-    /// them:
+    /// [`ApiVersion::V2026_10_21`] removed the sampling parameters, and a
+    /// client on it refuses a request that sets one
+    /// ([`Error::RemovedParameter`]).
     ///
     /// ```rust
     /// # use misanthropic::{ApiVersion, Client};
     /// let client = Client::new("x".repeat(108))?
-    ///     .api_version(ApiVersion::V2023_06_01);
+    ///     .api_version(ApiVersion::LATEST);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn api_version(mut self, version: ApiVersion) -> Self {
@@ -229,6 +239,7 @@ impl Client {
         self.batch_url = rebase(&self.batch_url);
         self.models_url = rebase(&self.models_url);
         self.count_tokens_url = rebase(&self.count_tokens_url);
+        self.files_url = rebase(&self.files_url);
 
         Ok(self)
     }
@@ -299,26 +310,11 @@ impl Client {
     /// `debug!` level — matching the `RECV:{body}` pattern used by
     /// `request_json` for POST responses. Previously GETs logged only
     /// the request URL.
-    async fn get<U>(&self, url: U) -> Result<String>
+    pub(crate) async fn get<U>(&self, url: U) -> Result<String>
     where
         U: reqwest::IntoUrl,
     {
-        let response = self.get_raw(url).await?;
-        let status = response.status();
-        // Grab `retry-after` before `text()` consumes the response.
-        let retry_after = parse_retry_after(response.headers());
-        let body = response.text().await?;
-
-        if status != reqwest::StatusCode::OK {
-            return Err(error_response(status, retry_after, &body));
-        }
-
-        #[cfg(feature = "log")]
-        {
-            log::debug!("RECV:{}", body);
-        }
-
-        Ok(body)
+        ok_body(self.get_raw(url).await?).await
     }
 
     /// Send a POST request with the API key set as a sensitive header value.
@@ -369,44 +365,48 @@ impl Client {
     {
         let body = serde_json::to_value(body)?;
         self.api_version.check(&body)?;
-        let response = self.post_raw(url, body).await?;
-
-        if response.status() != reqwest::StatusCode::OK {
-            let status = response.status();
-            // Grab `retry-after` before `text()` consumes the response.
-            let retry_after = parse_retry_after(response.headers());
-            let body = response.text().await?;
-            return Err(error_response(status, retry_after, &body));
-        }
-
-        Ok(response)
+        accepted(self.post_raw(url, body).await?).await
     }
 
-    /// Get all available [`Models`] from the API. [`Models`] is a thin wrapper
-    /// around a `Vec` of [`Model`]s and derefs to it.
+    /// [All available models], newest first. [`Models`] is a thin wrapper
+    /// around a `Vec` of [`ModelInfo`] and derefs to it.
     ///
-    /// [`Model`]: crate::model::ModelInfo
+    /// [All available models]: <https://platform.claude.com/docs/en/api/models/list>
     pub async fn models(&self) -> Result<Models> {
         // `get` now reads the body, logs it, and surfaces non-JSON
         // error bodies as `Error::NonJsonResponse`, so we only have to
         // deal with parse failures on an OK body.
         let body = self.get(self.models_url.as_str()).await?;
+        parse_json(&body, "model::Models")
+    }
 
-        match serde_json::from_str(&body) {
-            Ok(models) => Ok(models),
-            Err(e) => {
-                #[cfg(feature = "log")]
-                {
-                    log::error!(
-                        "ERROR:Could not parse {} from JSON: {:#?}",
-                        stringify!(response::Model),
-                        body
-                    );
-                }
-
-                Err(e.into())
-            }
-        }
+    /// [One model], by its id. An alias answers with the model it stands
+    /// for (`claude-haiku-4-5` with `claude-haiku-4-5-20251001`), and an id
+    /// the API doesn't serve is a [`NotFound`](AnthropicError::NotFound)
+    /// error.
+    ///
+    /// ```no_run
+    /// # use misanthropic::{Client, Id};
+    /// # async fn check(client: Client) -> misanthropic::client::Result<()> {
+    /// let info = client.model(Id::Opus56).await?;
+    /// assert!(info.capabilities.async_tools.supported);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [One model]: <https://platform.claude.com/docs/en/api/models/retrieve>
+    pub async fn model<M>(&self, id: M) -> Result<ModelInfo>
+    where
+        M: Into<Model>,
+    {
+        let mut url = (*self.models_url).clone();
+        // The list's own query (`limit`).
+        url.set_query(None);
+        url.path_segments_mut()
+            .expect("the models URL has a host")
+            .pop_if_empty()
+            .push(id.into().name());
+        parse_json(&self.get(url).await?, "model::ModelInfo")
     }
 
     /// Post a request to the Messages API.
@@ -585,7 +585,7 @@ impl Client {
         P: Serialize,
     {
         let prompts: Prompts<P> = prompts.into_iter().collect();
-        let response = self.post(self.batch_url.as_str(), &prompts).await?;
+        let response = self.post(self.batch_endpoint([]), &prompts).await?;
         let meta = parse_body(response, "batch::Metadata").await?;
 
         Ok(batch::Pending { prompts, meta })
@@ -604,7 +604,7 @@ impl Client {
         Id: Into<batch::Id>,
     {
         let prompts: Prompts<P> = prompts.into_iter().collect();
-        let response = self.post(self.batch_url.as_str(), &prompts).await?;
+        let response = self.post(self.batch_endpoint([]), &prompts).await?;
         let meta = parse_body(response, "batch::Metadata").await?;
 
         Ok(batch::Pending { prompts, meta })
@@ -618,6 +618,10 @@ impl Client {
     ///
     /// The prompt type `P` does not need to be [`Serialize`] — polling only
     /// downloads results, it never re-serializes prompts.
+    ///
+    /// An error hands the batch back ([`batch::Error`]). All but one are
+    /// worth another poll: [`Error::NoBatchResults`] is final, for a batch
+    /// that ended and whose results are gone.
     ///
     /// [`Batch`]: batch::Batch
     // The `Ok` variant (`Batch<P>`) carries the same `Pending<P>` the `Err`
@@ -652,12 +656,7 @@ impl Client {
             };
         }
 
-        // The batch's URL: its id as one escaped path segment.
-        let mut url = (*self.batch_url).clone();
-        url.path_segments_mut()
-            .expect("the batch URL has a host")
-            .pop_if_empty()
-            .push(&pending.meta.id);
+        let url = self.batch_endpoint([pending.meta.id.as_str()]);
 
         // Update the metadata with the latest status. `get` returns the
         // body as text and already surfaces non-JSON error bodies via
@@ -675,30 +674,14 @@ impl Client {
             // Download the json lines file with `IdentifiedBatchResult`s.
             let response = bail!(self.get(url).await, pending);
 
-            // Create a new hashmap to store the results.
-            let mut results = HashMap::new();
-
-            for line in response.lines() {
-                match serde_json::from_str::<serde_json::Value>(line)
-                    .and_then(serde_json::from_value::<IdentifiedBatchResult>)
-                {
+            // A line that does not parse is skipped, not fatal: the results
+            // it came with are paid for. `Ready::iter_missing` shows whose
+            // it was.
+            let results: Vec<_> = response
+                .lines()
+                .filter_map(|line| match IdentifiedBatchResult::parse(line) {
                     Ok(IdentifiedBatchResult { id, result }) => {
-                        // We do need to check for this to maintain the Ready
-                        // invariant that every result has a corresponding
-                        // prompt (or it will panic).
-                        if pending.prompts.contains_key(&id) {
-                            results.insert(id, result);
-                        } else {
-                            #[cfg(feature = "log")]
-                            {
-                                log::warn!(
-                                    "Received result for unknown ID `{}`: {}",
-                                    id,
-                                    serde_json::to_string_pretty(&result)
-                                        .unwrap()
-                                );
-                            }
-                        }
+                        Some((id, result))
                     }
                     #[allow(unused_variables)]
                     Err(e) => {
@@ -712,9 +695,10 @@ impl Client {
                                 e
                             );
                         }
+                        None
                     }
-                }
-            }
+                })
+                .collect();
 
             #[cfg(feature = "log")]
             if results.len() != pending.prompts.len() {
@@ -726,10 +710,180 @@ impl Client {
             }
 
             // The batch is now ready.
-            return Ok(Batch::Ready(Ready { pending, results }));
+            return Ok(Batch::Ready(Ready::new(pending, results)));
+        }
+
+        // Ended with nothing to download. As `Pending`, a poll loop would
+        // never end.
+        if pending.is_done() {
+            return Err(batch::Error {
+                client_error: Error::NoBatchResults {
+                    id: pending.meta.id.clone(),
+                },
+                pending,
+            });
         }
 
         Ok(Batch::Pending(pending))
+    }
+
+    /// [Every batch] in the workspace, newest first, as a stream that fetches
+    /// pages as it is read. For one page at a time, see
+    /// [`Self::batches_page`].
+    ///
+    /// ```no_run
+    /// # use futures::TryStreamExt;
+    /// # async fn list(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// let mut batches = client.batches();
+    /// while let Some(meta) = batches.try_next().await? {
+    ///     println!("{}: {:?}", meta.id, meta.status);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [Every batch]: <https://platform.claude.com/docs/en/api/messages/batches/list>
+    #[cfg(feature = "batch")]
+    pub fn batches(
+        &self,
+    ) -> futures::stream::BoxStream<'_, Result<batch::Meta>> {
+        /// Items per page: a few dozen kilobytes.
+        const LIMIT: u16 = 100;
+
+        futures::StreamExt::boxed(async_stream::try_stream! {
+            let mut query = Some(Query::default());
+            while let Some(asked) = query {
+                let page = self.batches_page(asked.limit(LIMIT)).await?;
+                query = page.next();
+                for meta in page {
+                    yield meta;
+                }
+            }
+        })
+    }
+
+    /// One [`Page`](crate::Page) of the batches in the workspace, newest
+    /// first. [`Page::next`](crate::Page::next) is the query for the one
+    /// after it; [`Self::batches`] walks them all.
+    ///
+    /// ```no_run
+    /// # use misanthropic::page::Query;
+    /// # async fn list(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// let latest = client.batches_page(Query::default().limit(5)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "batch")]
+    pub async fn batches_page(&self, query: Query) -> Result<batch::Batches> {
+        let mut url = self.batch_endpoint([]);
+        query.append_to(&mut url);
+        parse_json(&self.get(url).await?, "batch::Batches")
+    }
+
+    /// The current [`batch::Meta`]data of `batch`, by its id, or by anything
+    /// that has one: a [`Pending`](batch::Pending) or
+    /// [`Ready`](batch::Ready) batch, or an earlier [`Meta`](batch::Meta).
+    /// To collect the results too, use [`Self::batch_poll`].
+    ///
+    /// Not named `batch`, as [`Self::file`] is named for what it gets:
+    /// [`Self::batch`] submits one, and this has neither the prompts nor the
+    /// results of a [`Batch`](batch::Batch).
+    #[cfg(feature = "batch")]
+    pub async fn batch_meta<B>(&self, batch: B) -> Result<batch::Meta>
+    where
+        B: AsRef<str>,
+    {
+        let url = self.batch_endpoint([batch.as_ref()]);
+        parse_json(&self.get(url).await?, "batch::Meta")
+    }
+
+    /// The [results] of an ended `batch`, by its id, without the prompts
+    /// ([`Self::batch_poll`] pairs them). Available for 29 days after the
+    /// batch was created; before it ends, this is a
+    /// [`NotFound`](AnthropicError::NotFound) error.
+    ///
+    /// All or nothing: one line that does not parse is an [`Error::Parse`],
+    /// which a batch not submitted by this crate gives if its `custom_id`s
+    /// are not UUIDs ([`batch::Id`]).
+    ///
+    /// [results]: <https://platform.claude.com/docs/en/api/messages/batches/results>
+    #[cfg(feature = "batch")]
+    pub async fn batch_results<B>(
+        &self,
+        batch: B,
+    ) -> Result<HashMap<batch::Id, batch::BatchResult>>
+    where
+        B: AsRef<str>,
+    {
+        let url = self.batch_endpoint([batch.as_ref(), "results"]);
+        self.get(url)
+            .await?
+            .lines()
+            .map(|line| {
+                let line = IdentifiedBatchResult::parse(line)?;
+                Ok((line.id, line.result))
+            })
+            .collect()
+    }
+
+    /// [Cancel] a `batch` that is still processing, by its id. It is then
+    /// [`Canceling`](batch::Status::Canceling): keep
+    /// [polling](Self::batch_poll) until it ends, with the results of the
+    /// requests that had already run and
+    /// [`Canceled`](batch::BatchResult::Canceled) for the rest.
+    ///
+    /// Asking twice is fine. Canceling a batch that has ended is an
+    /// [`InvalidRequest`](AnthropicError::InvalidRequest) error.
+    ///
+    /// [Cancel]: <https://platform.claude.com/docs/en/api/messages/batches/cancel>
+    #[cfg(feature = "batch")]
+    pub async fn batch_cancel<B>(&self, batch: B) -> Result<batch::Meta>
+    where
+        B: AsRef<str>,
+    {
+        let url = self.batch_endpoint([batch.as_ref(), "cancel"]);
+        #[cfg(feature = "log")]
+        log::debug!("POST({url})");
+        // The endpoint takes no body.
+        let request = self
+            .request_raw(reqwest::Method::POST, url)
+            .header(reqwest::header::CONTENT_LENGTH, 0);
+        parse_json(&ok_body(request.send().await?).await?, "batch::Meta")
+    }
+
+    /// [Delete] an ended `batch` and its results, by its id. One still
+    /// processing has to be [canceled](Self::batch_cancel) first, and end;
+    /// until then this is an
+    /// [`InvalidRequest`](AnthropicError::InvalidRequest) error. This cannot
+    /// be undone: see [`Ready::iter_missing`](batch::Ready::iter_missing) and
+    /// [`Ready::iter_unknown`](batch::Ready::iter_unknown).
+    ///
+    /// [Delete]: <https://platform.claude.com/docs/en/api/messages/batches/delete>
+    #[cfg(feature = "batch")]
+    pub async fn batch_delete<B>(&self, batch: B) -> Result<batch::Deleted>
+    where
+        B: AsRef<str>,
+    {
+        let url = self.batch_endpoint([batch.as_ref()]);
+        let request = self.request_raw(reqwest::Method::DELETE, url);
+        parse_json(&ok_body(request.send().await?).await?, "batch::Deleted")
+    }
+
+    /// [`Self::batch_url`] with `segments` added to its path, each escaped,
+    /// and no trailing slash: the API redirects one (a 307), which would
+    /// upload a whole batch twice.
+    #[cfg(feature = "batch")]
+    fn batch_endpoint<const N: usize>(&self, segments: [&str; N]) -> Url {
+        let mut url = (*self.batch_url).clone();
+        url.path_segments_mut()
+            .expect("the batch URL has a host")
+            .pop_if_empty()
+            .extend(segments);
+        url
     }
 
     /// Count the number of input tokens in a prompt without creating a message.
@@ -765,6 +919,7 @@ impl Client {
             "service_tier",
             "inference_geo",
             "container",
+            "diagnostics",
         ];
 
         let mut body = serde_json::to_value(prompt)?;
@@ -793,6 +948,34 @@ impl From<Key> for Client {
 #[cfg(any(feature = "client", test))]
 const NON_JSON_BODY_SNIPPET_LEN: usize = 2048;
 
+/// The `response` if its status is OK, or the [`Error`] that it is.
+#[cfg(feature = "client")]
+pub(crate) async fn accepted(
+    response: reqwest::Response,
+) -> Result<reqwest::Response> {
+    let status = response.status();
+    if status == reqwest::StatusCode::OK {
+        return Ok(response);
+    }
+    // Grab `retry-after` before `text()` consumes the response.
+    let retry_after = parse_retry_after(response.headers());
+    let body = response.text().await?;
+    Err(error_response(status, retry_after, &body))
+}
+
+/// The body of an [`accepted`] `response`.
+#[cfg(feature = "client")]
+pub(crate) async fn ok_body(response: reqwest::Response) -> Result<String> {
+    let body = accepted(response).await?.text().await?;
+
+    #[cfg(feature = "log")]
+    {
+        log::debug!("RECV:{}", body);
+    }
+
+    Ok(body)
+}
+
 /// Read `response` body as text and parse it as JSON, logging the raw
 /// body (truncated to [`NON_JSON_BODY_SNIPPET_LEN`]) at `error!` level
 /// on parse failure.
@@ -808,15 +991,24 @@ const NON_JSON_BODY_SNIPPET_LEN: usize = 2048;
 /// example, `"batch::Metadata"` or `"TokenCount"`). It is unused when
 /// the `log` feature is disabled.
 #[cfg(feature = "client")]
-async fn parse_body<T>(
-    response: reqwest::Response,
+async fn parse_body<T>(response: reqwest::Response, context: &str) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    parse_json(&response.text().await?, context)
+}
+
+/// Parse a response `body` as JSON; the half of [`parse_body`] for one that
+/// is already read.
+#[cfg(feature = "client")]
+pub(crate) fn parse_json<T>(
+    body: &str,
     #[cfg_attr(not(feature = "log"), allow(unused_variables))] context: &str,
 ) -> Result<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    let body = response.text().await?;
-    match serde_json::from_str::<T>(&body) {
+    match serde_json::from_str::<T>(body) {
         Ok(value) => Ok(value),
         Err(e) => {
             #[cfg(feature = "log")]
@@ -824,7 +1016,7 @@ where
                 log::error!(
                     "ERROR:Could not parse {} from JSON: {}",
                     context,
-                    truncate_body(&body),
+                    truncate_body(body),
                 );
             }
             Err(e.into())
@@ -939,6 +1131,12 @@ pub enum Error {
     /// removed. It was not sent.
     #[error(transparent)]
     RemovedParameter(#[from] crate::version::RemovedParameter),
+    /// The batch with this id has ended, but the API gives no URL for its
+    /// results: polling again won't change that. They are only kept for 29
+    /// days after the batch was created.
+    #[error("batch `{id}` has ended, and its results are not available")]
+    #[allow(missing_docs)]
+    NoBatchResults { id: String },
 }
 
 /// The serialized shape of an [`Error`], tagged by `type`. The wrapped
@@ -968,6 +1166,10 @@ enum ErrorRepr<'a> {
         message: String,
         parameter: &'static str,
         version: &'static str,
+    },
+    NoBatchResults {
+        message: String,
+        id: &'a str,
     },
 }
 
@@ -1003,6 +1205,10 @@ impl Serialize for Error {
                 message: removed.to_string(),
                 parameter: removed.parameter,
                 version: removed.version.as_str(),
+            },
+            Self::NoBatchResults { id } => ErrorRepr::NoBatchResults {
+                message: self.to_string(),
+                id,
             },
         }
         .serialize(serializer)
@@ -1398,6 +1604,15 @@ mod tests {
         assert_eq!(
             shape(&unexpected),
             literal(r#"{"type":"unexpected_response","message":"odd"}"#)
+        );
+
+        let gone = Error::NoBatchResults { id: "b".into() };
+        assert_eq!(
+            shape(&gone),
+            literal(
+                r#"{"type":"no_batch_results","id":"b","message":
+                    "batch `b` has ended, and its results are not available"}"#
+            )
         );
 
         // Nothing listens on port 1: a connection error.
@@ -1890,6 +2105,60 @@ mod tests {
         assert!(message.to_string().contains("🙏"));
     }
 
+    /// The small request fields, live: cache diagnostics across two turns
+    /// whose `system` differs, a skill loaded into a container, the speed,
+    /// and Sonnet 5.5's `between_tools` thinking.
+    #[tokio::test]
+    #[cfg(feature = "client")]
+    #[ignore = "This test requires a real API key."]
+    async fn test_request_fields() {
+        use crate::{
+            Id,
+            prompt::{Diagnostics, Skill, Speed, Thinking},
+            response::{CacheMissReason, KnownCacheMissReason},
+            tool::ServerMethodDef,
+        };
+
+        #[cfg(feature = "log")]
+        init_log();
+
+        let key = load_api_key().await;
+        let client = Client::new(key).unwrap();
+        let send = async |prompt: Prompt| {
+            crate::utils::retry_transient("test_request_fields", || {
+                client.message(&prompt)
+            })
+            .await
+            .unwrap()
+        };
+
+        let prompt = Prompt::user("Say hi.")
+            .model(Id::Haiku45)
+            .system("Be brief.")
+            .add_tool(ServerMethodDef::code_execution())
+            .container(Skill::anthropic("xlsx"))
+            .speed(Speed::Standard)
+            .diagnostics(Diagnostics::default())
+            .cache();
+        let first = send(prompt.clone()).await;
+        assert_eq!(first.usage.speed, Some(Speed::Standard));
+        assert!(first.cache_miss_reason().is_none());
+
+        let prompt = prompt.system("Be kind.").diagnostics(&first);
+        let second = send(prompt).await;
+        assert!(matches!(
+            second.cache_miss_reason(),
+            Some(CacheMissReason::Known(
+                KnownCacheMissReason::SystemChanged { .. }
+            ))
+        ));
+
+        let prompt = Prompt::user("Say hi.")
+            .model("claude-sonnet-5-5")
+            .thinking(Thinking::BetweenTools);
+        send(prompt).await;
+    }
+
     /// Free, live placement probes: `count_tokens` runs full message
     /// validation *before* counting (and before rejecting server tools), so
     /// turn-order rules can be interrogated at zero token cost. These pin the
@@ -2159,7 +2428,7 @@ mod tests {
     async fn test_web_search_server_tool() {
         use crate::prompt::message::{Block, WebSearchToolResultContent};
         use crate::response::StopReason;
-        use crate::tool::{ServerMethodDef, WebSearch};
+        use crate::tool::WebSearch;
 
         #[cfg(feature = "log")]
         init_log();
@@ -2182,11 +2451,11 @@ mod tests {
                  Cite the page you used.",
             ))
             .unwrap()
-            .add_tool(ServerMethodDef::web_search(WebSearch {
-                max_uses: Some(1),
-                allowed_domains: Some(vec!["anthropic.com".into()]),
-                ..Default::default()
-            }));
+            .add_tool(
+                WebSearch::default()
+                    .max_uses(1)
+                    .allowed_domains(["anthropic.com"]),
+            );
 
         // Collect result URLs from every assistant turn and drive the
         // server-side loop to completion, resuming on `pause_turn`.
@@ -2320,8 +2589,8 @@ mod tests {
             .await
             .unwrap();
 
-            if let Some(container) = &response.container {
-                prompt.container = Some(container.id.clone());
+            if let Some(container) = response.container.as_deref() {
+                prompt.container = Some(container.into());
             }
 
             if !matches!(response.stop_reason, Some(StopReason::ToolUse)) {
@@ -2393,13 +2662,54 @@ mod tests {
         );
     }
 
+    /// Dynamic filtering, twice: the turn's encrypted output must survive our
+    /// types well enough for the API to take it back.
+    #[tokio::test]
+    #[cfg(feature = "client")]
+    #[ignore = "This test requires a real API key."]
+    async fn test_web_search_dynamic_filtering() {
+        use crate::prompt::message::{Block, CodeExecutionResultContent};
+        use crate::tool::WebSearch;
+
+        let client = Client::new(load_api_key().await).unwrap();
+        let mut prompt = Prompt::default()
+            .model("claude-haiku-5-5")
+            .add_message((
+                Role::User,
+                "Use web_search once, from code, to look up the capital of \
+                 Portugal, and print the result. Then answer in one word.",
+            ))
+            .unwrap()
+            .add_tool(WebSearch::latest().max_uses(1));
+
+        let response = client.message(&prompt).await.unwrap();
+        assert!(
+            response.inner.content.iter().any(|b| matches!(
+                b,
+                Block::CodeExecutionToolResult {
+                    content: CodeExecutionResultContent::Encrypted { .. },
+                    ..
+                }
+            )),
+            "{:?}",
+            response.inner.content
+        );
+        assert!(response.inner.content.iter().all(Block::is_modeled));
+
+        prompt.push_message(response).unwrap();
+        prompt
+            .push_message((Role::User, "And of Spain? No tools."))
+            .unwrap();
+        client.message(&prompt).await.unwrap();
+    }
+
     #[tokio::test]
     #[cfg(feature = "client")]
     #[ignore = "This test requires a real API key."]
     async fn test_web_fetch_server_tool() {
         use crate::prompt::message::{Block, WebFetchToolResultContent};
         use crate::response::StopReason;
-        use crate::tool::{ServerMethodDef, WebFetch};
+        use crate::tool::WebFetch;
 
         #[cfg(feature = "log")]
         init_log();
@@ -2423,17 +2733,12 @@ mod tests {
                 ),
             ))
             .unwrap()
-            .add_tool(ServerMethodDef::web_fetch(WebFetch {
-                max_uses: Some(2),
-                allowed_domains: Some(vec![
-                    "rust-lang.org".into(),
-                    "www.rust-lang.org".into(),
-                ]),
-                citations: Some(crate::prompt::message::CitationsConfig {
-                    enabled: true,
-                }),
-                ..Default::default()
-            }));
+            .add_tool(
+                WebFetch::default()
+                    .max_uses(2)
+                    .allowed_domains(["rust-lang.org", "www.rust-lang.org"])
+                    .citations(true),
+            );
 
         // Collect the URL of every successful fetch across all assistant turns.
         let collect =
@@ -2598,7 +2903,7 @@ mod tests {
         );
         assert_eq!(
             client.batch_url.as_str(),
-            "http://localhost:11434/v1/messages/batches/"
+            "http://localhost:11434/v1/messages/batches"
         );
         assert_eq!(client.models_url.path(), "/v1/models");
         assert_eq!(client.models_url.query(), Some("limit=1000"));
@@ -2630,7 +2935,7 @@ mod tests {
             );
             assert_eq!(
                 client.batch_url.as_str(),
-                "https://gw.example/anthropic/v1/messages/batches/"
+                "https://gw.example/anthropic/v1/messages/batches"
             );
             assert_eq!(
                 client.models_url.as_str(),
@@ -2735,5 +3040,58 @@ mod tests {
                 eprintln!("note: API model not in Id: {name}");
             }
         }
+    }
+
+    /// A tiny batch through its whole life: submitted, canceled, polled to
+    /// its end, deleted. It touches no batch but its own, and does not list:
+    /// a list returns every batch of the workspace, which a neighbouring
+    /// test's logging would then print (CI runs the live tests together).
+    /// The list endpoint is covered by its captured fixtures.
+    #[cfg(all(feature = "batch", feature = "client"))]
+    #[tokio::test]
+    #[ignore = "This test requires a real API key."]
+    async fn test_batch_lifecycle() {
+        use crate::batch::{Batch, Status};
+
+        let key = load_api_key().await;
+        let client = Client::new(key).unwrap();
+
+        let prompt = Prompt::user("Hi")
+            .max_tokens(std::num::NonZeroU32::new(1).unwrap());
+        let mut pending = client.batch([prompt]).await.unwrap();
+        let id = pending.meta().id.clone();
+
+        let canceled = client.batch_cancel(&pending).await.unwrap();
+        assert!(matches!(canceled.status, Status::Canceling));
+        assert!(canceled.cancel_initiated_at.is_some());
+
+        let ready = loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            match client.batch_poll(pending).await.unwrap() {
+                Batch::Ready(ready) => break ready,
+                Batch::Pending(still) => pending = still,
+            }
+        };
+        assert_eq!(client.batch_meta(&ready).await.unwrap(), *ready.meta());
+        assert_eq!(client.batch_results(&ready).await.unwrap().len(), 1);
+
+        assert_eq!(client.batch_delete(&ready).await.unwrap().id, id);
+        assert!(matches!(
+            client.batch_meta(&ready).await.unwrap_err(),
+            Error::Anthropic(AnthropicError::NotFound { .. })
+        ));
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    #[ignore = "This test requires a real API key."]
+    async fn test_client_model() {
+        let key = load_api_key().await;
+        let client = Client::new(key).unwrap();
+
+        // An alias answers with the dated id.
+        let info = client.model(crate::Id::Haiku45).await.unwrap();
+        assert_eq!(info.id, crate::Id::Haiku45_20251001);
+        assert_eq!(info.line, Some(crate::model::Line::Haiku));
     }
 }

@@ -4,10 +4,14 @@
 
 use derive_more::derive::IsVariant;
 
+mod diagnostics;
+pub use diagnostics::{CacheMissReason, Diagnostics, KnownCacheMissReason};
+
 pub(crate) mod message;
 pub use message::{
     Builder, CacheCreation, Container, Disposition, JsonError, Kind, Message,
-    OutputTokensDetails, StopDetails, StopReason, TokenCounts, Usage,
+    OutputTokensDetails, ServerToolUsage, StopDetails, StopDetailsKind,
+    StopReason, TokenCounts, Usage,
 };
 
 use crate::prompt;
@@ -155,6 +159,7 @@ mod tests {
                 }
                 .into(),
                 container: None,
+                diagnostics: None,
             },
         }
     }

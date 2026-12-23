@@ -1,0 +1,1 @@
+{"model":"claude-haiku-4-5","diagnostics":{"previous_message_id":"msg_011CiK2xDfzf5ErVHFpSdaJS"},"system":"Be terse and kind.","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"Say hi.","cache_control":{"type":"ephemeral"}}]}]}

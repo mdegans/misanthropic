@@ -26,10 +26,8 @@ mod utils;
 
 use clap::Parser;
 use misanthropic::{
-    Client, Id, Prompt,
-    prompt::message::Role,
-    response::StopReason,
-    tool::{ServerMethodDef, WebSearch},
+    Client, Id, Prompt, prompt::message::Role, response::StopReason,
+    tool::WebSearch,
 };
 
 /// Demonstrate the `web_search` server tool.
@@ -58,10 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .common
         .configure(Prompt::default().model(Id::Haiku45))
         .add_message((Role::User, question))?
-        .add_tool(ServerMethodDef::web_search(WebSearch {
-            max_uses: Some(5),
-            ..Default::default()
-        }));
+        .add_tool(WebSearch::default().max_uses(5));
 
     // Resume on `pause_turn`; otherwise the turn is done.
     let answer = loop {

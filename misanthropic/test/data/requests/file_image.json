@@ -1,0 +1,22 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 128,
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "image",
+          "source": {
+            "type": "file",
+            "file_id": "file_012XEGvdi1eRzTm87DsyjVbt"
+          }
+        },
+        {
+          "type": "text",
+          "text": "What color is this? One word."
+        }
+      ]
+    }
+  ]
+}

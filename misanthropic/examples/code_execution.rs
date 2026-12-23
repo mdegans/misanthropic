@@ -83,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     stderr,
                     return_code,
                     content: files,
+                    ..
                 } => {
                     println!("$ (exit {return_code})");
                     if !stdout.is_empty() {
@@ -91,10 +92,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     if !stderr.is_empty() {
                         eprint!("{stderr}");
                     }
-                    // Files land in `$OUTPUT_DIR` as `file_id`s — fetch bytes
-                    // via the Files API (#32).
-                    for file in files {
-                        println!("[emitted file {}]", file.file_id);
+                    // Files the command left in `$OUTPUT_DIR` arrive as
+                    // ids; the Files API keeps the bytes until deleted.
+                    for output in files {
+                        let file = client.file(&output.file_id).await?;
+                        let data = client.download_file(&file).await?;
+                        println!(
+                            "[emitted {}, {} bytes]",
+                            file.filename,
+                            data.len()
+                        );
+                        client.delete_file(&file).await?;
                     }
                 }
                 Bash::Error { error_code, .. } => {
@@ -105,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             },
             Block::TextEditorCodeExecutionToolResult { content, .. } => {
                 match content {
-                    Edit::Create { is_file_update } => println!(
+                    Edit::Create { is_file_update, .. } => println!(
                         "[{} a file]",
                         if *is_file_update {
                             "updated"
@@ -118,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                     Edit::StrReplace { lines, .. } => {
                         println!("[edited]");
-                        for line in lines {
+                        for line in lines.iter().flatten() {
                             println!("  {line}");
                         }
                     }

@@ -1,0 +1,22 @@
+{
+  "type": "web_fetch_tool_result",
+  "tool_use_id": "srvtoolu_01C2S2TzGM5Ty4a5BnykEgKr",
+  "content": {
+    "type": "web_fetch_result",
+    "url": "https://example.com",
+    "retrieved_at": "2026-12-23T16:57:34+00:00",
+    "content": {
+      "type": "document",
+      "source": {
+        "type": "text",
+        "media_type": "text/plain",
+        "data": "---\nmeta-viewport: width=device-width,initial-scale=1\ntitle: Example Domain\n---\n\nThis domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes."
+      },
+      "title": "Example Domain"
+    }
+  },
+  "caller": {
+    "type": "code_execution_20260120",
+    "tool_id": "srvtoolu_01UmeGUkjgKSkKZuaLB1VM7Z"
+  }
+}

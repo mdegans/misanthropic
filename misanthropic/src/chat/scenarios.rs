@@ -454,6 +454,7 @@ impl Hook {
 enum Kind {
     Clipped,
     Discarded,
+    Unknown,
     Unusable,
     Transport,
     Beat,
@@ -467,6 +468,7 @@ impl Kind {
         match stop {
             Stop::Clipped(_) => Kind::Clipped,
             Stop::SchemaEnforcementFailed(_) => Kind::Discarded,
+            Stop::UnknownStopReason(_) => Kind::Unknown,
             Stop::Unusable(_) => Kind::Unusable,
             Stop::Transport(_) => Kind::Transport,
             Stop::Beat(_) => Kind::Beat,
@@ -498,9 +500,10 @@ impl Leeway {
             self.requests
         );
         for (n, reply) in run.log.received.iter().enumerate() {
-            let stop = reply.stop_reason;
+            let stop = &reply.stop_reason;
             assert!(
-                stop.is_some_and(|stop| self.stop_reasons.contains(&stop)),
+                stop.as_ref()
+                    .is_some_and(|stop| self.stop_reasons.contains(stop)),
                 "response {n} stopped {stop:?}, leeway {:?}",
                 self.stop_reasons
             );
@@ -773,7 +776,7 @@ where
         checks::assert_in_flight_paused(&error.prompt, received);
         stops.push(Kind::of(&error.kind));
         if let Stop::Clipped(turn) | Stop::Unusable(turn) = &error.kind {
-            stop_reasons.push(turn.stop_reason);
+            stop_reasons.push(turn.stop_reason.clone());
         }
         if !row.resume || stops.len() > 2 {
             break (error.prompt, error.pending, error.state);
@@ -1051,6 +1054,22 @@ fn rows() -> Vec<Row> {
             .stops([Kind::Discarded])
             .requests(1)
             .roles("U"),
+        // A stop reason newer than this crate: nothing says the turn is
+        // whole, so none of it is kept.
+        row("unknown_stop_reason_drops_the_turn")
+            .reply(calls(&["r"]).stop_reason(StopReason::Other("new".into())))
+            .stops([Kind::Unknown])
+            .requests(1)
+            .roles("U"),
+        row("unknown_stop_reason_drops_the_paused_turn_too")
+            .reply(paused())
+            .reply(
+                mock::text("so far")
+                    .stop_reason(StopReason::Other("new".into())),
+            )
+            .stops([Kind::Unknown])
+            .requests(2)
+            .roles("U"),
         // The context window clips like `max_tokens`: nothing is seated.
         row("context_window_clips_the_turn")
             .reply(cut_short(StopReason::ModelContextWindowExceeded))
@@ -1166,8 +1185,8 @@ fn rows() -> Vec<Row> {
             .requests(1)
             .roles("U")
             .extra(|run| {
-                let stop = run.log.received[0].stop_reason;
-                assert_eq!(stop, Some(StopReason::MaxTokens));
+                let stop = &run.log.received[0].stop_reason;
+                assert_eq!(*stop, Some(StopReason::MaxTokens));
             }),
         row("clip_captured")
             .reply(clipped_live())

@@ -27,18 +27,27 @@ pub enum Beta {
     ///
     /// [`Thinking::enabled`]: crate::prompt::Thinking
     InterleavedThinking,
+    /// `fast-mode-2026-02-01`: [`Speed::Fast`] on the models that still gate
+    /// it (Opus 5, in research preview). The models with [fast mode]
+    /// generally available need no flag, and accept this one.
+    ///
+    /// [`Speed::Fast`]: crate::prompt::Speed::Fast
+    /// [fast mode]: <https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability>
+    FastMode,
     /// Any other flag, by its exact id.
     Custom(Cow<'static, str>),
 }
 
 impl Beta {
     /// Every known flag (all variants but [`Custom`](Self::Custom)).
-    pub const KNOWN: &'static [Self] = &[Self::InterleavedThinking];
+    pub const KNOWN: &'static [Self] =
+        &[Self::InterleavedThinking, Self::FastMode];
 
     /// The flag's id as it is sent in the header.
     pub fn name(&self) -> &str {
         match self {
             Self::InterleavedThinking => "interleaved-thinking-2025-05-14",
+            Self::FastMode => "fast-mode-2026-02-01",
             Self::Custom(name) => name,
         }
     }

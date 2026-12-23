@@ -503,10 +503,11 @@ impl Reply {
         category: impl Into<Cow<'static, str>>,
         explanation: impl Into<Cow<'static, str>>,
     ) -> Self {
-        self.message.stop_details = Some(Box::new(StopDetails {
-            category: Some(category.into()),
-            explanation: Some(explanation.into()),
-        }));
+        self.message.stop_details = Some(Box::new(
+            StopDetails::default()
+                .category(category)
+                .explanation(explanation),
+        ));
         self.stop_reason(StopReason::Refusal)
     }
 

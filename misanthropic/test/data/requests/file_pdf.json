@@ -1,0 +1,27 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 128,
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "document",
+          "source": {
+            "type": "file",
+            "file_id": "file_01JUsYU36fnPvWvN2q2TZRAU"
+          },
+          "title": "Zorblax facts",
+          "context": "A synthetic test document.",
+          "citations": {
+            "enabled": true
+          }
+        },
+        {
+          "type": "text",
+          "text": "What color is the sky on planet Zorblax? One short sentence."
+        }
+      ]
+    }
+  ]
+}

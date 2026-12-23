@@ -147,7 +147,8 @@ clean. Every message method (`add_message`, `push_message`, `messages`,
 `add_messages`, …) is bounded on `M: Into<Message>`, and the tuple
 conversion is `(Role, T) where T: Into<Content>` — not just `&str`. A
 `Message`/`Content`/`Block` can be built from a `&str`, a `String`, a
-`tool::Use`, a `tool::Result`, an `Image`, a `DocumentSource`, a slice of
+`tool::Use`, a `tool::Result`, an `Image`, a `DocumentSource`, a
+`SearchResult`, an uploaded `files::File`, a slice of
 `&str`, a `response::Message`, and more. So a tuple's second element is
 whatever converts into `Content` — a string is just the common case.
 
@@ -377,6 +378,9 @@ for _ in 0..8 { // round budget: a model that calls tools forever still stops
         // schema_enforcement_failed: the output never matched the output
         // format or a strict tool's schema. Discard it whole.
         Disposition::Discard => break,
+        // StopReason::Other: a stop reason newer than this crate. Nothing
+        // says the turn is whole, so hand back rather than guess.
+        Disposition::Unknown => break,
         // tool_use, or pause_turn (resending resumes the server tool): seat
         // it, answer any client calls in one tool_result-led user turn. Raw
         // calls: the gated `response.tool_uses()` misses a paused turn's.
@@ -587,6 +591,8 @@ Notes on the macro:
   un-flattening later renames the methods (prompt-cache / transcript churn).
 - `#[method(defer_loading)]` marks a method's schema as deferrable for use
   with the tool-search server tool (large tool sets).
+- `#[method(eager_input_streaming)]` streams a call's input as it is
+  generated, unbuffered and unvalidated (only matters with `Client::stream`).
 - **Declare required fields before optional ones** (`Option<…>` or
   `#[serde(default)]`). It's the one layout every engine generates in the
   same order (Anthropic keeps optionals in place; engines following the
@@ -647,6 +653,7 @@ let mut chat = Prompt::default()
             // Optional, forward-compatible setters — call only what you need:
             //   .strict(true)              grammar-constrained decoding
             //   .defer_loading(true)       defer schema (tool-search)
+            //   .eager_input_streaming(true)  stream input unbuffered
             //   .programmatic()            allow code-execution callers
             //   .cache()                   prompt-caching breakpoint
             .build()?,
@@ -730,6 +737,26 @@ the response (you never call anything) — e.g. `web_search` (see
 `examples/web_search.rs`), `web_fetch`, `code_execution`, the tool-search
 tools.
 
+The web tools' `default()` is the basic version, which every model takes.
+`latest()` adds dynamic filtering: the model searches from code, so only what
+the code prints costs tokens (Claude 4.6 and later; no beta header). Their
+result blocks then carry a code-execution `caller`, and the code's own result
+is a `CodeExecutionResultContent::Encrypted`; resend them as they came.
+
+```
+use misanthropic::{Prompt, tool::{AllowedCaller, ResponseInclusion, WebFetch, WebSearch}};
+
+let prompt = Prompt::default()
+    .add_tool(WebSearch::default().max_uses(3).allowed_domains(["docs.rs"]))
+    .add_tool(WebFetch::default().max_uses(5).citations(true));
+
+let filtered = Prompt::default()
+    // Drop the raw results the code already consumed from the response.
+    .add_tool(WebSearch::latest().response_inclusion(ResponseInclusion::Excluded))
+    // The newest version without filtering: Haiku 4.5, or zero data retention.
+    .add_tool(WebFetch::latest().allowed_callers([AllowedCaller::direct()]));
+```
+
 `code_execution` is the richest of these: enabling it gives the model a
 sandboxed container with two sub-tools, whose outcomes come back as
 `BashCodeExecutionToolResult` and `TextEditorCodeExecutionToolResult` blocks
@@ -758,9 +785,9 @@ for block in response.inner.content.iter() {
             _ => {} // #[non_exhaustive]: new result shapes may appear
         },
         Block::TextEditorCodeExecutionToolResult { content, .. } => match content {
-            Edit::Create { is_file_update } => println!("created (update={is_file_update})"),
+            Edit::Create { is_file_update, .. } => println!("created (update={is_file_update})"),
             Edit::View { content, .. } => println!("viewed: {content}"),
-            Edit::StrReplace { lines, .. } => println!("edited: {} diff lines", lines.len()),
+            Edit::StrReplace { lines, .. } => println!("edited: {} diff lines", lines.iter().flatten().count()),
             Edit::Error { error_code, .. } => eprintln!("editor: {error_code}"),
             _ => {}
         },
@@ -788,6 +815,41 @@ All three share the same shape: `add_tool(Memory::latest())` /
 tool loop that executes each `tool_use` locally and feeds the `tool::Result`
 back. Their backends drop into a `ToolBox` and route by their fixed bare name
 with no special-casing.
+
+## Files — upload once, refer by id
+
+`Client::upload_file` takes a `(name, data)` pair or a `files::Upload`
+(`media_type`, `expires_in`, `from_path`) and returns a `files::File`. That
+converts to a `Block` by its media type (document, image, or
+`container_upload` for the code execution tool), to a `DocumentSource` or an
+`Image`, and to the `FileId` the other endpoints take: `file`,
+`download_file` (generated files only), `delete_file`. `files()` streams every
+file. No beta flag is needed.
+
+```rust,no_run
+use misanthropic::{
+    Client, Prompt,
+    prompt::message::{Block, Role},
+};
+
+# async fn example(client: Client) -> Result<(), Box<dyn std::error::Error>> {
+let facts = client.upload_file(("facts.txt", "The sky is purple.")).await?;
+let prompt = Prompt::default().add_message((
+    Role::User,
+    [
+        Block::document_with_citations(&facts),
+        "What color is the sky?".into(),
+    ],
+))?;
+println!("{}", client.message(&prompt).await?);
+client.delete_file(&facts).await?;
+# Ok(())
+# }
+```
+
+To cite your own retrieval results instead, send
+`message::SearchResult::new(source, title, chunks).with_citations()`, in a user
+message or as a tool's result.
 
 ## Structured output
 
@@ -964,6 +1026,65 @@ if let Error::Anthropic(api_err) = e {
 # }
 ```
 
+## Message Batches — half price, within 24 hours
+
+`Client::batch` submits any number of prompts at once (`tagged_batch` if you
+want to choose their ids); `batch_poll` turns the `Pending` batch into a
+`Ready` one with a result per prompt. The other methods take a batch by its
+id or by anything that has one (`&Pending`, `&Ready`, `&Meta`, `&str`):
+
+```rust,no_run
+use futures::TryStreamExt;
+use misanthropic::{Client, Prompt, batch::{Batch, BatchResult}};
+
+# async fn example(client: Client) -> Result<(), Box<dyn std::error::Error>> {
+let mut pending = client.batch(["Hi!", "Hello?"].map(Prompt::user)).await?;
+
+// client.batch_cancel(&pending).await?;    // keep polling: it still has to end
+
+let ready = loop {
+    // Sleep between polls, as your runtime does it. On `Err`, the
+    // `batch::Error` hands `pending` back: retry, don't drop it. Only
+    // `client::Error::NoBatchResults` is final (the results are gone).
+    match client.batch_poll(pending).await? {
+        Batch::Ready(ready) => break ready,
+        Batch::Pending(still) => pending = still,
+    }
+};
+for (_id, prompt, result) in &ready {
+    match result {
+        // Check `message.disposition()` as for any other response: a refusal
+        // or a clipped reply is an `Ok` too.
+        BatchResult::Ok(message) => {
+            println!("{} -> {message}", prompt.messages[0]);
+        }
+        BatchResult::Error(error) => eprintln!("{error}"),
+        // Not run, so not billed. Resubmit.
+        BatchResult::Canceled | BatchResult::Expired => {}
+        // A type newer than this crate, raw: save it, it was paid for.
+        BatchResult::Unknown(value) => eprintln!("{value}"),
+        other => eprintln!("{other:?}"),    // #[non_exhaustive]
+    }
+}
+// Deleting is for good. `iter_missing` are the prompts whose result did not
+// come through, `iter_unknown` those whose result wasn't understood.
+if ready.iter_missing().next().is_none() && ready.iter_unknown().next().is_none() {
+    client.batch_delete(&ready).await?;
+}
+
+// Every batch in the workspace, newest first, fetched page by page.
+let mut batches = client.batches();
+while let Some(meta) = batches.try_next().await? {
+    println!("{}: {:?}", meta.id, meta.status);
+}
+# Ok(())
+# }
+```
+
+If the process may restart meanwhile, save the batch's id and the tagged
+prompts: `Pending::new(prompts, client.batch_meta(id).await?)` picks it up
+again. `Client::batch_results(id)` gets the results without the prompts.
+
 ## Response structure
 
 ```text
@@ -974,8 +1095,10 @@ response::Message
 │   └── content: Content      — Display, iterable over Blocks
 ├── model: model::Model
 ├── stop_reason: Option<StopReason>
-│   └── EndTurn | MaxTokens | StopSequence | ToolUse | PauseTurn | Refusal
+│   └── EndTurn | MaxTokens | StopSequence | ToolUse | PauseTurn | Refusal | …
 ├── stop_sequence: Option<Cow<str>>
+├── container: Option<Box<Container>>  — code execution; pass to Prompt::container
+├── diagnostics: Option<Box<Diagnostics>> — see `cache_miss_reason()`
 └── usage: Usage                       — NOT Copy (carries the strings below)
     ├── counts: TokenCounts            — Copy; flattened on the wire, Deref'd
     │   ├── input_tokens: u64          —   from Usage (so usage.input_tokens reads through)
@@ -986,7 +1109,8 @@ response::Message
     │   ├── output_tokens_details: Option<OutputTokensDetails>
     │   └── server_tool_use: Option<ServerToolUsage>
     ├── service_tier: Option<Cow<str>>     — capacity tier that served the request
-    └── inference_geo: Option<Cow<str>>    — region that served the request
+    ├── inference_geo: Option<Cow<str>>    — region that served the request
+    └── speed: Option<Speed>               — speed it ran at (Standard | Fast)
 ```
 
 The numeric counters live on `usage.counts` (a [`TokenCounts`](crate::response::TokenCounts)), not directly
@@ -1007,6 +1131,25 @@ let explicit = usage.counts.output_tokens;    // the same counters, named
 let mut total = TokenCounts::default();
 total += usage.counts;                         // AddAssign<TokenCounts>
 # }
+```
+
+Four small request fields and where their answers land:
+
+```rust
+use misanthropic::{Prompt, prompt::{Diagnostics, Skill, Speed, Thinking}};
+
+let prompt = Prompt::user("Hi!")
+    // Fast mode, on the models that have it. Read back `usage.speed`.
+    .speed(Speed::Fast)
+    // Load an Agent Skill into the code execution container (needs the
+    // `code_execution` tool). Later: `.container(container)` with the
+    // response's, which carries its id and skills.
+    .container(Skill::anthropic("xlsx"))
+    // Ask why the prompt cache missed. `default()` on the first turn, then
+    // `&response`; read `response.cache_miss_reason()`.
+    .diagnostics(Diagnostics::default())
+    // Sonnet 5.5's way to turn thinking off (others: `Thinking::Disabled`).
+    .thinking(Thinking::BetweenTools);
 ```
 
 `StopReason` in full, as a `match` (`#[non_exhaustive]`, so a `_` arm is
@@ -1030,6 +1173,8 @@ match reason {
     // The output never matched the output format's or a strict tool's
     // schema (models later than Claude 5.5): discard the whole response.
     StopReason::SchemaEnforcementFailed => {}
+    // A reason newer than this crate, by its wire name: not a clean finish.
+    StopReason::Other(name) => {}
     _ => {}                         // #[non_exhaustive]
 }
 # }
@@ -1058,11 +1203,16 @@ your task — they're the most current, compiler-checked usage.
 | `memory.rs` | The client-executed `memory` tool (`FsMemoryBackend`) — see [MEMORY.md](MEMORY.md). |
 | `text_editor.rs` | The client-executed `text_editor` tool (`FsEditorBackend`) — see [TEXT_EDITOR.md](TEXT_EDITOR.md). |
 | `bash.rs` | The client-executed `bash` tool (`BashTool` over a `DockerSandbox`) — see [BASH.md](BASH.md). |
+| `files.rs` | **The Files API** — upload a file, ask about it with citations, delete it. |
 | `neologism.rs` | `Client::message` with a custom system prompt. |
 | `website_wizard.rs` | **Streaming** (`Client::stream`) — see the misan-streaming-api skill. |
 
 ## Key design notes
 
+- **API version** — the client asks for `2023-06-01`; a later release may
+  default to a newer one. Pin it with `client.api_version(ApiVersion::…)`.
+  `2026-10-21` removed `temperature` / `top_p` / `top_k`, and Claude 4.7 and
+  later models reject non-default values on any version.
 - **API keys** are zeroized on drop. The `x-api-key` header is marked sensitive.
 - **No `unsafe` code** — the crate uses `#[forbid(unsafe_code)]`.
 - **Rate limiting** is built in (default: 50 req/min, tier 1). Adjust with
@@ -1088,7 +1238,7 @@ your task — they're the most current, compiler-checked usage.
   user channel) until it does, concatenating onto a system tail if it lands on
   one. Returns `Seated::{Appended, Merged, Buffered}`. See the seating example
   above. Pair it with `response.disposition()` (`Paused` / `Clipped` /
-  `ToolUse` / `Done`) to decide what to seat — never a `Clipped` turn, and
+  `ToolUse` / `Done` / …) to decide what to seat — never a `Clipped` turn, and
   never run the calls of anything but a `ToolUse` / `Paused` one.
 - **Owned data, no lifetimes** — public types own their string data
   (`Cow<'static, str>` under the hood, sanitized when `langsan` is on) and

@@ -540,6 +540,7 @@ mod tests {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
                 allowed_callers: None,
             })]),
             messages: vec![
@@ -625,6 +626,7 @@ mod tests {
                 cache_control: None,
                 strict: Some(true),
                 defer_loading: None,
+                eager_input_streaming: None,
                 allowed_callers: None,
             })]),
             messages: vec![Message {

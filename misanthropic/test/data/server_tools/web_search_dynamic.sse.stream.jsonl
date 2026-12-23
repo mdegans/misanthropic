@@ -1,0 +1,73 @@
+{"Ok":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011CiK33UEV7AbYPsWFE3nsK","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":6146,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}      }}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01EdfjjS6uX5hLcbujWMCFsg","name":"code_execution","input":{},"caller":{"type":"direct"}}   }}
+{"Ok":{"type": "ping"}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}    }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"import"}          }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" json\\nr = await web_search"}          }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"({\\\"query\\\": \\\"capital of"}   }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" Portugal\\\"})\\nif"}        }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" r"}          }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" and r[0].get(\\\"type"}               }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\\") =="}}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" \\\"error\\\":\\n    print(\\\""}      }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"error"} }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":":\\\", r[0]."}       }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"get(\\\"error_code\\\"))"}   }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\nelse:\\n    print(r["} }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"0][\\\"title\\\"])\\n    "}       }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"print(r[0][\\\"url"}              }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\\"])\\n    print(r["}             }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"0][\\\"content\\\"][:300"} }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"])"}       }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"}"}     }}
+{"Ok":{"type":"content_block_stop","index":0}}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_01UUWZtshuyWjbEchswy5Znq","name":"web_search","input":{"query":"capital of Portugal"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01EdfjjS6uX5hLcbujWMCFsg"}}             }}
+{"Ok":{"type":"content_block_stop","index":1        }}
+{"Ok":{"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01UUWZtshuyWjbEchswy5Znq","content":[{"type":"web_search_result","title":"What Is The Capital Of Portugal?","url":"https://www.worldatlas.com/articles/what-is-the-capital-of-portugal.html","encrypted_content":"c3ludGhldGlj","page_age":"3529 days ago"},{"type":"web_search_result","title":"Lisbon, Portugal","url":"https://www.ebsco.com/research-starters/geography-and-cartography/lisbon-portugal/","encrypted_content":"c3ludGhldGlj","page_age":"1645 days ago"},{"type":"web_search_result","title":"The City of Lisbon","url":"https://www.ulisboa.pt/en/info/city-lisbon","encrypted_content":"c3ludGhldGlj","page_age":null},{"type":"web_search_result","title":"Lisboa (disambiguation)","url":"https://en.wikipedia.org/wiki/Lisboa_(disambiguation)","encrypted_content":"c3ludGhldGlj","page_age":null},{"type":"web_search_result","title":"Lisbon (disambiguation)","url":"https://en.wikipedia.org/wiki/Lisbon_(disambiguation)","encrypted_content":"c3ludGhldGlj","page_age":null},{"type":"web_search_result","title":"A Capital","url":"https://en.wikipedia.org/wiki/A_Capital","encrypted_content":"c3ludGhldGlj","page_age":null},{"type":"web_search_result","title":"Portugal — Facts, Capital, Population, Flag & Profile","url":"https://www.countryreports.org/country/Portugal","encrypted_content":"c3ludGhldGlj","page_age":"164 days ago"},{"type":"web_search_result","title":"Capital of Portugal — Lisbon","url":"https://247countryinfo.com/capital-of-portugal/","encrypted_content":"c3ludGhldGlj","page_age":null},{"type":"web_search_result","title":"Capital of Portugal: Complete Guide to Lisbon","url":"https://thechronex.com/capital-of-portugal-lisbon-guide/","encrypted_content":"c3ludGhldGlj","page_age":"200 days ago"},{"type":"web_search_result","title":"What is the Capital of Portugal? Lisbon","url":"https://www.countryaah.com/portugal-faqs/","encrypted_content":"c3ludGhldGlj","page_age":"777 days ago"}],"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01EdfjjS6uX5hLcbujWMCFsg"}}           }}
+{"Ok":{"type":"content_block_stop","index":2             }}
+{"Ok":{"type":"content_block_start","index":3,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01EdfjjS6uX5hLcbujWMCFsg","content":{"type":"encrypted_code_execution_result","encrypted_stdout":"c3ludGhldGlj","stderr":"Traceback (most recent call last):\n  File \"/usr/local/lib/python3.11/asyncio/runners.py\", line 190, in run\n    return runner.run(main)\n           ^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.11/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.11/asyncio/base_events.py\", line 654, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/tmp/srvtoolu_01EdfjjS6uX5hLcbujWMCFsg/cell.py\", line 10, in <module>\n    if r and r[0].get(\"type\") == \"error\":\n             ^^^^^^^^\nAttributeError: 'str' object has no attribute 'get'\n","return_code":1,"content":[]}}    }}
+{"Ok":{"type":"content_block_stop","index":3           }}
+{"Ok":{"type":"content_block_start","index":4,"content_block":{"type":"thinking","thinking":"","signature":""}          }}
+{"Ok":{"type":"content_block_delta","index":4,"delta":{"type":"thinking_delta","thinking":""}              }}
+{"Ok":{"type":"content_block_delta","index":4,"delta":{"type":"signature_delta","signature":"CAQS9wcKEAgkGAI4AUIIdGhpbmtpbmcSDMuL3EEv6Py03i46UxoMMV1gjG/JRpgmCTErIjAVyYHs2E5P9Wf7uOKs6FTlqVJvjSgeaj7R5Z2dVxgNe8pgfTEr2UdjThfqD2qnZgwqlAduhEUaOhgxngjteA74N8YEaM6NYDX9xqW1/NYAvAIAMGynADga5mM1wwbWrCH6ej4NymS8TO9nefezDhTly3H7lbFIwjQHJx2nYhBr/kcLDZxM+KcsuCILhzVWjtwo44aSKxbCRUruf9vdcjlie+wVmdTEmadzZzQLSWjmVmfvw+5UdciLsUj2ALvMaSpCvE/hLmV5hL+l3SC/uQchOnm9l2TgbBGimQFsaqZMijR23BOkLOfD+7oQdmcT7nLG+W+7TuCATkN56onB75YgliTRb1yEF0q3uyQlWC9wzxZilQJbqkGsF0T8Q3QDsHYUHfYn3iiBBUYawZ9ejNJvMUikznUBFsJ33AK8ZCCj3+s10kza1Fls84YwZXVaORmhW0R+FCkQBU++3Sq2plpNAi21+VopP8cWaiSlhIP2p46gQ4eWYGNnpBRFJDbjEBzDyccOlC85gEpc8oPEGurWeNXA3w6eVKT5iAyHVAYDL3tyE25VrTN1ufM9qlVIcqmsMqfBv9AHAsmOdx4dBJAxFYUN8PLVoMV3G7htRY8nM+6TUGCeSt2mABkv/IZ68x8dfQ4qsCGZKHk8gshW7rK+flgvf+diju6kX6k5fvvy8wLPLVbCsUXcf99Gcizh7TKQQ4U1WM3hwmTDam4h8rJi6JqNrIGEzItN2V9bfk+7b8qqFBmHT1Wmzey2LBhHBPz98qDChBddZRWhakm6K/Os1zkqIsnXuq6GL5dnR+pJGUJza1P7gShDI4yW4DizIYIz38ifRLpTCe5w0MwGakKofwo34zVdVm7qXJaWSlilYmipeRhMQLI0cVC/tC5kykDAch7qjGed9U8M69NA5ElbCibGFOZo1Gs51M9HtXf9tbZlxsDGAajSrG9ZBbKA+XQvDL+FmUqZZ4MDIvX/g8fuhfgmSwmmrd/wpkMapaDxgCFiECpVb38hyfe4Fq7pJASYWqmLqjDLojcC/LVMkMquJMtWAl44pJBd2hTdW3tme9/DWw9HREzFEp9gyNhj7uewWugnUqDCXopCMgS+hbv/cg7cg8RDhAaucCOu1DaSqbU7AdVjluFE9wXkyT1St6sAcwAtiDyiCkeuYffAXsaz5VGdeVEVtepBasZrF5Yi5+AOkoqJhHYW2+SP34jPpKWs5Da7X59RL7o9IpMfd7oXjxHAvwonnGxoLp5SL83F54iioJXkz1LzDLFC+UsPVIZJiir9ZJS1GAE="}          }}
+{"Ok":{"type":"content_block_stop","index":4            }}
+{"Ok":{"type":"content_block_start","index":5,"content_block":{"type":"text","text":""}      }}
+{"Ok":{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":"The"}           }}
+{"Ok":{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":" search returned a string rather than"}             }}
+{"Ok":{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":" a list, so I'll par"}             }}
+{"Ok":{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":"se the"}         }}
+{"Ok":{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":" saved result without running"}      }}
+{"Ok":{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":" the search again."}           }}
+{"Ok":{"type":"content_block_stop","index":5  }}
+{"Ok":{"type":"content_block_start","index":6,"content_block":{"type":"server_tool_use","id":"srvtoolu_01E1aGAFqJN8SZU25XZP59xQ","name":"code_execution","input":{},"caller":{"type":"direct"}}   }}
+{"Ok":{"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":""}     }}
+{"Ok":{"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"print(type"}              }}
+{"Ok":{"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"(r))\\nprint(str"}}}
+{"Ok":{"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"(r)[:500])"}         }}
+{"Ok":{"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"\"}"}              }}
+{"Ok":{"type":"content_block_stop","index":6             }}
+{"Ok":{"type":"content_block_start","index":7,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01E1aGAFqJN8SZU25XZP59xQ","content":{"type":"code_execution_result","stdout":"<class 'str'>\n[{\"type\": \"web_search_result\", \"title\": \"What Is The Capital Of Portugal?\", \"url\": \"https://www.worldatlas.com/articles/what-is-the-capital-of-portugal.html\", \"content\": \"**Lisbon, the largest city and capital of Portugal**, is also the westernmost capital city in continental Europe.\\n\\nLisbon, the largest city and capital of Portugal, is also the westernmost capital city of continental Europe.\\n\\n# What Is The Capital Of Portugal?\\n## What Is The Capital Of Portugal?\\nLisbon, the largest city a\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}}}
+{"Ok":{"type":"content_block_stop","index":7   }}
+{"Ok":{"type":"content_block_start","index":8,"content_block":{"type":"server_tool_use","id":"srvtoolu_015iAx7MdP7nyTP2jPm7pRL4","name":"code_execution","input":{},"caller":{"type":"direct"}}   }}
+{"Ok":{"type":"content_block_delta","index":8,"delta":{"type":"input_json_delta","partial_json":""}   }}
+{"Ok":{"type":"content_block_delta","index":8,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"import json\\nresults"} }}
+{"Ok":{"type":"content_block_delta","index":8,"delta":{"type":"input_json_delta","partial_json":" = json.loads(r)"}  }}
+{"Ok":{"type":"content_block_delta","index":8,"delta":{"type":"input_json_delta","partial_json":"\\nprint(results[0][\\\""}}}
+{"Ok":{"type":"content_block_delta","index":8,"delta":{"type":"input_json_delta","partial_json":"title\\\"])"}              }}
+{"Ok":{"type":"content_block_delta","index":8,"delta":{"type":"input_json_delta","partial_json":"\"}"}}}
+{"Ok":{"type":"content_block_stop","index":8}}
+{"Ok":{"type":"content_block_start","index":9,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_015iAx7MdP7nyTP2jPm7pRL4","content":{"type":"code_execution_result","stdout":"What Is The Capital Of Portugal?\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}               }}
+{"Ok":{"type":"content_block_stop","index":9          }}
+{"Ok":{"type":"content_block_start","index":10,"content_block":{"type":"text","text":""}          }}
+{"Ok":{"type":"content_block_delta","index":10,"delta":{"type":"text_delta","text":"The cap"}   }}
+{"Ok":{"type":"content_block_delta","index":10,"delta":{"type":"text_delta","text":"ital of Portugal is"}  }}
+{"Ok":{"type":"content_block_delta","index":10,"delta":{"type":"text_delta","text":" Lisbon, which"}       }}
+{"Ok":{"type":"content_block_delta","index":10,"delta":{"type":"text_delta","text":" "}               }}
+{"Ok":{"type":"content_block_stop","index":10          }}
+{"Ok":{"type":"content_block_start","index":11,"content_block":{"type":"text","text":""}              }}
+{"Ok":{"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"is also the westernmost cap"}        }}
+{"Ok":{"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"ital city in continental Europe"}     }}
+{"Ok":{"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"."}           }}
+{"Ok":{"type":"content_block_stop","index":11 }}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":{"id":"container_01AnCvKVUM5QEZcJb5Hxy8nJ","expires_at":"2026-12-23T18:16:23.779269Z"}},"usage":{"input_tokens":27057,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":486,"output_tokens_details":{"thinking_tokens":123},"server_tool_use":{"web_search_requests":1,"web_fetch_requests":0}}              }}
+{"Ok":{"type":"message_stop"        }}

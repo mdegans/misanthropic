@@ -36,6 +36,12 @@ pub use thinking::Thinking;
 pub mod cached;
 pub use cached::CachedPrompt;
 
+pub mod container;
+pub use container::{Container, Skill, SkillSource};
+
+pub mod diagnostics;
+pub use diagnostics::Diagnostics;
+
 pub mod output;
 pub use output::{Effort, Items, JsonSchemaFormat, OutputConfig, OutputFormat};
 
@@ -111,6 +117,13 @@ pub struct Prompt {
     pub system: Option<message::Content>,
     /// Temperature for sampling. Must be between 0 and 1. Higher values mean
     /// more randomness. Note that 0.0 is not fully deterministic.
+    ///
+    /// Mostly for other servers that speak this API: Claude 4.7 and later
+    /// accept only the default, and API version [`2026-10-21`] rejects it on
+    /// every model. See [`ApiVersion`].
+    ///
+    /// [`2026-10-21`]: <https://platform.claude.com/docs/en/api/migration-2026-10-21>
+    /// [`ApiVersion`]: crate::ApiVersion
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     /// [`tool::Choice`] for the model.
@@ -124,7 +137,9 @@ pub struct Prompt {
     /// [`MethodDef`]: crate::tool::MethodDef
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<tool::MethodDef>>,
-    /// Top K tokens to consider for each token.
+    /// Top K tokens to consider for each token. Current Claude models and the
+    /// latest API version reject it, as they do
+    /// [`temperature`](Self#structfield.temperature).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<NonZeroU16>,
     /// Top P nucleus sampling. The probabilities of each token are added in
@@ -132,7 +147,8 @@ pub struct Prompt {
     /// `top_p`. A token is then sampled from this reduced distribution.
     ///
     /// This is a float between 0 and 1 where higher values mean more
-    /// randomness.
+    /// randomness. Current Claude models and the latest API version reject
+    /// it, as they do [`temperature`](Self#structfield.temperature).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     /// Extended thinking support, for Anthropic's built-in chain-of-thought on
@@ -169,9 +185,15 @@ pub struct Prompt {
     /// Geographic region constraint for inference. See [`InferenceGeo`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_geo: Option<InferenceGeo>,
-    /// Container ID to reuse across requests (used with code execution).
+    /// Code execution [`Container`] to reuse, and the [`Skill`]s to load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container: Option<Cow<'static, str>>,
+    pub container: Option<Container>,
+    /// Inference [`Speed`]: opt in to [fast mode](Speed::Fast).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
+    /// Ask why the prompt cache missed. See [`Diagnostics`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Diagnostics>,
     /// Automatic prompt caching. When set, the API places a cache breakpoint
     /// on the *last cacheable block* of this request, server-side, at request
     /// time. Unlike [`Self::cache`] — which stamps a marker on whatever block
@@ -216,6 +238,8 @@ impl std::fmt::Debug for Prompt {
             .field("service_tier", &self.service_tier)
             .field("inference_geo", &self.inference_geo)
             .field("container", &self.container)
+            .field("speed", &self.speed)
+            .field("diagnostics", &self.diagnostics)
             .finish()
     }
 }
@@ -240,6 +264,8 @@ impl Default for Prompt {
             service_tier: Default::default(),
             inference_geo: Default::default(),
             container: Default::default(),
+            speed: Default::default(),
+            diagnostics: Default::default(),
             cache_control: Default::default(),
         }
     }
@@ -263,6 +289,30 @@ pub enum ServiceTier {
     Auto,
     /// Use only the standard tier — never priority capacity.
     StandardOnly,
+}
+
+/// Inference speed: requested with [`Prompt::speed`], and reported in
+/// [`Usage::speed`](crate::response::Usage::speed).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum Speed {
+    /// The default speed.
+    Standard,
+    /// [Fast mode]: the same model with up to 2.5x the output tokens per
+    /// second, at premium pricing and under its own rate limit.
+    ///
+    /// Only some models have it, and the others answer with a 400. On the
+    /// Claude API, Fable 5.2, Mythos 5.2 and Opus 5.5 need no flag; Opus 5
+    /// (research preview, by request) needs [`Beta::FastMode`].
+    ///
+    /// [Fast mode]: <https://platform.claude.com/docs/en/build-with-claude/fast-mode>
+    /// [`Beta::FastMode`]: crate::Beta::FastMode
+    Fast,
+    /// A speed this crate doesn't know, kept so it round-trips.
+    #[serde(untagged)]
+    Other(Cow<'static, str>),
 }
 
 /// Geographic region constraint for inference. Set via
@@ -1003,14 +1053,12 @@ impl Prompt {
     }
 
     /// Set the [`temperature`] — accepts a bare `f32` or [`None`] to use the
-    /// default. Anthropic removed this knob in API version 2026-10-21, a
-    /// [`Client`]'s default, and such a client refuses to send it
-    /// ([`ApiVersion`]); other servers that speak this API still honor it.
-    /// It is omitted from the wire when unset.
+    /// default. Current Claude models reject any other value, and API version
+    /// 2026-10-21 rejects the parameter itself, so a client on that
+    /// [`ApiVersion`] refuses to send it; other servers that speak this API
+    /// still honor it. It is omitted from the wire when unset.
     ///
-    /// [`Client`]: crate::Client
     /// [`ApiVersion`]: crate::ApiVersion
-    ///
     /// [`temperature`]: Prompt::temperature
     pub fn temperature(mut self, temperature: impl Into<Option<f32>>) -> Self {
         self.temperature = temperature.into();
@@ -1033,11 +1081,26 @@ impl Prompt {
         self
     }
 
-    /// Set the [`container`] ID to reuse across requests (code execution).
+    /// Set the code execution [`Container`]: an id or a [`response`]'s
+    /// container to reuse, a [`Skill`] to load, or a [`Container`] with both.
     ///
-    /// [`container`]: Prompt::container
-    pub fn container(mut self, id: impl Into<Cow<'static, str>>) -> Self {
-        self.container = Some(id.into());
+    /// [`response`]: crate::response::Message::container
+    pub fn container(mut self, container: impl Into<Container>) -> Self {
+        self.container = Some(container.into());
+        self
+    }
+
+    /// Set the inference [`Speed`], e.g. [`Speed::Fast`].
+    pub fn speed(mut self, speed: Speed) -> Self {
+        self.speed = Some(speed);
+        self
+    }
+
+    /// Ask the API why the prompt cache missed, compared to the request that
+    /// `previous` (a response or its id) answered. Pass
+    /// [`Diagnostics::default`] on the first turn.
+    pub fn diagnostics(mut self, previous: impl Into<Diagnostics>) -> Self {
+        self.diagnostics = Some(previous.into());
         self
     }
 
@@ -1123,17 +1186,18 @@ impl Prompt {
     }
 
     /// Add a tool to the request — anything [`Into`] a [`MethodDef`]: a
-    /// [`CustomMethodDef`], a [`ServerMethodDef`], or (with the `memory`
-    /// feature) a memory tool. The right [`MethodDef`] variant is chosen for
-    /// you.
+    /// [`CustomMethodDef`], a [`ServerMethodDef`] or one of their configs (e.g.
+    /// [`WebSearch`]), or (with the `memory` feature) a memory tool. The right
+    /// [`MethodDef`] variant is chosen for you.
     ///
     /// ```
-    /// # use misanthropic::{Prompt, tool::{CustomMethodDef, ServerMethodDef}};
+    /// # use misanthropic::{Prompt, tool::{CustomMethodDef, WebSearch}};
     /// let prompt = Prompt::default()
     ///     .add_tool(CustomMethodDef::simple("get_weather", "Get the weather."))
-    ///     .add_tool(ServerMethodDef::web_search(Default::default()));
+    ///     .add_tool(WebSearch::default().max_uses(5));
     /// ```
     ///
+    /// [`WebSearch`]: crate::tool::WebSearch
     /// [`MethodDef`]: crate::tool::MethodDef
     /// [`CustomMethodDef`]: crate::tool::CustomMethodDef
     /// [`ServerMethodDef`]: crate::tool::ServerMethodDef
@@ -1220,7 +1284,7 @@ impl Prompt {
     /// [`defer_loading`](CustomMethodDef::defer_loading), so the API loads their
     /// schemas only when the model discovers them through the [tool-search
     /// tool](tool::ServerMethodDef::tool_search_regex). Server tools are left
-    /// untouched (they are never deferred).
+    /// untouched: each config has its own `defer_loading`.
     ///
     /// The Messages API requires at least one non-deferred tool, so pair this
     /// with a tool-search server tool — which stays non-deferred and gives the
@@ -1249,7 +1313,7 @@ impl Prompt {
     // really wants this they can submit a PR.
 
     /// Set the top K tokens to consider for each token — accepts a bare
-    /// [`NonZeroU16`] or `None` for the default. Removed upstream like
+    /// [`NonZeroU16`] or `None` for the default. Rejected upstream like
     /// [`temperature`], but kept for other servers.
     ///
     /// [`temperature`]: Prompt::temperature
@@ -1259,7 +1323,7 @@ impl Prompt {
     }
 
     /// Set the top P for nucleus sampling — accepts a bare `f32` or [`None`]
-    /// for the default. Removed upstream like [`temperature`], but kept
+    /// for the default. Rejected upstream like [`temperature`], but kept
     /// for other servers.
     ///
     /// [`temperature`]: Prompt::temperature
@@ -3189,24 +3253,36 @@ mod tests {
         let prompt = Prompt::default()
             .service_tier(ServiceTier::StandardOnly)
             .inference_geo(InferenceGeo::Eu)
-            .container("ctr_123");
+            .container("ctr_123")
+            .speed(Speed::Fast)
+            .diagnostics(Diagnostics::default());
 
         let json = serde_json::to_value(&prompt).unwrap();
         assert_eq!(json["service_tier"], "standard_only");
         assert_eq!(json["inference_geo"], "eu");
         assert_eq!(json["container"], "ctr_123");
+        assert_eq!(json["speed"], "fast");
+        // An explicit `null`: opted in, nothing to compare yet.
+        assert_eq!(
+            json["diagnostics"],
+            serde_json::json!({"previous_message_id": null})
+        );
 
         // Omitted entirely when unset.
         let bare = serde_json::to_value(Prompt::default()).unwrap();
         assert!(bare.get("service_tier").is_none());
         assert!(bare.get("inference_geo").is_none());
         assert!(bare.get("container").is_none());
+        assert!(bare.get("speed").is_none());
+        assert!(bare.get("diagnostics").is_none());
 
         // Round-trip.
         let back: Prompt = serde_json::from_value(json).unwrap();
         assert_eq!(back.service_tier, Some(ServiceTier::StandardOnly));
         assert_eq!(back.inference_geo, Some(InferenceGeo::Eu));
-        assert_eq!(back.container.as_deref(), Some("ctr_123"));
+        assert_eq!(back.container, Some("ctr_123".into()));
+        assert_eq!(back.speed, Some(Speed::Fast));
+        assert_eq!(back.diagnostics, Some(Diagnostics::default()));
     }
 
     #[test]
@@ -3337,6 +3413,7 @@ mod tests {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            eager_input_streaming: None,
             allowed_callers: None,
         });
 
@@ -3695,6 +3772,7 @@ mod tests {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            eager_input_streaming: None,
             allowed_callers: None,
         };
 
@@ -3817,6 +3895,7 @@ mod tests {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
                 allowed_callers: None,
             }])
             .system("You are a very succinct assistant.")

@@ -1,0 +1,30 @@
+{"Ok":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011CiK34EBvMzPETVLraxfiB","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":5058,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":20,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}         }}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01LPCS7CwDT2TL2gXFjqVbgF","name":"code_execution","input":{},"caller":{"type":"direct"}}            }}
+{"Ok":{"type": "ping"}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}         }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"import json"}               }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\nresult = await web_fetch"}         }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"({\\\"url\\\": \\\"https://example"}  }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":".com\\\"})\\nentry ="}              }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" json.loads(result)["}           }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"0]\\nif entry.get"}            }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"(\\\"error_code\\\"):\\n    "}    }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"print(\\\"ERROR:\\\","}          }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" entry[\\\"error_code\\\"])"}           }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\nelse:\\n    print(ent"}         }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ry.get(\\\"title\\\","}               }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" \\\"No"}  }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" title field"}          }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" retur"}     }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ned\\\"))"}      }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"}"}         }}
+{"Ok":{"type":"content_block_stop","index":0        }}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01LPCS7CwDT2TL2gXFjqVbgF","content":{"type":"code_execution_result","stdout":"Example Domain\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}      }}
+{"Ok":{"type":"content_block_stop","index":1       }}
+{"Ok":{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""} }}
+{"Ok":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"The title"}             }}
+{"Ok":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":" of https://example.com is \""}              }}
+{"Ok":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Example Domain.\""}          }}
+{"Ok":{"type":"content_block_stop","index":2     }}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":{"id":"container_01CvnwQeCTYgnhDuhzQWahTy","expires_at":"2026-12-23T18:16:29.877360Z"}},"usage":{"input_tokens":10273,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":154,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":1}}      }}
+{"Ok":{"type":"message_stop"     }}

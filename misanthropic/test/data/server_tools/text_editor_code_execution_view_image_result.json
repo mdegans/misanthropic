@@ -1,0 +1,12 @@
+{
+  "type": "text_editor_code_execution_tool_result",
+  "tool_use_id": "srvtoolu_01MLEpdMBpzaUugpDD6Pr1qU",
+  "content": {
+    "type": "text_editor_code_execution_view_result",
+    "file_type": "image",
+    "content": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP8z4AATAxEcQAz0QEHOoQ+uAAAAABJRU5ErkJggg==",
+    "num_lines": null,
+    "start_line": null,
+    "total_lines": null
+  }
+}

@@ -181,9 +181,11 @@ element as it's generated.
   streaming JSON (consume list elements as they're generated)
 - [x] Streaming responses with composable `FilterExt` combinators
 - [x] Extended thinking, including adaptive thinking and effort control
-- [x] Documents and citations
+- [x] Documents, search results and citations
+- [x] The Files API: upload once, refer to a file by id
 - [x] Prompt caching
-- [x] Batch API support
+- [x] Message Batches — submit, poll, list, cancel, and delete
+- [x] Models API, with each model's capabilities
 - [x] Image support with or without the `image` crate
 - [x] Markdown and HTML formatting of messages, including images
 - [x] Dioxus support

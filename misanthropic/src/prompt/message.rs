@@ -10,6 +10,7 @@ use base64::engine::{Engine as _, general_purpose};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    FileId,
     prompt::Citation,
     response,
     stream::{ContentMismatch, Delta, DeltaError},
@@ -1250,7 +1251,7 @@ pub enum Block {
     #[cfg_attr(not(feature = "markdown"), display("{}", image))]
     Image {
         #[serde(rename = "source")]
-        /// An base64 encoded image.
+        /// The image: embedded, or a reference to one.
         image: Image,
         /// Use prompt caching. See [`Block::cache`] for more information.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1278,6 +1279,32 @@ pub enum Block {
         citations: Option<CitationsConfig>,
         /// Use prompt caching. See [`Block::cache`] for more information.
         #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// A [search result] to cite from, in a user message or a
+    /// [`tool::Result`]. See [`SearchResult`].
+    ///
+    /// [search result]: <https://platform.claude.com/docs/en/build-with-claude/search-results>
+    #[cfg_attr(not(feature = "markdown"), display("{}", result))]
+    SearchResult {
+        /// The search result.
+        #[serde(flatten)]
+        result: SearchResult,
+    },
+    /// A [file](crate::files) to place in the [code execution] container's
+    /// input directory (`$INPUT_DIR`), for data the model should compute on
+    /// rather than read. See [`Block::container_upload`].
+    ///
+    /// [code execution]: crate::tool::ServerMethodDef::code_execution
+    #[cfg_attr(
+        not(feature = "markdown"),
+        display("[Container upload (file:{file_id})]")
+    )]
+    ContainerUpload {
+        /// The uploaded file.
+        file_id: FileId,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
     /// [`Tool`] call. This should only be used with the [`Assistant`] role.
@@ -1398,7 +1425,7 @@ pub enum Block {
         /// [`ServerToolUse`](Block::ServerToolUse) this answers.
         tool_use_id: Cow<'static, str>,
         /// The execution outcome.
-        content: CodeExecutionResult,
+        content: CodeExecutionResultContent,
         /// Who invoked the execution — set by the API on responses, omitted on
         /// the input side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1451,36 +1478,145 @@ pub enum Block {
 }
 
 /// The `content` of a [`Block::CodeExecutionToolResult`]: the captured output
-/// of the container run (the `code_execution_result` object). A failure is
-/// reported in-band via [`return_code`](Self::return_code) / `stderr` /
-/// [`abort_reason`](Self::abort_reason) rather than a separate error shape.
+/// of the container run, or a tool-level error. Code that *ran* but failed is
+/// still a [`Result`](Self::Result), with the failure reported in-band via
+/// [`return_code`](Self::Result::return_code) / `stderr` /
+/// [`abort_reason`](Self::Result::abort_reason).
 #[derive(Clone, Debug, Serialize, Deserialize, Hash)]
-#[serde(tag = "type", rename = "code_execution_result")]
+#[serde(tag = "type")]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum CodeExecutionResultContent {
+    /// The code ran.
+    #[serde(rename = "code_execution_result")]
+    #[non_exhaustive]
+    Result {
+        /// Captured standard output.
+        stdout: Cow<'static, str>,
+        /// Captured standard error (a Python traceback, `TimeoutError`, …).
+        stderr: Cow<'static, str>,
+        /// Process exit code — `0` on success.
+        return_code: i64,
+        /// Files the code wrote to the sandbox's `$OUTPUT_DIR`.
+        #[serde(default)]
+        content: Vec<CodeExecutionOutput>,
+        /// Why the run aborted, if it did. Undocumented but always present on
+        /// the wire (explicit `null` when it ran to completion), so it is
+        /// serialized even when [`None`] to round-trip the captured bytes.
+        #[serde(default)]
+        abort_reason: Option<Cow<'static, str>>,
+    },
+    /// The code ran and called [`web_search`](crate::tool::WebSearch) ([dynamic
+    /// filtering]), so its output is encrypted like a search result's: the
+    /// model reads it, you pass it back verbatim.
+    ///
+    /// [dynamic filtering]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering>
+    #[serde(rename = "encrypted_code_execution_result")]
+    #[non_exhaustive]
+    Encrypted {
+        /// Captured standard output, encrypted.
+        encrypted_stdout: Cow<'static, str>,
+        /// Captured standard error, in the clear.
+        stderr: Cow<'static, str>,
+        /// Process exit code — `0` on success.
+        return_code: i64,
+        /// Files the code wrote to the sandbox's `$OUTPUT_DIR`.
+        #[serde(default)]
+        content: Vec<CodeExecutionOutput>,
+    },
+    /// The tool itself failed before (or instead of) running the code.
+    #[serde(rename = "code_execution_tool_result_error")]
+    #[non_exhaustive]
+    Error {
+        /// The error code (e.g. `unavailable`, `execution_time_exceeded`,
+        /// `too_many_requests`, `invalid_tool_input`).
+        error_code: Cow<'static, str>,
+        /// A human-readable message, when there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<Cow<'static, str>>,
+    },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl CodeExecutionResultContent {
+    /// A [`Result`](Self::Result): the code ran, to completion unless there
+    /// is an `abort_reason`.
+    pub fn result(
+        stdout: impl Into<Cow<'static, str>>,
+        stderr: impl Into<Cow<'static, str>>,
+        return_code: i64,
+        content: Vec<CodeExecutionOutput>,
+        abort_reason: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Result {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            return_code,
+            content,
+            abort_reason,
+        }
+    }
+
+    /// An [`Encrypted`](Self::Encrypted) result. Made-up output does for a
+    /// test, but the API refuses it.
+    pub fn encrypted(
+        encrypted_stdout: impl Into<Cow<'static, str>>,
+        stderr: impl Into<Cow<'static, str>>,
+        return_code: i64,
+        content: Vec<CodeExecutionOutput>,
+    ) -> Self {
+        Self::Encrypted {
+            encrypted_stdout: encrypted_stdout.into(),
+            stderr: stderr.into(),
+            return_code,
+            content,
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(
+        error_code: impl Into<Cow<'static, str>>,
+        error_message: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+            error_message,
+        }
+    }
+}
+
+/// A file code emitted into the sandbox's `$OUTPUT_DIR` (the
+/// `code_execution_output` object), as [`BashCodeExecutionOutput`] is for a
+/// bash command.
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[serde(tag = "type", rename = "code_execution_output")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "json-schema",
     schemars(
-        rename = "CodeExecutionResult",
-        transform = crate::json_schema::Tag("code_execution_result")
+        rename = "CodeExecutionOutput",
+        transform = crate::json_schema::Tag("code_execution_output")
     )
 )]
-pub struct CodeExecutionResult {
-    /// Captured standard output.
-    pub stdout: Cow<'static, str>,
-    /// Captured standard error (a Python traceback, `TimeoutError`, …).
-    pub stderr: Cow<'static, str>,
-    /// Process exit code — `0` on success.
-    pub return_code: i64,
-    /// Rich outputs the run produced (e.g. files). Empty for plain
-    /// `stdout`/`stderr` runs; left as raw JSON pending a captured shape.
-    #[serde(default)]
-    pub content: Vec<serde_json::Value>,
-    /// Why the run aborted, if it did. Undocumented but always present on the
-    /// wire (explicit `null` when it ran to completion), so it is serialized
-    /// even when [`None`] to round-trip the captured bytes.
-    #[serde(default)]
-    pub abort_reason: Option<Cow<'static, str>>,
+#[non_exhaustive]
+pub struct CodeExecutionOutput {
+    /// The [Files API](crate::files) id of the emitted file.
+    pub file_id: FileId,
+}
+
+impl CodeExecutionOutput {
+    /// An output file, by its Files API id.
+    pub fn new(file_id: impl Into<FileId>) -> Self {
+        Self {
+            file_id: file_id.into(),
+        }
+    }
 }
 
 /// The `content` of a [`Block::BashCodeExecutionToolResult`]: the captured
@@ -1497,6 +1633,7 @@ pub struct CodeExecutionResult {
 pub enum BashCodeExecutionResultContent {
     /// The command ran (its own exit code is in [`return_code`](Self::Result::return_code)).
     #[serde(rename = "bash_code_execution_result")]
+    #[non_exhaustive]
     Result {
         /// Captured standard output.
         stdout: Cow<'static, str>,
@@ -1505,15 +1642,17 @@ pub enum BashCodeExecutionResultContent {
         /// Process exit code — `0` on success.
         return_code: i64,
         /// Files the command wrote to the sandbox's `$OUTPUT_DIR`, each a
-        /// [`file_id`](BashCodeExecutionOutput::file_id) to fetch via the Files
-        /// API (#32). Empty for plain `stdout`/`stderr` runs — a file only
-        /// surfaces here when the command places it in `$OUTPUT_DIR` (writing
-        /// to `/tmp` or the cwd does *not* register it).
+        /// [`file_id`](BashCodeExecutionOutput::file_id) to fetch with
+        /// [`Client::download_file`](crate::Client). Empty for plain
+        /// `stdout`/`stderr` runs — a file only surfaces here when the
+        /// command places it in `$OUTPUT_DIR` (writing to `/tmp` or the cwd
+        /// does *not* register it).
         #[serde(default)]
         content: Vec<BashCodeExecutionOutput>,
     },
     /// The sub-tool itself failed before (or instead of) running the command.
     #[serde(rename = "bash_code_execution_tool_result_error")]
+    #[non_exhaustive]
     Error {
         /// The error code (e.g. `unavailable`, `execution_time_exceeded`,
         /// `output_file_too_large`, `too_many_requests`, `container_expired`).
@@ -1523,11 +1662,45 @@ pub enum BashCodeExecutionResultContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_message: Option<Cow<'static, str>>,
     },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl BashCodeExecutionResultContent {
+    /// A [`Result`](Self::Result): the command ran.
+    pub fn result(
+        stdout: impl Into<Cow<'static, str>>,
+        stderr: impl Into<Cow<'static, str>>,
+        return_code: i64,
+        content: Vec<BashCodeExecutionOutput>,
+    ) -> Self {
+        Self::Result {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            return_code,
+            content,
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(
+        error_code: impl Into<Cow<'static, str>>,
+        error_message: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+            error_message,
+        }
+    }
 }
 
 /// A file a `bash_code_execution` command emitted into the sandbox's
 /// `$OUTPUT_DIR` (the `bash_code_execution_output` object), referenced by
-/// [`file_id`](Self::file_id). Fetch its bytes via the Files API (#32).
+/// [`file_id`](Self::file_id). Fetch its bytes with
+/// [`Client::download_file`](crate::Client).
 ///
 /// The container only registers a file here when the command writes it under
 /// `$OUTPUT_DIR`; files left in `/tmp` or the working directory do not appear.
@@ -1542,9 +1715,19 @@ pub enum BashCodeExecutionResultContent {
         transform = crate::json_schema::Tag("bash_code_execution_output")
     )
 )]
+#[non_exhaustive]
 pub struct BashCodeExecutionOutput {
-    /// The Files API id (`file_…`) of the emitted file.
-    pub file_id: Cow<'static, str>,
+    /// The [Files API](crate::files) id of the emitted file.
+    pub file_id: FileId,
+}
+
+impl BashCodeExecutionOutput {
+    /// An output file, by its Files API id.
+    pub fn new(file_id: impl Into<FileId>) -> Self {
+        Self {
+            file_id: file_id.into(),
+        }
+    }
 }
 
 /// The `content` of a [`Block::TextEditorCodeExecutionToolResult`]: the outcome
@@ -1559,44 +1742,55 @@ pub struct BashCodeExecutionOutput {
 pub enum TextEditorCodeExecutionResultContent {
     /// A `view` of a file's contents.
     #[serde(rename = "text_editor_code_execution_view_result")]
+    #[non_exhaustive]
     View {
-        /// The kind of file viewed (e.g. `text`).
+        /// The kind of file viewed: `text`, `image` or `pdf`.
         file_type: Cow<'static, str>,
-        /// The file contents shown.
+        /// The file contents shown, in base64 for an image.
         content: Cow<'static, str>,
-        /// Number of lines returned.
-        num_lines: i64,
+        /// Number of lines returned. This and the next two are an explicit
+        /// `null` on the wire for a file without lines (an image).
+        #[serde(default)]
+        num_lines: Option<i64>,
         /// The 1-based line the view starts at.
-        start_line: i64,
+        #[serde(default)]
+        start_line: Option<i64>,
         /// Total number of lines in the file.
-        total_lines: i64,
+        #[serde(default)]
+        total_lines: Option<i64>,
     },
     /// A `create` outcome.
     #[serde(rename = "text_editor_code_execution_create_result")]
+    #[non_exhaustive]
     Create {
         /// Whether the file already existed (an overwrite rather than a new
         /// file).
         is_file_update: bool,
     },
     /// A `str_replace` outcome — the unified-diff hunk of the edit. Field names
-    /// are the wire's snake_case (`old_start` …), *not* the camelCase the docs
-    /// show.
+    /// are the wire's snake_case (`old_start` …).
     #[serde(rename = "text_editor_code_execution_str_replace_result")]
+    #[non_exhaustive]
     StrReplace {
         /// The 1-based start line of the replaced region.
-        old_start: i64,
+        #[serde(default)]
+        old_start: Option<i64>,
         /// The number of lines replaced.
-        old_lines: i64,
+        #[serde(default)]
+        old_lines: Option<i64>,
         /// The 1-based start line of the new region.
-        new_start: i64,
+        #[serde(default)]
+        new_start: Option<i64>,
         /// The number of new lines.
-        new_lines: i64,
+        #[serde(default)]
+        new_lines: Option<i64>,
         /// The diff lines (`-`/`+` prefixed, plus `\ No newline …` markers).
         #[serde(default)]
-        lines: Vec<Cow<'static, str>>,
+        lines: Option<Vec<Cow<'static, str>>>,
     },
     /// The sub-tool failed (e.g. `file_not_found`, `string_not_found`).
     #[serde(rename = "text_editor_code_execution_tool_result_error")]
+    #[non_exhaustive]
     Error {
         /// The error code (e.g. `file_not_found`, `string_not_found`,
         /// `unavailable`).
@@ -1606,6 +1800,68 @@ pub enum TextEditorCodeExecutionResultContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_message: Option<Cow<'static, str>>,
     },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl TextEditorCodeExecutionResultContent {
+    /// A [`View`](Self::View) of a file. The three line numbers are `None`
+    /// for a file without lines (an image).
+    pub fn view(
+        file_type: impl Into<Cow<'static, str>>,
+        content: impl Into<Cow<'static, str>>,
+        num_lines: Option<i64>,
+        start_line: Option<i64>,
+        total_lines: Option<i64>,
+    ) -> Self {
+        Self::View {
+            file_type: file_type.into(),
+            content: content.into(),
+            num_lines,
+            start_line,
+            total_lines,
+        }
+    }
+
+    /// A [`Create`](Self::Create) outcome.
+    pub fn create(is_file_update: bool) -> Self {
+        Self::Create { is_file_update }
+    }
+
+    /// A [`StrReplace`](Self::StrReplace) outcome: the `(start, lines)` of
+    /// the old region and of the new, as in a diff's hunk header, and the
+    /// diff's lines.
+    pub fn str_replace<L>(
+        (old_start, old_lines): (i64, i64),
+        (new_start, new_lines): (i64, i64),
+        lines: L,
+    ) -> Self
+    where
+        L: IntoIterator,
+        L::Item: Into<Cow<'static, str>>,
+    {
+        Self::StrReplace {
+            old_start: Some(old_start),
+            old_lines: Some(old_lines),
+            new_start: Some(new_start),
+            new_lines: Some(new_lines),
+            lines: Some(lines.into_iter().map(Into::into).collect()),
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(
+        error_code: impl Into<Cow<'static, str>>,
+        error_message: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+            error_message,
+        }
+    }
 }
 
 /// The `content` of a [`Block::WebSearchToolResult`]: either the search results
@@ -1620,6 +1876,9 @@ pub enum WebSearchToolResultContent {
     Results(Vec<WebSearchResult>),
     /// The search failed.
     Error(WebSearchToolError),
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    Other(serde_json::Value),
 }
 
 /// A single result in a [`Block::WebSearchToolResult`], cited on the model's
@@ -1636,6 +1895,7 @@ pub enum WebSearchToolResultContent {
         transform = crate::json_schema::Tag("web_search_result")
     )
 )]
+#[non_exhaustive]
 pub struct WebSearchResult {
     /// The result URL.
     pub url: Cow<'static, str>,
@@ -1665,17 +1925,46 @@ pub struct WebSearchResult {
         transform = crate::json_schema::Tag("web_search_tool_result_error")
     )
 )]
+#[non_exhaustive]
 pub struct WebSearchToolError {
     /// The error code, e.g. `"max_uses_exceeded"`, `"too_many_requests"`,
-    /// `"query_too_long"`, `"invalid_input"`, or `"unavailable"`.
+    /// `"query_too_long"`, `"request_too_large"`, `"invalid_tool_input"`, or
+    /// `"unavailable"`.
     pub error_code: Cow<'static, str>,
 }
 
-impl WebSearchToolResultContent {}
+impl WebSearchResult {
+    /// A result with no [`page_age`](Self::page_age). A made-up
+    /// [`encrypted_content`](Self::encrypted_content) does for a test, but the
+    /// API refuses it.
+    pub fn new(
+        url: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+        encrypted_content: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            title: title.into(),
+            encrypted_content: encrypted_content.into(),
+            page_age: None,
+        }
+    }
 
-impl WebSearchResult {}
+    /// Set the approximate [age of the page](Self::page_age).
+    pub fn page_age(mut self, page_age: impl Into<Cow<'static, str>>) -> Self {
+        self.page_age = Some(page_age.into());
+        self
+    }
+}
 
-impl WebSearchToolError {}
+impl WebSearchToolError {
+    /// An error, by its code.
+    pub fn new(error_code: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            error_code: error_code.into(),
+        }
+    }
+}
 
 /// The `content` of a [`Block::WebFetchToolResult`]: either the fetched
 /// document or an error. Tagged on `type` (both arms carry one).
@@ -1687,27 +1976,57 @@ impl WebSearchToolError {}
 pub enum WebFetchToolResultContent {
     /// The fetch succeeded.
     #[serde(rename = "web_fetch_result")]
+    #[non_exhaustive]
     Result {
         /// The URL that was fetched.
         url: Cow<'static, str>,
         /// The fetched content as a document block.
         content: FetchedDocument,
         /// ISO-8601 timestamp of when the content was retrieved, e.g.
-        /// `"2025-08-25T10:30:00Z"`.
-        retrieved_at: Cow<'static, str>,
+        /// `"2025-08-25T10:30:00Z"`; documented as nullable.
+        #[serde(default)]
+        retrieved_at: Option<Cow<'static, str>>,
     },
     /// The fetch failed.
     #[serde(rename = "web_fetch_tool_result_error")]
+    #[non_exhaustive]
     Error {
         /// The error code, e.g. `"url_not_accessible"`, `"url_not_allowed"`,
         /// `"url_too_long"`, `"url_not_in_prior_context"` (see
         /// [`WebFetch::url_sources`]), `"too_many_requests"`,
-        /// `"unsupported_content_type"`, `"max_uses_exceeded"`,
-        /// `"invalid_input"`, or `"unavailable"`.
+        /// `"unsupported_content_type"`, `"content_too_large"`,
+        /// `"max_uses_exceeded"`, `"invalid_tool_input"`, or `"unavailable"`.
         ///
         /// [`WebFetch::url_sources`]: crate::tool::WebFetch::url_sources
         error_code: Cow<'static, str>,
     },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl WebFetchToolResultContent {
+    /// A [`Result`](Self::Result): the page was fetched.
+    pub fn result(
+        url: impl Into<Cow<'static, str>>,
+        content: FetchedDocument,
+        retrieved_at: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Result {
+            url: url.into(),
+            content,
+            retrieved_at,
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(error_code: impl Into<Cow<'static, str>>) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+        }
+    }
 }
 
 /// The `document` block nested in a successful [`Block::WebFetchToolResult`].
@@ -1726,6 +2045,7 @@ pub enum WebFetchToolResultContent {
         transform = crate::json_schema::Tag("document")
     )
 )]
+#[non_exhaustive]
 pub struct FetchedDocument {
     /// The fetched content: [`text/plain`] for web pages, base64
     /// [`application/pdf`] for PDFs.
@@ -1745,9 +2065,28 @@ pub struct FetchedDocument {
     pub citations: Option<CitationsConfig>,
 }
 
-impl WebFetchToolResultContent {}
+impl FetchedDocument {
+    /// A fetched document with no title or citations config.
+    pub fn new(source: DocumentSource) -> Self {
+        Self {
+            source,
+            title: None,
+            citations: None,
+        }
+    }
 
-impl FetchedDocument {}
+    /// Set the document [`title`](Self::title).
+    pub fn title(mut self, title: impl Into<Cow<'static, str>>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Set whether [`citations`](Self::citations) are enabled.
+    pub fn citations(mut self, enabled: bool) -> Self {
+        self.citations = Some(CitationsConfig { enabled });
+        self
+    }
+}
 
 /// The `content` of a [`Block::ToolSearchToolResult`]: either the discovered
 /// tool references or an error. Tagged on `type` (unlike the untagged
@@ -1763,17 +2102,49 @@ pub enum ToolSearchToolResultContent {
     /// [`ToolReference`] into the matching deferred tool's full definition
     /// before the model sees it.
     #[serde(rename = "tool_search_tool_search_result")]
+    #[non_exhaustive]
     Results {
         /// The discovered references, in relevance order (3–5 per search).
         tool_references: Vec<ToolReference>,
     },
     /// The search failed.
     #[serde(rename = "tool_search_tool_result_error")]
+    #[non_exhaustive]
     Error {
-        /// The error code, e.g. `"too_many_requests"`, `"invalid_pattern"`,
-        /// `"pattern_too_long"`, or `"unavailable"`.
+        /// The error code, e.g. `"invalid_tool_input"` (a bad pattern),
+        /// `"too_many_requests"`, or `"unavailable"`.
         error_code: Cow<'static, str>,
+        /// A human-readable message, when there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<Cow<'static, str>>,
     },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl ToolSearchToolResultContent {
+    /// The [`Results`](Self::Results) of a search, in relevance order.
+    pub fn results(
+        tool_references: impl IntoIterator<Item = ToolReference>,
+    ) -> Self {
+        Self::Results {
+            tool_references: tool_references.into_iter().collect(),
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(
+        error_code: impl Into<Cow<'static, str>>,
+        error_message: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+            error_message,
+        }
+    }
 }
 
 /// A pointer to a deferred tool discovered by the [tool-search
@@ -1792,14 +2163,20 @@ pub enum ToolSearchToolResultContent {
         transform = crate::json_schema::Tag("tool_reference")
     )
 )]
+#[non_exhaustive]
 pub struct ToolReference {
     /// The [`name`](crate::tool::MethodDef::name) of the discovered tool.
     pub tool_name: Cow<'static, str>,
 }
 
-impl ToolSearchToolResultContent {}
-
-impl ToolReference {}
+impl ToolReference {
+    /// A reference to a deferred tool, by name.
+    pub fn new(tool_name: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+        }
+    }
+}
 
 #[cfg(feature = "markdown")]
 impl std::fmt::Display for Block {
@@ -1807,6 +2184,36 @@ impl std::fmt::Display for Block {
         use crate::markdown::ToMarkdown;
 
         self.write_markdown(f)
+    }
+}
+
+#[cfg(test)]
+impl Block {
+    /// Whether a server-tool result's `content` is a shape this crate models,
+    /// not one its `Other` variant caught.
+    pub(crate) fn is_modeled(&self) -> bool {
+        !matches!(
+            self,
+            Self::WebSearchToolResult {
+                content: WebSearchToolResultContent::Other(_),
+                ..
+            } | Self::WebFetchToolResult {
+                content: WebFetchToolResultContent::Other(_),
+                ..
+            } | Self::ToolSearchToolResult {
+                content: ToolSearchToolResultContent::Other(_),
+                ..
+            } | Self::CodeExecutionToolResult {
+                content: CodeExecutionResultContent::Other(_),
+                ..
+            } | Self::BashCodeExecutionToolResult {
+                content: BashCodeExecutionResultContent::Other(_),
+                ..
+            } | Self::TextEditorCodeExecutionToolResult {
+                content: TextEditorCodeExecutionResultContent::Other(_),
+                ..
+            }
+        )
     }
 }
 
@@ -1852,14 +2259,18 @@ impl Block {
         }
     }
 
-    /// [`Document`] content block. Use [`document_with_citations`] to enable
-    /// [`Citation`]s.
+    /// [`Document`] content block, from a [`DocumentSource`] or an uploaded
+    /// [`File`]. Use [`document_with_citations`] to enable [`Citation`]s.
     ///
     /// [`Document`]: Block::Document
     /// [`document_with_citations`]: Block::document_with_citations
-    pub fn document(source: DocumentSource) -> Self {
+    /// [`File`]: crate::files::File
+    pub fn document<S>(source: S) -> Self
+    where
+        S: Into<DocumentSource>,
+    {
         Self::Document {
-            source,
+            source: source.into(),
             title: None,
             context: None,
             citations: None,
@@ -1872,12 +2283,29 @@ impl Block {
     ///
     /// [`Document`]: Block::Document
     /// [`Text`]: Block::Text
-    pub fn document_with_citations(source: DocumentSource) -> Self {
+    pub fn document_with_citations<S>(source: S) -> Self
+    where
+        S: Into<DocumentSource>,
+    {
         Self::Document {
-            source,
+            source: source.into(),
             title: None,
             context: None,
             citations: Some(CitationsConfig { enabled: true }),
+            cache_control: None,
+        }
+    }
+
+    /// A [`ContainerUpload`](Block::ContainerUpload) block, which gives an
+    /// uploaded [file](crate::files) to the [code execution] container.
+    ///
+    /// [code execution]: crate::tool::ServerMethodDef::code_execution
+    pub fn container_upload<F>(file: F) -> Self
+    where
+        F: Into<FileId>,
+    {
+        Self::ContainerUpload {
+            file_id: file.into(),
             cache_control: None,
         }
     }
@@ -1917,6 +2345,8 @@ impl Block {
             | Self::RedactedThought { .. }
             | Self::Image { .. }
             | Self::Document { .. }
+            | Self::SearchResult { .. }
+            | Self::ContainerUpload { .. }
             | Self::ToolUse { .. }
             | Self::ToolResult { .. }
             | Self::ServerToolUse { .. }
@@ -2087,6 +2517,12 @@ impl Block {
                     }
                     Block::Image { .. } => stringify!(Block::Image),
                     Block::Document { .. } => stringify!(Block::Document),
+                    Block::SearchResult { .. } => {
+                        stringify!(Block::SearchResult)
+                    }
+                    Block::ContainerUpload { .. } => {
+                        stringify!(Block::ContainerUpload)
+                    }
                 };
 
                 return Err(ContentMismatch {
@@ -2215,6 +2651,10 @@ impl Block {
             Self::Text { cache_control, .. }
             | Self::Image { cache_control, .. }
             | Self::Document { cache_control, .. }
+            | Self::SearchResult {
+                result: SearchResult { cache_control, .. },
+            }
+            | Self::ContainerUpload { cache_control, .. }
             | Self::ToolUse {
                 call: tool::Use { cache_control, .. },
             }
@@ -2244,6 +2684,10 @@ impl Block {
             Self::Text { cache_control, .. }
             | Self::Image { cache_control, .. }
             | Self::Document { cache_control, .. }
+            | Self::SearchResult {
+                result: SearchResult { cache_control, .. },
+            }
+            | Self::ContainerUpload { cache_control, .. }
             | Self::ToolUse {
                 call: tool::Use { cache_control, .. },
             }
@@ -2285,6 +2729,8 @@ impl Block {
             } => thinking.len(),
             Self::Image { image, .. } => image.len(),
             Self::Document { source, .. } => source.len(),
+            Self::SearchResult { result } => result.len(),
+            Self::ContainerUpload { file_id, .. } => file_id.as_str().len(),
             Self::RedactedThought { .. }
             | Self::ToolUse { .. }
             | Self::ToolResult { .. }
@@ -2425,6 +2871,15 @@ impl crate::markdown::ToMarkdown for Block {
             Block::Document { source, .. } => {
                 Box::new([Event::Text(source.to_string().into())].into_iter())
             }
+            Block::SearchResult { result } => {
+                Box::new([Event::Text(result.to_string().into())].into_iter())
+            }
+            Block::ContainerUpload { file_id, .. } => Box::new(
+                [Event::Text(
+                    format!("[Container upload (file:{file_id})]").into(),
+                )]
+                .into_iter(),
+            ),
         };
 
         it
@@ -2469,6 +2924,12 @@ impl From<Image> for Block {
 impl From<DocumentSource> for Block {
     fn from(source: DocumentSource) -> Self {
         Self::document(source)
+    }
+}
+
+impl From<SearchResult> for Block {
+    fn from(result: SearchResult) -> Self {
+        Self::SearchResult { result }
     }
 }
 
@@ -2636,7 +3097,8 @@ impl std::fmt::Display for PlainTextMediaType {
     }
 }
 
-/// A text chunk for a custom-content [`DocumentSource`].
+/// A text chunk of a [`SearchResult`] or custom-content [`DocumentSource`]:
+/// the smallest unit a [`Citation`] of either covers. Converts from a string.
 #[derive(Clone, Debug, Serialize, Deserialize, Hash)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(tag = "type", rename = "text")]
@@ -2648,12 +3110,148 @@ impl std::fmt::Display for PlainTextMediaType {
         transform = crate::json_schema::Tag("text")
     )
 )]
+#[non_exhaustive]
 pub struct ContentText {
     /// The text content of this chunk.
     pub text: Cow<'static, str>,
 }
 
-impl ContentText {}
+impl<T> From<T> for ContentText
+where
+    T: Into<Cow<'static, str>>,
+{
+    fn from(text: T) -> Self {
+        Self { text: text.into() }
+    }
+}
+
+/// A chunk of a custom-content [`DocumentSource`]. Converts from a string, a
+/// [`ContentText`] or an [`Image`].
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[serde(rename_all = "snake_case", tag = "type")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum DocumentChunk {
+    /// Text, cited as a whole. Built from a string.
+    #[non_exhaustive]
+    Text {
+        /// The text of this chunk.
+        text: Cow<'static, str>,
+    },
+    /// An image. The model sees it but cannot cite it; it still counts in
+    /// the block indices of [`Citation::ContentBlockLocation`]. Built from
+    /// an [`Image`].
+    #[non_exhaustive]
+    Image {
+        /// The image.
+        #[serde(rename = "source")]
+        image: Image,
+    },
+}
+
+impl DocumentChunk {
+    /// Returns the number of bytes in the chunk. See [`Block::len`].
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text { text } => text.len(),
+            Self::Image { image } => image.len(),
+        }
+    }
+}
+
+impl<T> From<T> for DocumentChunk
+where
+    T: Into<ContentText>,
+{
+    fn from(text: T) -> Self {
+        Self::Text {
+            text: text.into().text,
+        }
+    }
+}
+
+impl From<Image> for DocumentChunk {
+    fn from(image: Image) -> Self {
+        Self::Image { image }
+    }
+}
+
+/// A [search result] of your own for the model to cite, as it cites web
+/// search results: a [`Block::SearchResult`], in a user message or as the
+/// only kind of block in a [`tool::Result`].
+///
+/// ```rust
+/// use misanthropic::prompt::message::SearchResult;
+///
+/// let result = SearchResult::new(
+///     "kb://article-1234",
+///     "Rate limits",
+///     ["1000 requests per hour.", "10000 on the premium tier."],
+/// )
+/// .with_citations();
+/// ```
+///
+/// [search result]: <https://platform.claude.com/docs/en/build-with-claude/search-results>
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct SearchResult {
+    /// Where the content came from: a URL, or any stable identifier.
+    pub source: Cow<'static, str>,
+    /// A descriptive title.
+    pub title: Cow<'static, str>,
+    /// The content. Each chunk is cited as a whole, so smaller chunks give
+    /// finer [`Citation::SearchResultLocation`]s.
+    pub content: Vec<ContentText>,
+    /// Enable citations, off by default. The API refuses a request whose
+    /// search results don't all agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<CitationsConfig>,
+    /// Use prompt caching. See [`Block::cache`] for more information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
+}
+
+impl SearchResult {
+    /// A search result, without citations.
+    pub fn new<S, T, C>(source: S, title: T, content: C) -> Self
+    where
+        S: Into<Cow<'static, str>>,
+        T: Into<Cow<'static, str>>,
+        C: IntoIterator,
+        C::Item: Into<ContentText>,
+    {
+        Self {
+            source: source.into(),
+            title: title.into(),
+            content: content.into_iter().map(Into::into).collect(),
+            citations: None,
+            cache_control: None,
+        }
+    }
+
+    /// Have the model return [`Citation::SearchResultLocation`]s for what it
+    /// takes from this result.
+    pub fn with_citations(mut self) -> Self {
+        self.citations = Some(CitationsConfig { enabled: true });
+        self
+    }
+
+    /// Returns the number of bytes in the content.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.content.iter().map(|chunk| chunk.text.len()).sum()
+    }
+}
+
+impl std::fmt::Display for SearchResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "[Search result: {} ({})]", self.title, self.source)
+    }
+}
 
 /// Source of a [`Document`] content block. Analogous to [`Image`] for image
 /// content.
@@ -2687,13 +3285,14 @@ pub enum DocumentSource {
     },
     /// Custom content blocks (the caller controls citation granularity).
     Content {
-        /// The content blocks.
-        content: Vec<ContentText>,
+        /// The chunks.
+        content: Vec<DocumentChunk>,
     },
-    /// Reference to a file uploaded via the Files API.
+    /// Reference to a PDF or plain text file uploaded with the
+    /// [Files API](crate::files).
     File {
-        /// The file ID.
-        file_id: Cow<'static, str>,
+        /// The uploaded file.
+        file_id: FileId,
     },
 }
 
@@ -2719,13 +3318,20 @@ impl DocumentSource {
         }
     }
 
-    /// Create a custom content document source from text chunks.
-    pub fn from_content(blocks: Vec<ContentText>) -> Self {
-        Self::Content { content: blocks }
+    /// Create a custom content document source from chunks: strings,
+    /// [`Image`]s or [`DocumentChunk`]s.
+    pub fn from_content<C>(chunks: C) -> Self
+    where
+        C: IntoIterator,
+        C::Item: Into<DocumentChunk>,
+    {
+        Self::Content {
+            content: chunks.into_iter().map(Into::into).collect(),
+        }
     }
 
-    /// Create a Files API reference document source.
-    pub fn from_file_id(id: impl Into<Cow<'static, str>>) -> Self {
+    /// Create a [Files API](crate::files) reference document source.
+    pub fn from_file_id(id: impl Into<FileId>) -> Self {
         Self::File { file_id: id.into() }
     }
 
@@ -2750,9 +3356,9 @@ impl DocumentSource {
             }
             Self::Url { url } => url.len(),
             Self::Content { content } => {
-                content.iter().map(|c| c.text.len()).sum()
+                content.iter().map(DocumentChunk::len).sum()
             }
-            Self::File { file_id } => file_id.len(),
+            Self::File { file_id } => file_id.as_str().len(),
         }
     }
 }
@@ -2803,6 +3409,12 @@ pub enum Image {
         /// The image URL.
         url: Cow<'static, str>,
     },
+    /// Reference to an image uploaded with the [Files API](crate::files).
+    #[display("[Image (file:{file_id})]")]
+    File {
+        /// The uploaded file.
+        file_id: FileId,
+    },
 }
 
 impl Image {
@@ -2816,6 +3428,11 @@ impl Image {
     /// crate never downloads it.
     pub fn from_url(url: impl Into<Cow<'static, str>>) -> Self {
         Self::Url { url: url.into() }
+    }
+
+    /// From an image uploaded with the [Files API](crate::files).
+    pub fn from_file_id(id: impl Into<FileId>) -> Self {
+        Self::File { file_id: id.into() }
     }
 
     /// Encode from compressed image data (not base64 encoded). This cannot fail
@@ -2861,6 +3478,7 @@ impl Image {
                 Ok(image::load_from_memory(&data)?.to_rgba8())
             }
             Self::Url { .. } => Err(ImageDecodeError::Url),
+            Self::File { .. } => Err(ImageDecodeError::File),
         }
     }
 
@@ -2871,6 +3489,7 @@ impl Image {
         match self {
             Self::Base64 { data, .. } => data.len(),
             Self::Url { url } => url.len(),
+            Self::File { file_id } => file_id.as_str().len(),
         }
     }
 }
@@ -2889,6 +3508,10 @@ pub enum ImageDecodeError {
     /// The source is a URL, not embedded data — fetch the URL yourself first.
     #[error("cannot decode a URL image source; fetch the URL first")]
     Url,
+    /// The source is an uploaded [file](crate::files), not embedded data.
+    /// An uploaded file cannot be downloaded again.
+    #[error("cannot decode an image source that refers to an uploaded file")]
+    File,
 }
 
 #[cfg(feature = "image")]
@@ -3385,6 +4008,146 @@ pub(crate) mod tests {
         assert_eq!(parts.len(), 2);
     }
 
+    /// Each request captured 2026-12-23, built with the crate's own API: a
+    /// file in a document, an image and a container upload, a search result,
+    /// and custom content with an image in it.
+    #[test]
+    fn captured_requests_are_what_we_build() {
+        fn blocks(request: &str) -> Vec<Block> {
+            let prompt: crate::Prompt = crate::utils::roundtrip(request);
+            prompt.messages[0].content.to_vec()
+        }
+
+        let document =
+            blocks(include_str!("../../test/data/requests/file_document.json"));
+        assert_eq!(
+            document[0],
+            Block::Document {
+                source: DocumentSource::from_file_id(
+                    "file_01MFPKZ7xm9g7JUdzV7HuHQH"
+                ),
+                title: Some("Zorblax facts".into()),
+                context: Some("A synthetic test document.".into()),
+                citations: Some(CitationsConfig { enabled: true }),
+                cache_control: None,
+            }
+        );
+
+        let image =
+            blocks(include_str!("../../test/data/requests/file_image.json"));
+        assert_eq!(
+            image[0],
+            Image::from_file_id("file_012XEGvdi1eRzTm87DsyjVbt").into()
+        );
+
+        let upload = blocks(include_str!(
+            "../../test/data/requests/container_upload.json"
+        ));
+        assert_eq!(
+            upload[0],
+            Block::container_upload("file_01Y598Veox7CdQqPqqnPr8kW")
+        );
+
+        let search =
+            blocks(include_str!("../../test/data/requests/search_result.json"));
+        assert_eq!(
+            search[0],
+            SearchResult::new(
+                "kb://zorblax",
+                "Zorblax facts",
+                [
+                    "The sky on planet Zorblax is purple.",
+                    "The ground on planet Zorblax is orange.",
+                ],
+            )
+            .with_citations()
+            .into()
+        );
+
+        let content = blocks(include_str!(
+            "../../test/data/requests/content_with_image.json"
+        ));
+        let Block::Document {
+            source: DocumentSource::Content { content },
+            ..
+        } = &content[0]
+        else {
+            panic!("expected custom content");
+        };
+        assert!(matches!(
+            content[..],
+            [
+                DocumentChunk::Text { .. },
+                DocumentChunk::Image { .. },
+                DocumentChunk::Text { .. },
+            ]
+        ));
+    }
+
+    /// Captured live 2026-12-23: a file uploaded into the code execution
+    /// container, and the file a command made of it, both ways.
+    #[test]
+    fn a_container_upload_yields_an_output_file() {
+        let message: crate::response::Message =
+            crate::utils::roundtrip(include_str!(
+                "../../test/data/files/container_upload.response.json"
+            ));
+        let streamed = crate::stream::tests::assembled_sse(include_str!(
+            "../../test/data/files/container_upload.sse.stream.txt"
+        ));
+        for message in [message, streamed] {
+            let outputs: Vec<&FileId> = message
+                .inner
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    Block::BashCodeExecutionToolResult {
+                        content:
+                            BashCodeExecutionResultContent::Result {
+                                content, ..
+                            },
+                        ..
+                    } => Some(content.iter().map(|output| &output.file_id)),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(outputs.len(), 1, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_we_send_can_be_cached_and_displayed() {
+        for (mut block, display, len) in [
+            (
+                Block::container_upload("file_1"),
+                "[Container upload (file:file_1)]",
+                6,
+            ),
+            (
+                SearchResult::new("kb://1", "Facts", ["ab", "c"]).into(),
+                "[Search result: Facts (kb://1)]",
+                3,
+            ),
+            (
+                Image::from_file_id("file_1").into(),
+                "[Image (file:file_1)]",
+                6,
+            ),
+        ] {
+            assert_eq!(block.len(), len);
+            assert!(block.server_tool_result_id().is_none());
+            assert!(block.cache());
+            assert!(block.is_cached());
+            let wire = serde_json::to_string(&block).unwrap();
+            assert_eq!(serde_json::from_str::<Block>(&wire).unwrap(), block);
+            assert!(block.uncache());
+            // Markdown escapes the brackets.
+            let shown = block.to_string().replace('\\', "");
+            assert_eq!(shown, display);
+        }
+    }
+
     #[test]
     fn document_sources() {
         let dir = tempfile::tempdir().unwrap();
@@ -3392,9 +4155,7 @@ pub(crate) mod tests {
         std::fs::write(&pdf, b"%PDF").unwrap();
         assert!(DocumentSource::from_file(dir.path().join("nope")).is_err());
 
-        let content = DocumentSource::from_content(vec![ContentText {
-            text: "abc".into(),
-        }]);
+        let content = DocumentSource::from_content(["abc"]);
         for (source, display, len) in [
             (
                 DocumentSource::from_file(&pdf).unwrap(),
@@ -3620,7 +4381,7 @@ pub(crate) mod tests {
             panic!("expected a successful fetch");
         };
         assert_eq!(url, "https://www.rust-lang.org");
-        assert_eq!(retrieved_at, "2026-06-04T15:49:37.688665");
+        assert_eq!(retrieved_at.as_deref(), Some("2026-06-04T15:49:37.688665"));
         assert_eq!(content.title.as_deref(), Some("Rust Programming Language"));
         assert!(matches!(content.source, DocumentSource::PlainText { .. }));
         // A plain fetch (no citations requested) omits the citations config.
@@ -3701,8 +4462,10 @@ pub(crate) mod tests {
         };
         assert!(matches!(
             content,
-            ToolSearchToolResultContent::Error { error_code }
-                if error_code == "invalid_pattern"
+            ToolSearchToolResultContent::Error {
+                error_code,
+                error_message: Some(_),
+            } if error_code == "invalid_tool_input"
         ));
     }
 
@@ -3724,9 +4487,91 @@ pub(crate) mod tests {
             panic!("expected CodeExecutionToolResult");
         };
         assert_eq!(tool_use_id, "srvtoolu_01EnSeFfRxcsNTUgLjYHD5XG");
-        assert_eq!(content.return_code, 0);
-        assert!(content.abort_reason.is_none());
-        assert!(content.stdout.contains("Highest: West"));
+        let CodeExecutionResultContent::Result {
+            stdout,
+            return_code,
+            abort_reason,
+            ..
+        } = content
+        else {
+            panic!("expected plain output");
+        };
+        assert_eq!(*return_code, 0);
+        assert!(abort_reason.is_none());
+        assert!(stdout.contains("Highest: West"));
+    }
+
+    #[test]
+    fn encrypted_code_execution_result_roundtrip() {
+        // Dynamic filtering: code that called `web_search` has its stdout
+        // encrypted, but not its stderr (here a traceback). Unlike the plain
+        // result it carries no `abort_reason`. Live, Haiku 5.5.
+        let block: Block = crate::utils::roundtrip(include_str!(
+            "../../test/data/server_tools/encrypted_code_execution_result.json"
+        ));
+        let Block::CodeExecutionToolResult { content, .. } = &block else {
+            panic!("expected CodeExecutionToolResult");
+        };
+        let CodeExecutionResultContent::Encrypted {
+            stderr,
+            return_code: 1,
+            ..
+        } = content
+        else {
+            panic!("expected encrypted output");
+        };
+        assert!(stderr.contains("Traceback"));
+    }
+
+    #[test]
+    fn code_execution_file_output_roundtrip() {
+        // Python that wrote a file to `$OUTPUT_DIR`. Live, Haiku 5.5.
+        let block: Block = crate::utils::roundtrip(include_str!(
+            "../../test/data/server_tools/code_execution_file_output.json"
+        ));
+        let Block::CodeExecutionToolResult {
+            content: CodeExecutionResultContent::Result { content: files, .. },
+            ..
+        } = &block
+        else {
+            panic!("expected a completed run");
+        };
+        assert_eq!(
+            files,
+            &[CodeExecutionOutput::new("file_01ANinXFb1ggpiNyCaReTNxD")]
+        );
+    }
+
+    #[test]
+    fn code_execution_error_roundtrip() {
+        // Documented, not captured: the failure is hard to provoke.
+        let content: CodeExecutionResultContent = crate::utils::roundtrip(
+            r#"{"type":"code_execution_tool_result_error","error_code":"unavailable"}"#,
+        );
+        assert!(matches!(
+            content,
+            CodeExecutionResultContent::Error { error_code, .. }
+                if error_code == "unavailable"
+        ));
+    }
+
+    /// A result shape from the future is kept verbatim, so one new `type`
+    /// can't fail a whole live response.
+    #[test]
+    fn unknown_server_tool_result_content_round_trips() {
+        for ty in [
+            "web_search_tool_result",
+            "web_fetch_tool_result",
+            "tool_search_tool_result",
+            "code_execution_tool_result",
+            "bash_code_execution_tool_result",
+            "text_editor_code_execution_tool_result",
+        ] {
+            let block: Block = crate::utils::roundtrip(&format!(
+                r#"{{"type":"{ty}","tool_use_id":"srvtoolu_1","content":{{"type":"from_the_future","n":1}}}}"#
+            ));
+            assert!(!block.is_modeled(), "{block:?}");
+        }
     }
 
     #[test]
@@ -3768,7 +4613,7 @@ pub(crate) mod tests {
             panic!("expected a ran command");
         };
         assert_eq!(files.len(), 1);
-        assert!(files[0].file_id.starts_with("file_"));
+        assert!(files[0].file_id.as_str().starts_with("file_"));
     }
 
     #[test]
@@ -3808,7 +4653,29 @@ pub(crate) mod tests {
             panic!("expected a view result");
         };
         assert_eq!(file_type, "text");
-        assert_eq!(*total_lines, 3);
+        assert_eq!(*total_lines, Some(3));
+    }
+
+    #[test]
+    fn text_editor_code_execution_view_image_roundtrip() {
+        // An image has no lines: the counts are explicit `null`s. Live, Haiku
+        // 4.5.
+        let block: Block = crate::utils::roundtrip(include_str!(
+            "../../test/data/server_tools/text_editor_code_execution_view_image_result.json"
+        ));
+        assert!(matches!(
+            block,
+            Block::TextEditorCodeExecutionToolResult {
+                content: TextEditorCodeExecutionResultContent::View {
+                    file_type,
+                    num_lines: None,
+                    start_line: None,
+                    total_lines: None,
+                    ..
+                },
+                ..
+            } if file_type == "image"
+        ));
     }
 
     #[test]
@@ -3828,8 +4695,8 @@ pub(crate) mod tests {
         else {
             panic!("expected a str_replace result");
         };
-        assert_eq!(*old_start, 1);
-        assert!(lines.iter().any(|l| l.contains("debug")));
+        assert_eq!(*old_start, Some(1));
+        assert!(lines.iter().flatten().any(|l| l.contains("debug")));
     }
 
     #[test]
@@ -4098,6 +4965,7 @@ pub(crate) mod tests {
             stop_details: None,
             usage: Default::default(),
             container: None,
+            diagnostics: None,
         };
 
         let message: Message = response.into();
@@ -4328,6 +5196,8 @@ pub(crate) mod tests {
     fn test_image_url_cannot_decode() {
         let image = Image::from_url("https://example.com/cat.png");
         assert!(matches!(image.decode(), Err(ImageDecodeError::Url)));
+        let image = Image::from_file_id("file_1");
+        assert!(matches!(image.decode(), Err(ImageDecodeError::File)));
     }
 
     #[test]
