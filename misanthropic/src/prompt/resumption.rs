@@ -57,8 +57,10 @@ impl From<ResumptionToken> for Resumption {
 /// [`StopDetails::resumption`]. Send it back unchanged within 24 hours, from
 /// the same organization and workspace.
 ///
-/// It holds the incomplete block, so it can be large: [`Debug`] shows only
-/// its length.
+/// It holds the incomplete block, so it can be large, and whoever has it and
+/// a key of the workspace can go on with the turn. [`Debug`] shows only its
+/// length and the crate's logs leave it out, but a serialized
+/// [`Prompt`](crate::Prompt) holds it in the clear.
 ///
 /// [`StopDetails::resumption`]: crate::response::StopDetails::resumption
 #[derive(

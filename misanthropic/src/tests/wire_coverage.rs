@@ -108,7 +108,14 @@ fn needs_fixture(kind: BlockKind) -> bool {
         // Only a refusal makes one, and we don't provoke those: its shape is
         // the docs' (`fallback/answered.docs.json`), accepted live in a
         // request (2026-12-23).
-        | BlockKind::Fallback => false,
+        | BlockKind::Fallback
+        // We send these; a response only quotes them, in a compaction's
+        // `tool_changes`.
+        | BlockKind::ToolAddition
+        | BlockKind::ToolRemoval
+        // Any fixture that is one is a shape to model: see
+        // `no_fixture_is_unknown`.
+        | BlockKind::Other => false,
     }
 }
 
@@ -301,6 +308,138 @@ fn every_known_caller_has_a_fixture() {
         "known caller shape(s) with no fixture exercising them:\n{}",
         missing.join("\n"),
     );
+}
+
+/// No capture may hold anything the crate doesn't know: an `Other` round-trips
+/// whatever it is, so the other gates would let a new shape through.
+#[test]
+fn no_fixture_is_unknown() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).expect("fixture dir exists") {
+            let path = entry.expect("readable dir entry").path();
+            match path.is_dir() {
+                true => walk(&path, out),
+                false => out.push(path),
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    walk(DATA_DIR.as_ref(), &mut paths);
+    paths.sort();
+
+    let (mut checked, mut problems) = (0, Vec::new());
+    for path in paths {
+        let name = path.strip_prefix(DATA_DIR).unwrap().display();
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue; // a PDF
+        };
+        let values: Vec<serde_json::Value> = match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+        {
+            Some("json") => serde_json::from_str(&text).into_iter().collect(),
+            // SSE frames, wrapped or not, and batch results.
+            Some("jsonl" | "txt") => text
+                .lines()
+                .map(|line| line.strip_prefix("data: ").unwrap_or(line))
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect(),
+            _ => continue,
+        };
+        for value in values {
+            let found = unknowns(&value);
+            checked += found.0;
+            problems
+                .extend(found.1.iter().map(|what| format!("  {name}: {what}")));
+        }
+    }
+    assert!(checked >= 1000, "only {checked} things checked");
+    assert!(
+        problems.is_empty(),
+        "captured, but not modeled:\n{}",
+        problems.join("\n"),
+    );
+}
+
+/// How many blocks and events there are anywhere in a fixture, and the
+/// unknown ones. Found by where they are in the JSON, not by parsing the
+/// whole, which a request or an error would not.
+fn unknowns(value: &serde_json::Value) -> (usize, Vec<String>) {
+    use serde_json::Value;
+
+    use crate::stream::Event;
+
+    fn check<T: serde::de::DeserializeOwned>(
+        value: &Value,
+        unknown: impl Fn(&T) -> bool,
+        out: &mut (usize, Vec<String>),
+    ) {
+        out.0 += 1;
+        match T::deserialize(value) {
+            Ok(parsed) if !unknown(&parsed) => {}
+            _ => out.1.push(value["type"].to_string()),
+        }
+    }
+
+    fn walk(value: &Value, out: &mut (usize, Vec<String>)) {
+        match value {
+            Value::Array(values) => values.iter().for_each(|v| walk(v, out)),
+            Value::Object(object) => {
+                let is_event = object.get("type").is_some_and(|tag| {
+                    let tag = tag.as_str().unwrap_or_default();
+                    (tag.starts_with("message_") && tag != "message_batch")
+                        // Not a citation's `content_block_location`.
+                        || (tag.starts_with("content_block_")
+                            && !tag.ends_with("_location"))
+                        || tag == "ping"
+                }) && !object.contains_key("message_batch_id");
+                if is_event {
+                    let unknown = |event: &Event| event.unknown().is_some();
+                    check::<Event>(value, unknown, out);
+                }
+                // A turn's content.
+                if object.contains_key("role")
+                    && let Some(blocks) =
+                        object.get("content").and_then(Value::as_array)
+                {
+                    for block in blocks {
+                        check::<Block>(block, |b| !b.is_modeled(), out);
+                    }
+                }
+                object.values().for_each(|v| walk(v, out));
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = (0, vec![]);
+    if let Some(event) = value.get("Ok").filter(|event| event.is_object()) {
+        // A wrapped frame is an event, whatever its `type`.
+        check::<Event>(event, |event| event.unknown().is_some(), &mut out);
+    }
+    walk(value, &mut out);
+    out
+}
+
+/// The gate itself: it reports an unknown block, event and delta.
+#[test]
+fn the_unknown_gate_fails_on_drift() {
+    for drift in [
+        r#"{"role":"assistant","content":[{"type":"connector_text","text":"x"}]}"#,
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"new"}]}]}"#,
+        r#"{"role":"assistant","content":[{"type":"mcp_tool_result","tool_use_id":"t","is_error":false,"content":[{"type":"new"}]}]}"#,
+        r#"{"role":"assistant","content":[{"type":"advisor_tool_result","tool_use_id":"t","content":{"type":"new"}}]}"#,
+        r#"{"role":"system","content":[{"type":"tool_addition","tool":{"type":"new"}}]}"#,
+        r#"{"Ok":{"type":"brand_new_event"}}"#,
+        r#"{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"new"}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"new_delta"}}"#,
+    ] {
+        let value = serde_json::from_str(drift).unwrap();
+        assert!(!unknowns(&value).1.is_empty(), "{drift}");
+    }
+    let known = r#"{"Ok":{"type":"ping"}}"#;
+    let value = serde_json::from_str(known).unwrap();
+    assert!(unknowns(&value).1.is_empty());
 }
 
 /// Every streaming fixture round-trips per line (one report for all bad lines).

@@ -1,0 +1,43 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 200,
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Get the weather.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "location": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "celsius",
+              "fahrenheit"
+            ]
+          }
+        },
+        "required": [
+          "location"
+        ]
+      },
+      "input_examples": [
+        {
+          "location": "Paris, France",
+          "unit": "celsius"
+        },
+        {
+          "location": "Lima, Peru"
+        }
+      ]
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Weather in Oslo? Use the tool."
+    }
+  ]
+}

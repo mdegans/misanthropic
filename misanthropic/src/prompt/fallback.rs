@@ -1,9 +1,10 @@
 //! [`Fallbacks`]: [server-side fallback], where the API retries a refused
-//! request on another model inside the same call.
+//! request on another model inside the same call. And [`FallbackCredit`]: what
+//! a retry of your own on another model gets back.
 //!
 //! [server-side fallback]: <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback>
 
-use std::num::NonZeroU32;
+use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -81,7 +82,7 @@ pub struct Fallback {
     pub model: Model,
     /// Limits this attempt's own output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<NonZeroU32>,
+    pub max_tokens: Option<u32>,
     /// `Some(None)` is the model's default, sent as `null`.
     #[serde(
         default,
@@ -130,7 +131,7 @@ impl Fallback {
     /// Limit the attempt's output, in place of [`Prompt::max_tokens`].
     ///
     /// [`Prompt::max_tokens`]: crate::Prompt::max_tokens
-    pub fn max_tokens(mut self, max_tokens: NonZeroU32) -> Self {
+    pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
     }
@@ -175,6 +176,124 @@ where
     fn from(model: M) -> Self {
         Self::new(model)
     }
+}
+
+/// The token of a refusal, and how to [redeem] it: the retry that carries it
+/// is billed as if the conversation had been on its model all along. Set with
+/// [`Prompt::fallback_credit_token`]. Needs [`Beta::FallbackCredit`].
+///
+/// The token is as good as a credential for its 5 minutes. [`Debug`] shows
+/// only its length and the crate's logs leave it out, but a serialized [`Prompt`] holds it in
+/// the clear: [clear it] before saving one.
+///
+/// [`Prompt`]: crate::Prompt
+/// [clear it]: crate::Prompt#structfield.fallback_credit_token
+/// [redeem]: <https://platform.claude.com/docs/en/build-with-claude/fallback-credit/redemption>
+/// [`Prompt::fallback_credit_token`]: crate::Prompt::fallback_credit_token
+/// [`Beta::FallbackCredit`]: crate::Beta::FallbackCredit
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(from = "CreditRepr", into = "CreditRepr")]
+#[non_exhaustive]
+pub struct FallbackCredit {
+    /// The refusal's [`fallback_credit_token`].
+    ///
+    /// [`fallback_credit_token`]: crate::response::StopDetails::fallback_credit_token
+    pub token: Cow<'static, str>,
+    /// What to do if it can't be redeemed. The API's default is
+    /// [`Strict`](RedemptionMode::Strict).
+    pub mode: Option<RedemptionMode>,
+}
+
+/// On the wire: the bare token, or an object when there is a mode.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "FallbackCredit"))]
+#[serde(untagged)]
+enum CreditRepr {
+    /// The token alone.
+    Token(Cow<'static, str>),
+    /// The token and how to redeem it.
+    WithMode {
+        /// The token.
+        token: Cow<'static, str>,
+        /// What to do if it can't be redeemed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<RedemptionMode>,
+    },
+}
+
+impl From<FallbackCredit> for CreditRepr {
+    fn from(FallbackCredit { token, mode }: FallbackCredit) -> Self {
+        match mode {
+            None => Self::Token(token),
+            mode => Self::WithMode { token, mode },
+        }
+    }
+}
+
+impl From<CreditRepr> for FallbackCredit {
+    fn from(repr: CreditRepr) -> Self {
+        match repr {
+            CreditRepr::Token(token) => token.into(),
+            CreditRepr::WithMode { token, mode } => Self { token, mode },
+        }
+    }
+}
+
+impl<T> From<T> for FallbackCredit
+where
+    T: Into<Cow<'static, str>>,
+{
+    fn from(token: T) -> Self {
+        Self {
+            token: token.into(),
+            mode: None,
+        }
+    }
+}
+
+impl FallbackCredit {
+    /// Serve the retry even if the token can't be redeemed, at the normal
+    /// price: [`RedemptionMode::BestEffort`].
+    pub fn best_effort(self) -> Self {
+        self.mode(RedemptionMode::BestEffort)
+    }
+
+    /// Set what to do if the token can't be redeemed.
+    pub fn mode(mut self, mode: RedemptionMode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+}
+
+impl std::fmt::Debug for FallbackCredit {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("FallbackCredit")
+            .field("token", &format_args!("<{} bytes>", self.token.len()))
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+/// What the API does with a retry whose [`FallbackCredit`] can't be redeemed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RedemptionMode {
+    /// Refuse it, unbilled: a 400, or a 529 when redemption is unavailable.
+    Strict,
+    /// Serve it at the normal price, and say why in
+    /// [`Usage::fallback_credit`]. A malformed token is still a 400, and so
+    /// is one for a continued response on a model that takes no prefill.
+    ///
+    /// [`Usage::fallback_credit`]: crate::response::Usage::fallback_credit
+    BestEffort,
+    /// Any other, by its wire name.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
 }
 
 /// One side of a handover: the model that declined or the one that took
@@ -254,7 +373,7 @@ mod tests {
         // Accepted live (Sonnet 5.5, 2026-12-23), nulls and all.
         sends(
             [Fallback::new(Id::Sonnet5)
-                .max_tokens(NonZeroU32::new(10).unwrap())
+                .max_tokens(10)
                 .thinking(None)
                 .effort(Effort::Low)
                 .speed(None)],
@@ -269,6 +388,38 @@ mod tests {
             r#"[{"model":"claude-opus-5","thinking":{"type":"adaptive"},
                  "output_config":null,"speed":"fast"}]"#,
         );
+    }
+
+    /// The bodies the API answered with "invalid or malformed" rather than
+    /// "Extra inputs are not permitted" (Opus 4.8, 2026-12-23).
+    #[test]
+    fn credit_token_shapes() {
+        for (credit, wire) in [
+            (FallbackCredit::from("fct_synthetic"), r#""fct_synthetic""#),
+            (
+                FallbackCredit::from("fct_synthetic").best_effort(),
+                r#"{"token":"fct_synthetic","mode":"best_effort"}"#,
+            ),
+            (
+                FallbackCredit::from("fct_synthetic")
+                    .mode(RedemptionMode::Custom("new".into())),
+                r#"{"token":"fct_synthetic","mode":"new"}"#,
+            ),
+        ] {
+            let prompt =
+                Prompt::user("Hi.").fallback_credit_token(credit.clone());
+            let json = serde_json::to_value(&prompt).unwrap();
+            let wire: serde_json::Value = serde_json::from_str(wire).unwrap();
+            assert_eq!(json["fallback_credit_token"], wire);
+            let back: Prompt = serde_json::from_value(json).unwrap();
+            assert_eq!(back, prompt);
+            // Not in a log, by either way.
+            assert!(!format!("{credit:?}{prompt:?}").contains("synthetic"));
+        }
+        // An object without a mode means what the bare token does.
+        let bare: FallbackCredit =
+            serde_json::from_str(r#"{"token":"t"}"#).unwrap();
+        assert_eq!(bare, "t".into());
     }
 
     #[test]

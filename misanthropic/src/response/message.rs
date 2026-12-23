@@ -1,13 +1,14 @@
 use std::borrow::Cow;
 
 use super::{
-    CacheMissReason, Diagnostics, IncompleteBlock, InputTransformation,
-    Iteration, IterationKind, Meta, meta::Attached,
+    CacheMissReason, Diagnostics, FallbackCreditUsage, IncompleteBlock,
+    InputTransformation, Iteration, IterationKind, Meta, UnknownError,
+    meta::Attached,
 };
 use crate::{
     model,
     prompt::{self, ResumptionToken, Skill, Speed},
-    stream::MessageDelta,
+    stream::{Delta, MessageDelta},
 };
 use serde::{Deserialize, Serialize};
 
@@ -130,6 +131,15 @@ pub struct Message {
     /// [`Beta::ThinkingBindingControls`]: crate::Beta::ThinkingBindingControls
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_transformations: Option<Vec<InputTransformation>>,
+    /// Deltas of a stream that this crate doesn't know, for blocks it does,
+    /// in order. Those blocks lack what these add; a tool call that got one
+    /// is not in the content at all. Filled by
+    /// [`FilterExt::with_message`], and not a field of the API's: empty in a
+    /// response that was not streamed.
+    ///
+    /// [`FilterExt::with_message`]: crate::stream::FilterExt::with_message
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_deltas: Vec<Delta>,
     /// See [`Self::meta`].
     #[serde(skip)]
     pub(crate) meta: Attached,
@@ -334,17 +344,19 @@ impl Message {
     /// progress whole. So a turn's calls are only safe to run once its stop
     /// reason says so.
     ///
+    /// The calls of a model that declined, those before a
+    /// [`Block::Fallback`], are left out as in [`Content::tool_uses`]: they
+    /// are never to be run.
+    ///
+    /// [`Block::Fallback`]: crate::prompt::message::Block::Fallback
+    /// [`Content::tool_uses`]: crate::prompt::message::Content::tool_uses
     /// [`tool::Use`]: crate::tool::Use
     /// [`StopSequence`]: StopReason::StopSequence
     /// [`MaxTokens`]: StopReason::MaxTokens
     pub fn tool_uses(&self) -> impl Iterator<Item = &crate::tool::Use> {
         let dispatchable =
             matches!(self.stop_reason, Some(StopReason::ToolUse));
-        self.inner
-            .content
-            .iter()
-            .filter(move |_| dispatchable)
-            .filter_map(prompt::message::Block::tool_use)
+        self.inner.content.tool_uses().filter(move |_| dispatchable)
     }
 
     /// Why the prompt cache could not reuse the previous request's prefix, if
@@ -366,6 +378,77 @@ impl Message {
                 .any(|step| step.kind == IterationKind::FallbackMessage)
     }
 
+    /// Whether the response holds anything this crate kept without
+    /// understanding. The rest of it can be used as ever, but don't run its
+    /// tools: see [`Disposition::ToolUse`]. To refuse one, see
+    /// [`Self::deny_unknown`]. What counts:
+    ///
+    /// - whatever [`Block::has_unknown`] means, in any block of the content: a
+    ///   [`Block::Other`], the unmodeled content of a server tool's or an MCP
+    ///   server's result, a citation, a caller, a change of tools;
+    /// - [`unknown_deltas`](Self::unknown_deltas);
+    /// - an [`IncompleteBlock::Other`], or a citation or caller in another
+    ///   incomplete block;
+    /// - a [`StopReason::Other`].
+    ///
+    /// Not covered, as it is about the response and not in it, is any other
+    /// field with an `Other` of its own: a [`RefusalCategory`], a
+    /// [`ResumptionStatus`], an [`AppliedEdit`], an [`IterationKind`], an
+    /// [`InputTransformation`] or its [`BindingMismatch`], a
+    /// [`CacheMissReason`], a [`SkillSource`] of the container's, the
+    /// [`FallbackTrigger`] of a fallback block, a [`FallbackCreditStatus`] and
+    /// its [`CreditRefusal`], and a model this crate has no name for. A *field* this crate doesn't have is not kept at all.
+    ///
+    /// [`BindingMismatch`]: super::BindingMismatch
+    /// [`SkillSource`]: crate::prompt::SkillSource
+    /// [`FallbackTrigger`]: crate::prompt::FallbackTrigger
+    /// [`FallbackCreditStatus`]: super::FallbackCreditStatus
+    /// [`CreditRefusal`]: super::CreditRefusal
+    ///
+    /// Nor are the unknown events of a stream, which are no part of the
+    /// message: [`FilterExt::deny_unknown`] sees those.
+    ///
+    /// [`Block::has_unknown`]: crate::prompt::message::Block::has_unknown
+    /// [`Block::Other`]: crate::prompt::message::Block::Other
+    /// [`FilterExt::deny_unknown`]: crate::stream::FilterExt::deny_unknown
+    pub fn has_unknown(&self) -> bool {
+        self.unknown().is_some()
+    }
+
+    /// This message, or an error that names the first thing in it this crate
+    /// doesn't know: exactly what [`Self::has_unknown`] lists. For a stream,
+    /// see [`FilterExt::deny_unknown`].
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "client")]
+    /// # async fn strict(
+    /// #     client: misanthropic::Client,
+    /// #     prompt: misanthropic::Prompt,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// let message = client.message(&prompt).await?.deny_unknown()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`FilterExt::deny_unknown`]: crate::stream::FilterExt::deny_unknown
+    pub fn deny_unknown(self) -> Result<Self, UnknownError> {
+        match self.unknown() {
+            Some(error) => Err(error),
+            None => Ok(self),
+        }
+    }
+
+    /// The first thing [`has_unknown`](Self::has_unknown) means.
+    pub(crate) fn unknown(&self) -> Option<UnknownError> {
+        let incomplete = || self.incomplete_content.iter().flatten();
+        self.inner
+            .content
+            .unknown()
+            .or_else(|| self.unknown_deltas.iter().find_map(Delta::unknown))
+            .or_else(|| incomplete().find_map(IncompleteBlock::unknown))
+            .or_else(|| self.stop_reason.as_ref()?.unknown())
+    }
+
     /// The token to continue this turn with on the same model, if it paused
     /// with one. [`Prompt::resume`] uses it.
     ///
@@ -375,6 +458,20 @@ impl Message {
             ResumptionStatus::Available { token } => Some(token),
             _ => None,
         }
+    }
+
+    /// Whether this answers a cache pre-warm ([`Prompt::prewarm`]): no
+    /// content, as the request asked for no output, which is not a turn cut
+    /// short. What was written to the cache is in the [`usage`](Self::usage).
+    ///
+    /// [`Prompt::prewarm`]: crate::Prompt::prewarm
+    pub fn is_prewarm(&self) -> bool {
+        // A clipped turn, or summary, can come back with no content too, but
+        // not for free.
+        matches!(self.stop_reason, Some(StopReason::MaxTokens))
+            && self.usage.billed().output_tokens == 0
+            && self.inner.content.is_empty()
+            && self.incomplete_content.as_ref().is_none_or(Vec::is_empty)
     }
 
     /// What a driver must do next with this turn — see [`Disposition`].
@@ -394,6 +491,10 @@ impl Message {
         );
         match &self.stop_reason {
             Some(StopReason::PauseTurn) => Disposition::Paused,
+            // Nothing was asked for, so nothing was cut short.
+            Some(StopReason::MaxTokens) if self.is_prewarm() => {
+                Disposition::Done
+            }
             // A refused or failed summary stops the turn too, and leaves the
             // block without one: resending would only try it again.
             Some(StopReason::Compaction | StopReason::Refusal) if dead_end => {
@@ -552,6 +653,7 @@ impl Message {
                 context_management: None,
                 input_transformations: None,
                 meta: Attached::default(),
+                unknown_deltas: vec![],
             },
         }
     }
@@ -641,6 +743,16 @@ impl Builder {
         entries: impl Into<Option<Vec<InputTransformation>>>,
     ) -> Self {
         self.message.input_transformations = entries.into();
+        self
+    }
+
+    /// Streamed deltas this crate doesn't know — see
+    /// [`Message::unknown_deltas`].
+    pub fn unknown_deltas(
+        mut self,
+        deltas: impl IntoIterator<Item = Delta>,
+    ) -> Self {
+        self.message.unknown_deltas = deltas.into_iter().collect();
         self
     }
 
@@ -741,6 +853,18 @@ pub enum StopReason {
     /// see [`Disposition::Unknown`].
     #[serde(untagged)]
     Other(Cow<'static, str>),
+}
+
+impl StopReason {
+    /// The error that names this reason, if it is an [`Other`](Self::Other).
+    pub(crate) fn unknown(&self) -> Option<UnknownError> {
+        match self {
+            Self::Other(kind) => Some(UnknownError::StopReason {
+                kind: kind.to_string(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// What a driver must do next with a response [`Message`] — the pause / clip /
@@ -913,6 +1037,10 @@ pub enum Disposition {
     /// ([`Content::tool_uses`]): [`Message::tool_uses`] is gated on the
     /// reported stop reason.
     ///
+    /// If the turn [holds something unknown](Message::has_unknown), that may
+    /// be a call too, or part of one: run none, as you couldn't answer them
+    /// all.
+    ///
     /// [`Content::tool_uses`]: crate::prompt::message::Content::tool_uses
     ToolUse,
     /// Quiescent: [`EndTurn`](StopReason::EndTurn),
@@ -924,7 +1052,8 @@ pub enum Disposition {
     /// cut either short, and a stop sequence matched inside a call's input
     /// closes it truncated (valid JSON, an argument's value cut off at the
     /// match).
-    /// Nor an empty one: the API rejects an empty turn.
+    /// Nor an empty one, such as the answer to a
+    /// [pre-warm](Message::is_prewarm): the API rejects an empty turn.
     Done,
 }
 
@@ -970,8 +1099,10 @@ pub struct StopDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_model: Option<model::Model>,
     /// Token for a [fallback credit]: a retry of the refused request on
-    /// another model that doesn't pay to cache the prompt again.
+    /// another model that doesn't pay to cache the prompt again. Send it with
+    /// [`Prompt::fallback_credit_token`].
     ///
+    /// [`Prompt::fallback_credit_token`]: crate::Prompt::fallback_credit_token
     /// [fallback credit]: <https://platform.claude.com/docs/en/build-with-claude/fallback-credit>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_credit_token: Option<Cow<'static, str>>,
@@ -1237,6 +1368,11 @@ pub struct Usage {
     /// [compaction]: crate::prompt::context
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iterations: Option<Vec<Iteration>>,
+    /// What became of the request's
+    /// [`fallback_credit_token`](crate::Prompt::fallback_credit_token), when
+    /// it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_credit: Option<FallbackCreditUsage>,
 }
 
 /// The numeric token counters of [`Usage`], flattened on the wire and
@@ -1244,35 +1380,130 @@ pub struct Usage {
 /// for cheap accumulation even though `Usage` carries strings.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
-#[serde(default)]
+#[serde(from = "CountsRepr", into = "CountsRepr")]
 #[non_exhaustive]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct TokenCounts {
-    /// Number of input tokens used.
+    /// Number of input tokens used. Zero, and
+    /// [not a count](Self::input_tokens_reported), where the API sent `null`.
     pub input_tokens: u64,
     /// Number of input tokens used to create the cache entry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
     /// Cache-write breakdown by TTL. Sent on message-level usage (e.g.
     /// `message_start`); absent on `message_delta` usage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation: Option<CacheCreation>,
     /// Number of input tokens read from the cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u64>,
     /// Number of output tokens generated.
     pub output_tokens: u64,
     /// Breakdown of [`output_tokens`](Self::output_tokens) — see
     /// [`OutputTokensDetails`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens_details: Option<OutputTokensDetails>,
     /// Server-tool invocation counts (e.g. web searches), when any server tool
     /// ran. See [`ServerMethodDef`](crate::tool::ServerMethodDef).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_tool_use: Option<ServerToolUsage>,
+    /// Whether `input_tokens` was `null`. Of no account once it isn't zero.
+    pub(crate) input_tokens_null: bool,
+}
+
+/// [`TokenCounts`] on the wire.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "TokenCounts"))]
+struct CountsRepr {
+    /// Number of input tokens used; `null` if this event doesn't report it.
+    #[serde(default = "zero")]
+    input_tokens: Option<u64>,
+    /// Number of input tokens used to create the cache entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_input_tokens: Option<u64>,
+    /// Cache-write breakdown by TTL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation: Option<CacheCreation>,
+    /// Number of input tokens read from the cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read_input_tokens: Option<u64>,
+    /// Number of output tokens generated.
+    output_tokens: u64,
+    /// Breakdown of the output tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_tokens_details: Option<OutputTokensDetails>,
+    /// Server-tool invocation counts, when any server tool ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_tool_use: Option<ServerToolUsage>,
+}
+
+/// An omitted `input_tokens` reads as a zero, as it always has.
+fn zero() -> Option<u64> {
+    Some(0)
+}
+
+impl From<CountsRepr> for TokenCounts {
+    fn from(counts: CountsRepr) -> Self {
+        let CountsRepr {
+            input_tokens,
+            cache_creation_input_tokens,
+            cache_creation,
+            cache_read_input_tokens,
+            output_tokens,
+            output_tokens_details,
+            server_tool_use,
+        } = counts;
+        Self {
+            input_tokens: input_tokens.unwrap_or_default(),
+            cache_creation_input_tokens,
+            cache_creation,
+            cache_read_input_tokens,
+            output_tokens,
+            output_tokens_details,
+            server_tool_use,
+            input_tokens_null: input_tokens.is_none(),
+        }
+    }
+}
+
+impl From<TokenCounts> for CountsRepr {
+    fn from(counts: TokenCounts) -> Self {
+        Self {
+            input_tokens: counts
+                .input_tokens_reported()
+                .then_some(counts.input_tokens),
+            cache_creation_input_tokens: counts.cache_creation_input_tokens,
+            cache_creation: counts.cache_creation,
+            cache_read_input_tokens: counts.cache_read_input_tokens,
+            output_tokens: counts.output_tokens,
+            output_tokens_details: counts.output_tokens_details,
+            server_tool_use: counts.server_tool_use,
+        }
+    }
+}
+
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for TokenCounts {
+    fn schema_name() -> Cow<'static, str> {
+        CountsRepr::schema_name()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        CountsRepr::schema_id()
+    }
+
+    fn json_schema(
+        generator: &mut schemars::SchemaGenerator,
+    ) -> schemars::Schema {
+        CountsRepr::json_schema(generator)
+    }
 }
 
 impl TokenCounts {
+    /// Whether [`input_tokens`](Self::input_tokens) is a count. It isn't in a
+    /// [`MessageDelta`](crate::stream::Event::MessageDelta) that has `null`
+    /// there, for "not reported in this event". An assembled message keeps
+    /// the count from its start.
+    pub fn input_tokens_reported(&self) -> bool {
+        self.input_tokens != 0 || !self.input_tokens_null
+    }
+
     /// The two counters every completion has. The optional details stay
     /// `None`; set the ones you have, and [`Usage`] is a `.into()` away.
     ///
@@ -1346,6 +1577,8 @@ impl TokenCounts {
         *self = Self {
             input_tokens: reported(delta.input_tokens)
                 .unwrap_or(self.input_tokens),
+            input_tokens_null: self.input_tokens_null
+                && delta.input_tokens_null,
             cache_creation_input_tokens: delta
                 .cache_creation_input_tokens
                 .or(self.cache_creation_input_tokens),
@@ -1452,6 +1685,13 @@ pub struct ServerToolUsage {
     /// [#72]: <https://github.com/mdegans/misanthropic/issues/72>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_search_requests: Option<u64>,
+    /// Number of [code executions]. Only an example in Anthropic's guide has
+    /// it: it is in neither the API reference nor any response captured with
+    /// the tool in use, so expect `None`.
+    ///
+    /// [code executions]: crate::tool::ServerMethodDef::code_execution
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_execution_requests: Option<u64>,
 }
 
 impl ServerToolUsage {
@@ -1472,6 +1712,15 @@ impl ServerToolUsage {
         self.tool_search_requests = n.into();
         self
     }
+
+    /// Set the number of code executions.
+    pub fn code_execution_requests(
+        mut self,
+        n: impl Into<Option<u64>>,
+    ) -> Self {
+        self.code_execution_requests = n.into();
+        self
+    }
 }
 
 impl std::ops::Add<ServerToolUsage> for ServerToolUsage {
@@ -1487,6 +1736,10 @@ impl std::ops::Add<ServerToolUsage> for ServerToolUsage {
                 .tool_search_requests
                 .map(|c| c + rhs.tool_search_requests.unwrap_or(0))
                 .or(rhs.tool_search_requests),
+            code_execution_requests: self
+                .code_execution_requests
+                .map(|c| c + rhs.code_execution_requests.unwrap_or(0))
+                .or(rhs.code_execution_requests),
         }
     }
 }
@@ -1563,11 +1816,16 @@ impl Usage {
         self.counts.apply_delta(counts);
         // With a breakdown to vouch for it, a zero is a count: a turn that is
         // only a compaction replaces the start's tokens with none.
+        // A `null` isn't one, whatever comes with it.
         if delta.iterations.is_some() {
-            self.counts.input_tokens = counts.input_tokens;
+            if counts.input_tokens_reported() {
+                self.counts.input_tokens = counts.input_tokens;
+            }
             self.counts.output_tokens = counts.output_tokens;
         }
         self.iterations = delta.iterations.or(self.iterations.take());
+        self.fallback_credit =
+            delta.fallback_credit.or(self.fallback_credit.take());
         self.speed = delta.speed.or(self.speed.take());
         self.service_tier = delta.service_tier.or(self.service_tier.take());
         self.inference_geo = delta.inference_geo.or(self.inference_geo.take());
@@ -1584,6 +1842,7 @@ impl std::ops::Add<Usage> for Usage {
             service_tier: rhs.service_tier.or(self.service_tier),
             inference_geo: rhs.inference_geo.or(self.inference_geo),
             speed: rhs.speed.or(self.speed),
+            fallback_credit: rhs.fallback_credit.or(self.fallback_credit),
             iterations: match (self.iterations, rhs.iterations) {
                 (Some(a), Some(b)) => Some([a, b].concat()),
                 (a, b) => a.or(b),
@@ -1598,6 +1857,8 @@ impl std::ops::Add<TokenCounts> for TokenCounts {
     fn add(self, rhs: Self) -> Self::Output {
         Self {
             input_tokens: self.input_tokens + rhs.input_tokens,
+            input_tokens_null: !self.input_tokens_reported()
+                && !rhs.input_tokens_reported(),
             cache_creation_input_tokens: self
                 .cache_creation_input_tokens
                 .map(|c| c + rhs.cache_creation_input_tokens.unwrap_or(0))
@@ -1673,6 +1934,17 @@ impl crate::markdown::ToMarkdown for Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_execution_requests_round_trip_and_add_up() {
+        let json = r#"{"web_search_requests":0,"web_fetch_requests":0,"code_execution_requests":1}"#;
+        let usage: ServerToolUsage = crate::utils::roundtrip(json);
+        let none = ServerToolUsage::default();
+        assert_eq!((usage + none).code_execution_requests, Some(1));
+        assert_eq!((none + usage).code_execution_requests, Some(1));
+        assert_eq!((usage + usage).code_execution_requests, Some(2));
+        assert_eq!(usage, none.code_execution_requests(1));
+    }
 
     // FIXME: This is Copilot generated JSON. It should be replaced with actual
     // response JSON, however this is pretty close to what the actual JSON looks
@@ -2019,6 +2291,37 @@ mod tests {
         assert_eq!(members, [(&"path".to_string(), &path)]);
     }
 
+    /// Live (Haiku 5.5, 2026-12-23): `max_tokens: 0` answers with the reason
+    /// of a clipped turn, and nothing was clipped.
+    #[test]
+    fn captured_prewarm_is_not_clipped() {
+        let message: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/prewarm/written.response.json"
+        ));
+        assert_eq!(message.stop_reason, Some(StopReason::MaxTokens));
+        assert_eq!(message.usage.cache_creation_input_tokens, Some(8403));
+        assert!(message.is_prewarm());
+        assert_eq!(message.disposition(), Disposition::Done);
+        assert_eq!(message.thread(), None);
+        assert!(matches!(
+            message.json::<serde_json::Value>(),
+            Err(JsonError::NoTextBlock)
+        ));
+
+        // With resumption on: there is nothing to go on with either.
+        let resumable: Message = crate::utils::roundtrip(include_str!(
+            "../../test/data/prewarm/resumable.response.json"
+        ));
+        assert!(resumable.is_prewarm());
+        assert_eq!(resumable.resumption_token(), None);
+
+        // A turn clipped before its first block closed did generate.
+        let mut clipped = message;
+        clipped.usage.output_tokens = 20;
+        assert!(!clipped.is_prewarm());
+        assert_eq!(clipped.disposition(), Disposition::Clipped);
+    }
+
     #[test]
     fn deserialize_response_message() {
         let message: Message = serde_json::from_str(RESPONSE_JSON).unwrap();
@@ -2054,6 +2357,42 @@ mod tests {
             crate::tool::Use::new("name", serde_json::json!({})).with_id("id"),
         );
         assert!(message.tool_use().is_some());
+    }
+
+    /// What a model called before it declined is not for anyone to run,
+    /// whichever way the calls are read.
+    #[test]
+    fn tool_uses_leaves_out_a_declined_models_calls() {
+        let read = |last: &str| -> Message {
+            serde_json::from_str(&format!(
+                r#"{{"id":"msg_1","type":"message","role":"assistant",
+                "model":"claude-opus-4-8","stop_reason":"tool_use",
+                "stop_sequence":null,
+                "usage":{{"input_tokens":1,"output_tokens":1}},"content":[
+                {{"type":"tool_use","id":"declined","name":"rm","input":{{}}}},
+                {{"type":"fallback","from":{{"model":"claude-fable-5"}},
+                  "to":{{"model":"claude-opus-4-8"}},
+                  "trigger":{{"type":"refusal","category":"cyber"}}}}{last}]}}"#
+            ))
+            .unwrap()
+        };
+        let ids = |message: &Message| -> [Vec<String>; 2] {
+            let id = |call: &crate::tool::Use| call.id.to_string();
+            [
+                message.tool_uses().map(id).collect(),
+                message.inner.content.tool_uses().map(id).collect(),
+            ]
+        };
+        let none: [Vec<String>; 2] = Default::default();
+
+        let message = read("");
+        assert_eq!(ids(&message), none);
+        assert!(message.tool_use().is_none());
+
+        let message =
+            read(r#",{"type":"tool_use","id":"kept","name":"ls","input":{}}"#);
+        assert_eq!(ids(&message), [vec!["kept"], vec!["kept"]]);
+        assert_eq!(message.tool_use().unwrap().id, "kept");
     }
 
     /// Parallel calls all surface, but only under `stop_reason: tool_use` —
@@ -2283,6 +2622,7 @@ mod tests {
             context_management: None,
             input_transformations: None,
             meta: Default::default(),
+            unknown_deltas: vec![],
         }
     }
 
@@ -2415,6 +2755,7 @@ mod tests {
             context_management: None,
             input_transformations: None,
             meta: Default::default(),
+            unknown_deltas: vec![],
         };
 
         let expected = "### Assistant\n\nHello, **world**!";

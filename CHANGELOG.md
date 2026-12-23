@@ -15,6 +15,143 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.33] — 2026-12-24
+
+A prompt that uses none of what is new here is sent byte for byte as before,
+**but for where some cache markers go**: an assistant turn whose last block is a
+server tool's result is now marked there, where it got no marker, and a turn
+that went on after a marked pause (or any message marked only before its end)
+is now marked at its end too by `cache_windowed` and `Chat::cache`.
+
+### Security
+
+- **The debug log no longer shows fallback credit and resumption tokens**, and
+  the Markdown settings of a prompt leave them out. One redactor now covers
+  every line that logs a request or a response, the parse failures and the
+  non-JSON errors too: those tokens, an MCP server's token and URL, and the
+  names a token endpoint uses (`access_token`, `assertion`).
+### Breaking
+
+- **`FilterExt::text` and `deltas` pass errors through.** They dropped every
+  error item, so a stream the API cut short read as a complete text. So
+  `stream.text().try_collect::<String>()` can now fail, and discards the text
+  so far: read the items one by one to keep it.
+- **A content block of a `type` this crate doesn't know deserializes**, as a
+  `Block::Other`, where it failed the message. So does an unknown stream event
+  (`Event::Other`) or delta (`Delta::Other`), which were error items. A known
+  type with something wrong in it is still an error, and says what is wrong,
+  now through a whole `Content` or a stream too. An unknown block in an MCP
+  server's result is one too, where the whole result was an
+  `McpToolResultContent::Other`.
+- **`Prompt::max_tokens` is a `u32`** (was `NonZeroU32`), as are the arguments
+  of the builder and of `CachedPrompt::set_max_tokens`, and
+  `Fallback::max_tokens` with its builder. Drop the
+  `NonZeroU32::new(..).unwrap()`, or add `.get()`. Zero is a cache pre-warm,
+  so guard against it where you compute the value.
+- **`Chat` stops with the new `Stop::UnknownContent`** at a turn that calls
+  tools and holds a block this crate doesn't know, which may be one more call:
+  nothing is run or seated. It stops with the new `Stop::Prewarm` at the answer
+  to a pre-warm. A `tool_use` turn with no call to answer is `Stop::Unusable`,
+  where the run ended as if the assistant were done.
+- **`batch::Id` is any id the API takes**, not only a UUID, and is compared as
+  a string. `Uuid` still converts into it, but `Uuid::from(id)` is now
+  `id.uuid()`, an `Option`. Parsing one, and `Prompts::try_get`, fail with
+  `batch::IdError`. An upper-case or unhyphenated spelling of a UUID no longer
+  finds the prompt: parse it as a `Uuid` for `Prompts::get_id`.
+- **`Client::tagged_batch` refuses an id given twice** (`Error::BatchId`)
+  where it kept the last prompt.
+- **A cache marker can move**, as said above: for a turn that pauses on a
+  server tool's result, to that result, and to its real end once it goes on.
+  **`Block`'s server tool results, the advisor's among them, and
+  `ToolReference` have a `cache_control` field**, so a pattern needs `..` and a
+  literal the field.
+- **An empty `max_tokens` response with no output tokens is
+  `Disposition::Done`**, where it was `Clipped`: it answers a pre-warm. Check
+  `Message::is_prewarm`.
+- **`stream::Delta::Thought` has an `estimated_tokens` field and is
+  `#[non_exhaustive]`**: match with `..`, build with `Delta::thought`,
+  `with_signature` and `with_estimated_tokens`.
+- **`Block::Compaction`'s `tool_changes` is an `Option<Vec<ToolChange>>`** (was
+  raw JSON).
+- **`ErrorCode`s that were `Other("…")` are variants** where the crate now
+  knows them. Match on the variant, or compare `name()`.
+- **`AnthropicError::status` is the response's own status** where it isn't the
+  usual one of the error's kind, e.g. 503 for an `api_error`, or 402 for a
+  `billing_error` that had none. Serialized, such an error has a `code`.
+- **`Prompt`, `CustomMethodDef`, `response::Message`, `markdown::Options` and
+  `dioxus::Options` have new public fields** (`fallback_credit_token`,
+  `input_examples`, `unknown_deltas`, and `unknown` for both `Options`). A
+  struct literal without `..` needs them.
+- `CacheError::Nested` is for documents too, and its message is reworded.
+
+### Added
+
+- **Forward compatibility.** `Block::Other`, `Event::Other` and `Delta::Other`
+  keep what the API adds after this release, as it came: a paid response or
+  batch result is no longer lost to one, and a conversation holding one can be
+  sent back. An unknown block is never run as a tool call, and automatic cache
+  placement passes over it.
+- **`has_unknown()`**, on `response::Message`, `Block`, `Content` and `Prompt`,
+  says whether anything was kept without being understood: an unknown block or
+  delta, the unmodeled content of a server tool's or an MCP server's result, a
+  citation, a caller, a change of tools, a stop reason. **`deny_unknown()`**,
+  on `response::Message` and `FilterExt`, refuses it, by name.
+  `Chat::deny_unknown()` stops at any such response.
+- **Cache pre-warming**: `Prompt::prewarm`, which returns a `Result`: a
+  `PrewarmError` for a prompt that would warm nothing or can't be warmed, as
+  while a call has no result. A `running` result is one: a pre-warm keeps the
+  cache through a long async call. `response::Message::is_prewarm`.
+- **Batch ids of your own**: `client.tagged_batch([("order_42", prompt)])`,
+  `Prompts::tagged`. `Client::batch_results` reads a batch that another tool
+  submitted.
+- **Tools offered, defined and withdrawn mid-conversation**, without losing the
+  prompt cache: `SystemMessage::add_tool` and `remove_tool`
+  (`Beta::InlineTools`), an MCP server's `McpToolset` too.
+- **`is_retryable`** on `client::Error`, `AnthropicError` and `ErrorCode`. It
+  goes by what the API says of the response (`should_retry`), then by the
+  error's code, then by its status: a 429 for a spend cap is not retryable, a
+  failed connection is.
+- **The documented error codes as `ErrorCode` variants.**
+- **Tool use examples**: `MethodBuilder::input_examples`.
+- **Fallback credit**: `Prompt::fallback_credit_token` and
+  `Usage::fallback_credit` (`Beta::FallbackCredit`).
+- **`Delta::estimated_tokens`**: progress while the model thinks
+  (`Beta::ThinkingTokenCount`).
+- `TurnOrderError::Unassembled`: an unknown block that was streamed in pieces
+  can be saved, but a `Prompt` refuses it, naming it, as the API would.
+- `response::Message::unknown_deltas`: streamed deltas this crate doesn't know,
+  for blocks it does. One for a tool call, whoever runs it, is an error item
+  too, and the call is not in the message, as its input can't be known.
+- `markdown::Options::unknown` (on in `verbose()` and `transcript()`) and
+  `dioxus::Options::unknown` name an unknown block where there is one.
+- `cache_control` on a custom-content document's chunks, where it is the
+  document's, and on a search result's text, where the API ignores it; and a
+  chunk image's `transformations`.
+- **`Beta`** variants `InlineTools`, `MidConversationToolChanges`,
+  `FallbackCredit`, `FallbackCredit20260601`, `ServerSideFallback20260601`,
+  `ThinkingTokenCount` and `Output300k`.
+- `ServerMethodDef::{ToolSearchRegexLatest, ToolSearchBm25Latest}`, for a
+  definition with the undated `type`, which used not to parse.
+- `ServerToolUsage::code_execution_requests`. `CacheControl` and `CacheTtl` are
+  always `PartialEq`.
+
+### Fixed
+
+- **`usage.input_tokens: null` on a `message_delta`** failed the event, and with
+  it the stop reason. It leaves the count from `message_start` in place; see
+  `TokenCounts::input_tokens_reported`.
+- **A turn that went on after a pause was not cached to its end** if the pause
+  had been marked: `cache_windowed` and `Chat::cache` took the marker inside it
+  for one at its end.
+- A streamed delta that is no input for the open tool call was applied to the
+  block before the call. It is an error, and drops the call.
+- `Content::drop_declined` leaves out `connector_text`, as the API asks.
+- Importing a tool definition dropped its `input_examples`, and failed without
+  a `description`.
+- A token estimate for a `redacted_thinking` block no longer makes a stream
+  yield an error.
+- The client copies a response body for the log only when debug logging is on.
+
 ## [1.0.0-alpha.32] — 2026-12-24
 
 A prompt that uses none of what is new here is sent byte for byte as before.

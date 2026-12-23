@@ -100,8 +100,12 @@ impl<P> Prompts<P> {
     }
 
     /// Try to get a prompt by string ID. Returns an error if the string is
-    /// not a valid UUID. Prefer using [`Prompts::get_id`] if possible.
-    pub fn try_get<I>(&self, id: I) -> Result<Option<&P>, uuid::Error>
+    /// not a valid [`Id`]. Prefer using [`Prompts::get_id`] if possible.
+    ///
+    /// Ids are compared as strings, so a UUID is found only as it was written:
+    /// hyphenated and in lower case, for one generated here. Parse another
+    /// spelling as a [`uuid::Uuid`], for [`Prompts::get_id`].
+    pub fn try_get<I>(&self, id: I) -> Result<Option<&P>, IdError>
     where
         I: AsRef<str>,
     {
@@ -115,6 +119,42 @@ impl<P> Prompts<P> {
     /// [`Client`]: crate::Client
     pub fn into_inner(self) -> HashMap<Id, P> {
         self.prompts
+    }
+}
+
+impl<P> Prompts<P> {
+    /// Prompts under the caller's own [`Id`]s, or anything that may be one.
+    ///
+    /// ```
+    /// use misanthropic::{Prompt, batch::Prompts};
+    ///
+    /// let prompts = Prompts::tagged([
+    ///     ("order_42", Prompt::user("Hi!")),
+    ///     ("order_43", Prompt::user("Hello?")),
+    /// ])?;
+    /// # assert_eq!(prompts.len(), 2);
+    /// # Ok::<(), misanthropic::batch::IdError>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`IdError`] for an id the API doesn't take, and for one given twice.
+    pub fn tagged<I>(
+        prompts: impl IntoIterator<Item = (I, P)>,
+    ) -> Result<Self, IdError>
+    where
+        I: TryInto<Id>,
+        IdError: From<I::Error>,
+    {
+        prompts
+            .into_iter()
+            .try_fold(HashMap::new(), |mut prompts, (id, prompt)| {
+                let id = id.try_into()?;
+                match prompts.insert(id, prompt) {
+                    Some(_) => Err(IdError::Duplicate { id: id.to_string() }),
+                    None => Ok(prompts),
+                }
+            })
+            .map(|prompts| Self { prompts })
     }
 }
 
@@ -132,6 +172,8 @@ impl<P> FromIterator<P> for Prompts<P> {
     }
 }
 
+/// Of the prompts under one [`Id`], the last is kept. [`Prompts::tagged`]
+/// refuses them instead.
 impl<P, I> FromIterator<(I, P)> for Prompts<P>
 where
     I: Into<Id>,
@@ -209,57 +251,199 @@ impl<P: Serialize> Serialize for Prompts<P> {
     }
 }
 
-/// [`Id`] of a prompt in [`Prompts`]. Wrapper around a [`uuid::Uuid`].
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    Hash,
-    Eq,
-    PartialEq,
-    PartialOrd,
-    Ord,
-    derive_more::Display,
-    derive_more::Into,
-    derive_more::From,
-)]
-#[serde(transparent)]
-#[repr(transparent)] // might as well, in case someone needs this guarantee.
-#[display("{uuid}")]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "json-schema", schemars(rename = "BatchId"))]
+/// The caller's id for a prompt in [`Prompts`], by which its result is found
+/// (`custom_id`): 1 to 64 letters, digits, `-` and `_`, unique in the batch.
+/// Not to be confused with the batch's own, [`Meta::id`].
+///
+/// The [`default`](Self::default) is a random UUID, and any [`uuid::Uuid`]
+/// converts. To name your own, use [`Client::tagged_batch`], or parse one:
+///
+/// ```
+/// use misanthropic::batch::Id;
+///
+/// let id: Id = "order_42".parse()?;
+/// assert_eq!(id, "order_42");
+/// assert!("order 42".parse::<Id>().is_err());
+/// # Ok::<(), misanthropic::batch::IdError>(())
+/// ```
+///
+/// [`Client::tagged_batch`]: crate::Client::tagged_batch
+// Inline, so that it stays `Copy`. The unused bytes are zero, and the field
+// order makes the derived `Ord` that of the string.
+#[derive(Clone, Copy, Hash, Eq, PartialEq, PartialOrd, Ord)]
 pub struct Id {
-    #[cfg_attr(
-        feature = "json-schema",
-        schemars(with = "crate::json_schema::Uuid")
-    )]
-    uuid: uuid::Uuid,
+    bytes: [u8; Id::MAX_LEN],
+    len: u8,
 }
 
+impl Id {
+    /// The most characters the API takes.
+    pub const MAX_LEN: usize = 64;
+
+    /// The id as it is sent.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)])
+            .expect("an Id is ASCII")
+    }
+
+    /// The UUID this id is, if it is one: always for one generated here.
+    pub fn uuid(&self) -> Option<uuid::Uuid> {
+        self.as_str().parse().ok()
+    }
+}
+
+/// A new, random UUID.
 impl Default for Id {
     fn default() -> Self {
-        Id {
-            // If this becomes a bottleneck, we can use a thread-local RNG, but
-            // it's unlikely to be a problem. Batch creation is not a hot path.
-            uuid: uuid::Uuid::new_v4(),
-        }
+        // If this becomes a bottleneck, we can use a thread-local RNG, but
+        // it's unlikely to be a problem. Batch creation is not a hot path.
+        uuid::Uuid::new_v4().into()
+    }
+}
+
+impl From<uuid::Uuid> for Id {
+    fn from(uuid: uuid::Uuid) -> Self {
+        let mut bytes = [0; Self::MAX_LEN];
+        let len = uuid.hyphenated().encode_lower(&mut bytes).len() as u8;
+        Id { bytes, len }
     }
 }
 
 impl FromStr for Id {
-    type Err = uuid::Error;
+    type Err = IdError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Id {
-            uuid: uuid::Uuid::parse_str(s)?,
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+        if !(1..=Self::MAX_LEN).contains(&s.len()) || !s.bytes().all(allowed) {
+            return Err(IdError::Invalid { id: s.into() });
+        }
+        let mut bytes = [0; Self::MAX_LEN];
+        bytes[..s.len()].copy_from_slice(s.as_bytes());
+        let len = s.len() as u8;
+        Ok(Id { bytes, len })
+    }
+}
+
+impl TryFrom<&str> for Id {
+    type Error = IdError;
+
+    fn try_from(id: &str) -> Result<Self, Self::Error> {
+        id.parse()
+    }
+}
+
+impl TryFrom<String> for Id {
+    type Error = IdError;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        id.parse()
+    }
+}
+
+impl TryFrom<&String> for Id {
+    type Error = IdError;
+
+    fn try_from(id: &String) -> Result<Self, Self::Error> {
+        id.parse()
+    }
+}
+
+impl AsRef<str> for Id {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for Id {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Id {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl std::fmt::Debug for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_tuple("Id").field(&self.as_str()).finish()
+    }
+}
+
+impl std::fmt::Display for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl Serialize for Id {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Cow::<str>::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for Id {
+    fn schema_name() -> Cow<'static, str> {
+        "BatchId".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "The caller's id for a prompt in a batch.",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
         })
     }
 }
 
-/// An individual `Request` in a batch. A prompt with a custom [`Id`]
-/// (UUID). The only way to create a [`Request`] is through the [`Client`].
+/// An [`Id`] the API would refuse the whole batch for.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum IdError {
+    /// Not 1 to 64 letters, digits, `-` and `_`.
+    #[error(
+        "invalid batch id `{id}`: it must be 1 to {} letters, digits, `-` or \
+         `_`",
+        Id::MAX_LEN
+    )]
+    Invalid {
+        /// What was given.
+        id: String,
+    },
+    /// Two prompts of one batch have it.
+    #[error("batch id `{id}` is not unique in its batch")]
+    Duplicate {
+        /// The repeated id.
+        id: String,
+    },
+}
+
+/// For an [`Id`] that needs no checking, where one that does could be given.
+impl From<std::convert::Infallible> for IdError {
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
+/// An individual `Request` in a batch. A prompt with a custom [`Id`]. The only
+/// way to create a [`Request`] is through the [`Client`].
 ///
 /// [`Client`]: crate::Client
 #[derive(Serialize)]
@@ -902,9 +1086,13 @@ impl<P> Ready<P> {
     /// Successful means only that the API answered: check
     /// [`disposition()`](response::Message::disposition) before using a
     /// message. A refused or clipped turn is here too, and so is one with a
-    /// stop reason this crate doesn't know ([`StopReason::Other`]).
+    /// stop reason this crate doesn't know ([`StopReason::Other`]) or with a
+    /// content block it doesn't ([`Message::has_unknown`]): the result is
+    /// paid for. To refuse the latter, use [`Message::deny_unknown`].
     ///
     /// [`StopReason::Other`]: response::StopReason::Other
+    /// [`Message::has_unknown`]: response::Message::has_unknown
+    /// [`Message::deny_unknown`]: response::Message::deny_unknown
     pub fn iter_ok(&self) -> impl Iterator<Item = (&P, &response::Message)> {
         self.results.iter().filter_map(|(id, result)| {
             if let BatchResult::Ok(msg) = result {
@@ -1441,7 +1629,8 @@ mod tests {
             prompts.try_get(id.to_string()),
             Ok(Some(&Prompt::default()))
         );
-        assert!(prompts.try_get("not a UUID").is_err());
+        assert_eq!(prompts.try_get("not_here"), Ok(None));
+        assert!(prompts.try_get("not an id").is_err());
     }
 
     #[test]
@@ -1511,6 +1700,103 @@ mod tests {
         assert_eq!(id, id2);
     }
 
+    #[test]
+    fn ids_are_what_the_api_takes() {
+        // The bounds and the characters its pattern names, 2026-12-23.
+        for id in ["a", "Order_4-2", &"x".repeat(64)] {
+            let parsed: Id = id.parse().unwrap();
+            assert_eq!(parsed.as_str(), id);
+            assert_eq!(parsed.to_string(), id);
+            assert_eq!(parsed.uuid(), None);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), id);
+        }
+        for id in ["", "has space", "dot.", "é", &"x".repeat(65)] {
+            let error = id.parse::<Id>().unwrap_err();
+            assert_eq!(error, IdError::Invalid { id: id.into() });
+            let json = serde_json::to_string(id).unwrap();
+            assert!(serde_json::from_str::<Id>(&json).is_err());
+        }
+        // Ordered as the strings are, one a prefix of another included.
+        let mut ids = ["b", "a_", "a", "B"].map(|s| s.parse::<Id>().unwrap());
+        ids.sort();
+        assert_eq!(ids.map(|id| id.to_string()), ["B", "a", "a_", "b"]);
+        // The generated ones are UUIDs, as before.
+        let uuid = Uuid::from_u128(7);
+        assert_eq!(Id::from(uuid).uuid(), Some(uuid));
+        assert_eq!(uuid.to_string().parse(), Ok(Id::from(uuid)));
+        assert!(Id::default().uuid().is_some());
+    }
+
+    /// Strings, not UUIDs: another spelling of one is another id.
+    #[test]
+    fn a_uuid_is_found_as_it_was_written() {
+        let uuid = Uuid::from_u128(0xabc);
+        let prompts = Prompts::tagged([(uuid, "one")]).unwrap();
+        assert_eq!(prompts.try_get(uuid.to_string()), Ok(Some(&"one")));
+        for other in
+            [uuid.to_string().to_uppercase(), uuid.simple().to_string()]
+        {
+            assert_eq!(prompts.try_get(&other), Ok(None));
+            let parsed: Uuid = other.parse().unwrap();
+            assert_eq!(prompts.get_id(parsed), Some(&"one"));
+        }
+        // Owned names, borrowed for the ids.
+        let names = ["a", "b"].map(String::from);
+        let prompts = Prompts::tagged(names.iter().map(|n| (n, n))).unwrap();
+        assert_eq!(prompts.len(), 2);
+    }
+
+    #[test]
+    fn a_repeated_id_is_refused() {
+        let twice = [("a", "one"), ("b", "two"), ("a", "three")];
+        assert_eq!(
+            Prompts::tagged(twice).unwrap_err(),
+            IdError::Duplicate { id: "a".into() }
+        );
+        // An id that needs no check is taken too.
+        let id = Id::default();
+        assert_eq!(Prompts::tagged([(id, "one")]).unwrap()[&id], "one");
+        let uuid = Uuid::new_v4();
+        let prompts = Prompts::tagged([(uuid, "one")]).unwrap();
+        assert_eq!(prompts.get_id(uuid), Some(&"one"));
+    }
+
+    /// A batch tagged with names rather than UUIDs, live (Haiku 4.5,
+    /// 2026-12-23).
+    #[test]
+    fn captured_custom_ids() {
+        let submitted: Meta = serde_json::from_str(include_str!(
+            "../test/data/batches/create_custom_id.response.json"
+        ))
+        .unwrap();
+        let results =
+            include_str!("../test/data/batches/results_custom_id.jsonl")
+                .lines()
+                .map(|line| {
+                    let line: serde_json::Value =
+                        serde_json::from_str(line).unwrap();
+                    let line: IdentifiedBatchResult =
+                        serde_json::from_value(line).unwrap();
+                    (line.id, line.result)
+                });
+        let prompts = Prompts::tagged([
+            ("my-first-request", "Say one."),
+            ("order_42", "Say two."),
+        ])
+        .unwrap();
+        let ready = Ready::new(Pending::new(prompts, submitted), results);
+        assert_eq!(ready.iter_missing().count(), 0);
+        let said = |id: &str| {
+            let result = ready.get_result(id.parse().unwrap()).unwrap();
+            match result {
+                BatchResult::Ok(message) => message.inner.content.to_string(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(said("my-first-request"), "One.");
+        assert_eq!(said("order_42"), "Two.");
+    }
+
     const PENDING_ID: &str = "msgbatch_013Zva2CMHLNnXjNJJKqJ2EF";
     const PENDING_RESULTS_URL: &str = "https://api.anthropic.com/v1/messages/batches/msgbatch_013Zva2CMHLNnXjNJJKqJ2EF/results";
     const PENDING_STATS: Stats = Stats {
@@ -1521,13 +1807,21 @@ mod tests {
         expired: 10,
     };
 
-    const ERROR_ID: Id = Id { uuid: Uuid::nil() };
-    const CANCELED_ID: Id = Id {
-        uuid: Uuid::from_u128(1),
-    };
-    const EXPIRED_ID: Id = Id {
-        uuid: Uuid::from_u128(2),
-    };
+    const fn const_id(id: &str) -> Id {
+        let mut bytes = [0; Id::MAX_LEN];
+        bytes
+            .split_at_mut(id.len())
+            .0
+            .copy_from_slice(id.as_bytes());
+        Id {
+            bytes,
+            len: id.len() as u8,
+        }
+    }
+
+    const ERROR_ID: Id = const_id("00000000-0000-0000-0000-000000000000");
+    const CANCELED_ID: Id = const_id("canceled");
+    const EXPIRED_ID: Id = const_id("expired");
 
     // Generate a Pending instance and an Id guaranteed to be in it.
     fn gen_pending() -> (Id, Pending<Prompt>) {
@@ -1689,6 +1983,7 @@ mod tests {
                 context_management: None,
                 input_transformations: None,
                 meta: Default::default(),
+                unknown_deltas: vec![],
             }),
         );
         results.insert(
@@ -1887,6 +2182,7 @@ mod tests {
             context_management: None,
             input_transformations: None,
             meta: Default::default(),
+            unknown_deltas: vec![],
         }));
         assert!(ok.is_ok());
 

@@ -16,6 +16,16 @@ use std::{borrow::Cow, cmp::Ordering};
 ///
 /// Two flags are equal, and ordered, by their [`name`](Self::name), so a
 /// [`Custom`](Self::Custom) spelling of a known flag is the same flag.
+///
+/// A name without a date is always the feature's current flag, so what it sends
+/// can change from one release of the crate to the next. An older flag that is
+/// still of use has its date in its name, such as
+/// [`FallbackCredit20260601`](Self::FallbackCredit20260601), and keeps it. To
+/// pin any other, give its id.
+///
+/// Flags the API no longer needs are not here. Two of them do harm:
+/// `files-api-2025-04-14` and `skills-2025-10-02` switch those endpoints back
+/// to their old response shapes, which this crate doesn't read.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Beta {
@@ -40,6 +50,25 @@ pub enum Beta {
     /// [`Prompt::fallbacks`]: crate::Prompt::fallbacks
     /// [`Block::Fallback`]: crate::prompt::message::Block::Fallback
     ServerSideFallback,
+    /// `server-side-fallback-2026-06-01`: the older
+    /// [`ServerSideFallback`](Self::ServerSideFallback), for Amazon Bedrock
+    /// and Google-managed models, which refuse the newer one. This name stays
+    /// with this flag; the undated one means the current revision.
+    ServerSideFallback20260601,
+    /// `fallback-credit-2026-07-01`: [`Prompt::fallback_credit_token`], on
+    /// the retry and, for a refusal to come with a token, on the request that
+    /// might be refused. (The server-side fallback flags do for both, but
+    /// take the bare token only and don't report the outcome.)
+    ///
+    /// [`Prompt::fallback_credit_token`]: crate::Prompt::fallback_credit_token
+    FallbackCredit,
+    /// `fallback-credit-2026-06-01`: the older
+    /// [`FallbackCredit`](Self::FallbackCredit), which takes no
+    /// [`RedemptionMode`] and doesn't report the outcome. This name stays with
+    /// this flag; the undated one means the current revision.
+    ///
+    /// [`RedemptionMode`]: crate::prompt::RedemptionMode
+    FallbackCredit20260601,
     /// `resumption-2026-10-08`: [`Prompt::resumption`] and
     /// [`Prompt::server_timeout_minutes`].
     ///
@@ -83,6 +112,19 @@ pub enum Beta {
     ///
     /// [`SystemMessage::clear_at`]: crate::prompt::SystemMessage::clear_at
     MidConversationSystemClearAt,
+    /// `inline-tools-2026-09-15`: tools offered, withdrawn or defined partway
+    /// through a conversation, with [`SystemMessage::add_tool`] and
+    /// [`SystemMessage::remove_tool`].
+    ///
+    /// [`SystemMessage::add_tool`]: crate::prompt::SystemMessage::add_tool
+    /// [`SystemMessage::remove_tool`]: crate::prompt::SystemMessage::remove_tool
+    InlineTools,
+    /// `mid-conversation-tool-changes-2026-07-01`: the part of
+    /// [`InlineTools`](Self::InlineTools) that names tools from
+    /// [`Prompt::tools`], for platforms without the rest.
+    ///
+    /// [`Prompt::tools`]: crate::Prompt::tools
+    MidConversationToolChanges,
     /// `task-budgets-2026-03-13`: a [`TaskBudget`] for a whole agentic loop.
     ///
     /// [`TaskBudget`]: crate::prompt::TaskBudget
@@ -101,6 +143,17 @@ pub enum Beta {
     ///
     /// [`ThinkingDisplay::Updates`]: crate::prompt::ThinkingDisplay::Updates
     ThinkingDisplayUpdates,
+    /// `thinking-token-count-2026-05-13`: [`Delta::estimated_tokens`], in a
+    /// stream.
+    ///
+    /// [`Delta::estimated_tokens`]: crate::stream::Delta::estimated_tokens
+    ThinkingTokenCount,
+    /// `output-300k-2026-03-24`: [`Prompt::max_tokens`] up to 300,000 rather
+    /// than 128,000, in a [batch] and on some models.
+    ///
+    /// [`Prompt::max_tokens`]: crate::Prompt#structfield.max_tokens
+    /// [batch]: <https://platform.claude.com/docs/en/build-with-claude/batch-processing#extended-output-beta>
+    Output300k,
     /// `message-threads-2026-08-12`: [message threads], for requests that set
     /// [`Prompt::thread`]. Send it on every request of a thread, with the
     /// same set of other flags.
@@ -157,16 +210,23 @@ impl Beta {
         Self::InterleavedThinking,
         Self::FastMode,
         Self::ServerSideFallback,
+        Self::ServerSideFallback20260601,
+        Self::FallbackCredit,
+        Self::FallbackCredit20260601,
         Self::Resumption,
         Self::ContextManagement,
         Self::CompactThreshold,
         Self::CompactOnDemand,
         Self::MidConversationOutputConfig,
         Self::MidConversationSystemClearAt,
+        Self::InlineTools,
+        Self::MidConversationToolChanges,
         Self::TaskBudgets,
         Self::ThinkingBindingControls,
         Self::ThinkingDisplayTitles,
         Self::ThinkingDisplayUpdates,
+        Self::ThinkingTokenCount,
+        Self::Output300k,
         Self::MessageThreads,
         Self::McpClient20251120,
         Self::McpClient20260915,
@@ -183,6 +243,11 @@ impl Beta {
             Self::InterleavedThinking => "interleaved-thinking-2025-05-14",
             Self::FastMode => "fast-mode-2026-02-01",
             Self::ServerSideFallback => "server-side-fallback-2026-07-01",
+            Self::ServerSideFallback20260601 => {
+                "server-side-fallback-2026-06-01"
+            }
+            Self::FallbackCredit => "fallback-credit-2026-07-01",
+            Self::FallbackCredit20260601 => "fallback-credit-2026-06-01",
             Self::Resumption => "resumption-2026-10-08",
             Self::ContextManagement => "context-management-2025-06-27",
             Self::CompactThreshold => "compact-2026-01-12",
@@ -193,6 +258,10 @@ impl Beta {
             Self::MidConversationSystemClearAt => {
                 "mid-conversation-system-clear-at-2026-08-21"
             }
+            Self::InlineTools => "inline-tools-2026-09-15",
+            Self::MidConversationToolChanges => {
+                "mid-conversation-tool-changes-2026-07-01"
+            }
             Self::TaskBudgets => "task-budgets-2026-03-13",
             Self::ThinkingBindingControls => {
                 "thinking-binding-controls-2026-08-01"
@@ -201,6 +270,8 @@ impl Beta {
             Self::ThinkingDisplayUpdates => {
                 "thinking-display-updates-2026-08-18"
             }
+            Self::ThinkingTokenCount => "thinking-token-count-2026-05-13",
+            Self::Output300k => "output-300k-2026-03-24",
             Self::MessageThreads => "message-threads-2026-08-12",
             Self::McpClient20251120 => "mcp-client-2025-11-20",
             Self::McpClient20260915 => "mcp-client-2026-09-15",

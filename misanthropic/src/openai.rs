@@ -6,6 +6,13 @@
 //! as the canonical representation for prompts, then serializing to either
 //! the Anthropic Messages API or OpenAI-compatible endpoints (like [Ollama]).
 //!
+//! # What is left out
+//!
+//! What the chat completions format has no place for is dropped: thinking,
+//! documents, search results, server tools and their results, and any block
+//! this crate doesn't know ([`Block::Other`]). [`Prompt::has_unknown`] says
+//! whether there is one.
+//!
 //! # Feature
 //!
 //! This module is gated behind the `openai` feature:
@@ -18,6 +25,8 @@
 //! [Ollama]: https://ollama.com/blog/openai-compatibility
 //! [`Prompt`]: crate::Prompt
 //! [`Message`]: crate::prompt::Message
+//! [`Block::Other`]: crate::prompt::message::Block::Other
+//! [`Prompt::has_unknown`]: crate::Prompt::has_unknown
 
 use serde::{Deserialize, Serialize};
 
@@ -464,7 +473,7 @@ impl From<&Prompt> for ChatCompletionRequest {
             tools,
             tool_choice,
             temperature: prompt.temperature,
-            max_tokens: Some(prompt.max_tokens.get()),
+            max_tokens: Some(prompt.max_tokens),
             top_p: prompt.top_p,
             stop: prompt
                 .stop_sequences
@@ -616,7 +625,7 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
             }
             // Thought, Document, SearchResult, ContainerUpload and
             // server-tool blocks have no OpenAI chat-completions equivalent
-            // in this shim — skip them.
+            // in this shim — skip them. Nor has a block nobody here knows.
             Block::Thought { .. }
             | Block::RedactedThought { .. }
             | Block::Compaction { content: None, .. }
@@ -636,7 +645,12 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
             | Block::McpToolResult { .. }
             | Block::McpToolListing { .. }
             | Block::AdvisorToolResult { .. }
-            | Block::BrowserState { .. } => {}
+            | Block::BrowserState { .. }
+            // Its tools are the request's, the same for the whole
+            // conversation.
+            | Block::ToolAddition { .. }
+            | Block::ToolRemoval { .. }
+            | Block::Other(_) => {}
         }
     }
 
@@ -758,7 +772,6 @@ fn role_to_chat_role(role: Role) -> ChatRole {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
 
     use super::*;
 
@@ -815,7 +828,7 @@ mod tests {
         let prompt = Prompt {
             model: "claude-sonnet-4-20250514".into(),
             messages: vec![Message::new(Role::User, Content::text("Hello"))],
-            max_tokens: NonZeroU32::new(1024).unwrap(),
+            max_tokens: 1024,
             system: Some(Content::text("You are helpful.")),
             ..Default::default()
         };
@@ -875,7 +888,7 @@ mod tests {
         let prompt = Prompt {
             model: "test".into(),
             messages: vec![],
-            max_tokens: NonZeroU32::new(100).unwrap(),
+            max_tokens: 100,
             tool_choice: Some(tool::Choice::any()),
             ..Default::default()
         };

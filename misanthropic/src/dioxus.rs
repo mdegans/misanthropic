@@ -33,6 +33,9 @@ pub struct Options {
     pub image: opts::Image,
     /// Speech (visible text) options.
     pub speech: opts::Speech,
+    /// Options for a block this crate doesn't know ([`Block::Other`]).
+    #[serde(default)]
+    pub unknown: opts::Unknown,
 }
 
 impl Default for Options {
@@ -51,6 +54,7 @@ impl Default for Options {
             speech: opts::Speech::Show {
                 class: Cow::Borrowed("speech show"),
             },
+            unknown: opts::Unknown::Hidden,
         }
     }
 }
@@ -200,6 +204,19 @@ pub mod opts {
         },
         /// Show images.
         Show {
+            /// Classes to add.
+            class: Cow<'static, str>,
+        },
+    }
+
+    /// Unknown block options.
+    #[derive(Clone, Default, Serialize, Deserialize)]
+    pub enum Unknown {
+        /// Hide unknown blocks.
+        #[default]
+        Hidden,
+        /// The block's `type`, but not its content.
+        Placeholder {
             /// Classes to add.
             class: Cow<'static, str>,
         },
@@ -712,11 +729,24 @@ impl IntoElement for &Block {
                 }
             }
             // A `tool_reference` is tool-search plumbing, not user content,
-            // and a `browser_state` only appears inside a tool result.
+            // and a `browser_state` only appears inside a tool result. Nor is a
+            // change of tools, which is between app and model.
             Block::ToolReference { .. }
             | Block::Fallback { .. }
             | Block::McpToolListing { .. }
-            | Block::BrowserState { .. } => rsx!(),
+            | Block::BrowserState { .. }
+            | Block::ToolAddition { .. }
+            | Block::ToolRemoval { .. } => rsx!(),
+            // What it says is never shown, only that it is there.
+            Block::Other(block) => match &opts.unknown {
+                opts::Unknown::Hidden => rsx!(),
+                opts::Unknown::Placeholder { class } => {
+                    rsx!(div {
+                        class: class.as_ref(),
+                        {format!("[Unknown block ({})]", block.kind())}
+                    })
+                }
+            },
         }
     }
 }
@@ -907,6 +937,9 @@ mod tests {
             speech: opts::Speech::Show {
                 class: class("speech"),
             },
+            unknown: opts::Unknown::Placeholder {
+                class: class("unknown"),
+            },
         };
         let html = render(&opts);
 
@@ -944,6 +977,9 @@ mod tests {
             speech: opts::Speech::Placeholder {
                 class: class("speech-ph"),
             },
+            unknown: opts::Unknown::Placeholder {
+                class: class("unknown"),
+            },
         };
         let html = render(&opts);
 
@@ -976,6 +1012,7 @@ mod tests {
             tool_result: opts::ToolResult::Hidden,
             image: opts::Image::Hidden,
             speech: opts::Speech::Hidden,
+            unknown: opts::Unknown::Hidden,
         };
         let html = render(&opts);
 

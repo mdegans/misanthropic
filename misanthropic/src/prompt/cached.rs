@@ -131,11 +131,7 @@
 //! [`cache`]: CachedPrompt::cache
 //! [`cache_windowed`]: CachedPrompt::cache_windowed
 
-use std::{
-    borrow::Cow,
-    num::{NonZeroU16, NonZeroU32},
-    ops::Deref,
-};
+use std::{borrow::Cow, num::NonZeroU16, ops::Deref};
 
 use serde::{Deserialize, Serialize};
 
@@ -409,8 +405,9 @@ impl CachedPrompt {
         self.inner.cache_windowed_with(n, cache_control)
     }
 
-    /// Set `max_tokens`.  Not part of the cache key.
-    pub fn set_max_tokens(&mut self, max_tokens: NonZeroU32) {
+    /// Set `max_tokens`.  Not part of the cache key. To only write the cache,
+    /// send [`Prompt::prewarm`], which leaves this as it is.
+    pub fn set_max_tokens(&mut self, max_tokens: u32) {
         self.inner.max_tokens = max_tokens;
     }
 
@@ -734,8 +731,8 @@ mod tests {
         let prompt = Prompt::default();
         let mut cached = CachedPrompt::from(prompt);
 
-        cached.set_max_tokens(NonZeroU32::new(512).unwrap());
-        assert_eq!(cached.max_tokens, NonZeroU32::new(512).unwrap());
+        cached.set_max_tokens(512);
+        assert_eq!(cached.max_tokens, 512);
     }
 
     #[test]
@@ -780,13 +777,13 @@ mod tests {
     #[test]
     fn deref_provides_read_access() {
         let prompt = Prompt {
-            max_tokens: NonZeroU32::new(1024).unwrap(),
+            max_tokens: 1024,
             ..Default::default()
         };
         let cached = CachedPrompt::from(prompt);
 
         // Can read via Deref
-        assert_eq!(cached.max_tokens, NonZeroU32::new(1024).unwrap());
+        assert_eq!(cached.max_tokens, 1024);
         assert!(cached.tool_choice.is_none());
         assert!(cached.tools.is_none());
     }

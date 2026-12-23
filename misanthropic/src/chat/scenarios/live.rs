@@ -57,9 +57,7 @@ async fn run(name: &str) {
 
     let client = client(&url);
     // Room for a local model's thinking; a row may still tighten it.
-    let base = Prompt::default()
-        .model(model)
-        .max_tokens(std::num::NonZeroU32::new(16_384).unwrap());
+    let base = Prompt::default().model(model).max_tokens(16_384);
     let run = drive(&row, Checked::new(client), base).await;
 
     assert_anthropic_shaped(&run);

@@ -9,14 +9,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 use serde::{Deserialize, Serialize};
 
 use super::{MethodDef, ServerMethodDef};
-use crate::{key::Token, prompt::message::CacheControl};
-
-#[cfg(any(
-    all(feature = "client", feature = "log"),
-    feature = "markdown",
-    test
-))]
-const REDACTED: &str = "[REDACTED]";
+use crate::{key::Token, prompt::message::CacheControl, utils::REDACTED};
 
 /// A remote MCP server for the API to connect to (the [MCP connector]), added
 /// with [`Prompt::add_mcp_server`]. The API requires exactly one
@@ -54,8 +47,8 @@ const REDACTED: &str = "[REDACTED]";
 /// The [`authorization_token`](Self::authorization_token) is redacted in
 /// [`Debug`], in the client's logs and in a rendered [`Prompt`] (Markdown and
 /// HTML), along with everything in the [`url`](Self::url) after the host,
-/// where some servers want a secret too. But it is a field of the request body, and serde can't tell a request from
-/// a file, so **a serialized [`Prompt`] holds the token in the clear**. Call
+/// where some servers want a secret too. But it is a field of the request
+/// body, and serde can't tell a request from a file, so **a serialized [`Prompt`] holds the token in the clear**. Call
 /// [`Prompt::forget_mcp_tokens`] on a prompt you save, and set the token again
 /// once it is loaded (it has likely expired by then anyway).
 ///
@@ -131,53 +124,13 @@ impl std::fmt::Debug for McpServer {
 
 /// `url` with only its scheme, host and port left: servers take secrets in the
 /// user info, the query and even the path.
-fn redact_url(url: &str) -> String {
+pub(crate) fn redact_url(url: &str) -> String {
     match url::Url::parse(url) {
         // An opaque origin (that of no web URL) would read `null`.
         Ok(url) if url.origin().is_tuple() => {
-            format!("{}/[REDACTED]", url.origin().ascii_serialization())
+            format!("{}/{REDACTED}", url.origin().ascii_serialization())
         }
-        _ => "[REDACTED]".into(),
-    }
-}
-
-/// Redact each [`McpServer`] in a request `body`, wherever its `mcp_servers`
-/// is (a batch nests them), as [`McpServer`]'s `Debug` does. For logging and
-/// rendering.
-#[cfg(any(
-    all(feature = "client", feature = "log"),
-    feature = "markdown",
-    test
-))]
-pub(crate) fn redact(body: &mut serde_json::Value) {
-    use serde_json::Value;
-
-    match body {
-        Value::Object(map) => {
-            for (key, value) in map {
-                match value {
-                    Value::Array(servers) if key == "mcp_servers" => servers
-                        .iter_mut()
-                        .filter_map(Value::as_object_mut)
-                        .for_each(|server| {
-                            if let Some(url) = server.get_mut("url") {
-                                *url = redact_url(
-                                    url.as_str().unwrap_or_default(),
-                                )
-                                .into();
-                            }
-                            if let Some(token) =
-                                server.get_mut("authorization_token")
-                            {
-                                *token = REDACTED.into();
-                            }
-                        }),
-                    value => redact(value),
-                }
-            }
-        }
-        Value::Array(values) => values.iter_mut().for_each(redact),
-        _ => {}
+        _ => REDACTED.into(),
     }
 }
 
@@ -474,7 +427,11 @@ impl McpToolListing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Prompt, prompt::message::Block, utils::roundtrip};
+    use crate::{
+        Prompt,
+        prompt::message::Block,
+        utils::{redact, roundtrip},
+    };
 
     const TOKEN: &str = "not-a-real-token";
 
@@ -534,7 +491,7 @@ mod tests {
         let body = serde_json::to_value(&prompt).unwrap();
         assert!(body.to_string().contains(TOKEN), "sent in the clear");
 
-        let mut batch = serde_json::Value::Object(
+        let batch = serde_json::Value::Object(
             [(
                 "requests".to_string(),
                 vec![body.clone(), body.clone()].into(),
@@ -542,13 +499,12 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        redact(&mut batch);
-        assert_no_secrets(&batch.to_string());
+        for json in [batch.to_string(), format!("{batch:#}")] {
+            assert_no_secrets(&redact(&json));
+        }
 
-        let mut plain = serde_json::to_value(Prompt::user("Hi.")).unwrap();
-        let before = plain.clone();
-        redact(&mut plain);
-        assert_eq!(plain, before);
+        let plain = serde_json::to_string(&Prompt::user("Hi.")).unwrap();
+        assert_eq!(redact(&plain), plain);
     }
 
     #[test]

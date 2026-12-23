@@ -643,6 +643,7 @@ async fn count_tokens_strips_generation_fields() {
         .temperature(0.5)
         .container("container_1")
         .diagnostics("msg_1")
+        .fallback_credit_token("token")
         .stream();
     assert_eq!(client.count_tokens(&prompt).await.unwrap(), 42);
 
@@ -655,6 +656,7 @@ async fn count_tokens_strips_generation_fields() {
         "stream",
         "container",
         "diagnostics",
+        "fallback_credit_token",
     ] {
         assert!(!body.contains_key(field), "{field} reached count_tokens");
     }
@@ -1037,10 +1039,28 @@ async fn batch_endpoints_map_errors() {
         client.batch_results(BATCH_B).await.unwrap_err(),
         Error::Anthropic(AnthropicError::NotFound { .. })
     ));
-    assert!(matches!(
-        client.batch_results(BATCH_B).await.unwrap_err(),
-        Error::Parse(_)
-    ));
+    // A batch another tool submitted, under ids of its own.
+    let results = client.batch_results(BATCH_B).await.unwrap();
+    let id: Id = "my-id".parse().unwrap();
+    assert!(matches!(results[&id], BatchResult::Expired));
+}
+
+/// An id the API would refuse the whole batch for is refused here.
+#[tokio::test]
+async fn a_batch_with_a_bad_id_is_not_sent() {
+    let (server, client) = setup().await;
+    for ids in [["a", "has space"], ["a", "a"]] {
+        let tagged = client.tagged_batch(ids.map(|id| (id, prompt())));
+        let Err(error) = tagged.await else {
+            panic!("{ids:?} was sent");
+        };
+        assert!(matches!(error, Error::BatchId(_)), "{error}");
+    }
+    // A prompt's id is never part of a URL; the batch's own is, and has other
+    // rules: `..` would name another endpoint, a space is only escaped.
+    let error = client.batch_results("..").await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 /// A batch picked up from its saved prompts and id polls like the original,
@@ -2005,6 +2025,7 @@ async fn a_redirect_never_takes_the_key_to_another_host() {
             assert!(matches!(error, Error::HTTP(_)), "{error:?}");
             let message = error.to_string();
             assert!(message.contains("which is not followed"), "{message}");
+            assert!(!error.is_retryable());
             assert!(message.contains(&elsewhere.uri()), "{message}");
         }
     }

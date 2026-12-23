@@ -7,6 +7,11 @@ use derive_more::derive::IsVariant;
 mod diagnostics;
 pub use diagnostics::{CacheMissReason, Diagnostics, KnownCacheMissReason};
 
+mod fallback_credit;
+pub use fallback_credit::{
+    CreditRefusal, FallbackCreditStatus, FallbackCreditUsage,
+};
+
 mod incomplete;
 pub use incomplete::IncompleteBlock;
 
@@ -23,6 +28,9 @@ pub use count::{CountedContext, TokenCount};
 
 pub(crate) mod meta;
 pub use meta::{Meta, RateLimit, RateLimits};
+
+pub(crate) mod unknown;
+pub use unknown::{Unknown, UnknownBlock, UnknownError};
 
 pub(crate) mod message;
 pub use message::{
@@ -182,6 +190,7 @@ mod tests {
                 context_management: None,
                 input_transformations: None,
                 meta: Default::default(),
+                unknown_deltas: vec![],
             },
         }
     }
@@ -383,6 +392,7 @@ mod tests {
                 web_search_requests: 1,
                 web_fetch_requests: 100,
                 tool_search_requests: Some(10),
+                code_execution_requests: None,
             }),
             ..Default::default()
         });
@@ -396,6 +406,7 @@ mod tests {
                 web_search_requests: 2,
                 web_fetch_requests: 200,
                 tool_search_requests: Some(20),
+                code_execution_requests: None,
             }),
             ..Default::default()
         });
@@ -412,6 +423,7 @@ mod tests {
                 web_search_requests: 3,
                 web_fetch_requests: 300,
                 tool_search_requests: Some(30),
+                code_execution_requests: None,
             })
         );
     }
