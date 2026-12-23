@@ -1,13 +1,24 @@
-//! Citation types returned in response [`Text`] blocks when documents
-//! have `citations.enabled = true`.
+//! [`Citation`]s, returned in response [`Text`] blocks when a [`Document`] or
+//! [`SearchResult`] has [citations] enabled.
 //!
 //! [`Text`]: super::message::Block::Text
+//! [`Document`]: super::message::Block::Document
+//! [`SearchResult`]: super::message::Block::SearchResult
+//! [citations]: <https://platform.claude.com/docs/en/build-with-claude/citations>
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use serde::{Deserialize, Serialize};
 
-/// A citation referencing a location in a source document.
+use crate::FileId;
+
+/// A [citation] referencing a location in a source document, a
+/// [`SearchResult`] or a web page.
+///
+/// [citation]: <https://platform.claude.com/docs/en/build-with-claude/citations>
+/// [`SearchResult`]: super::message::SearchResult
+///
+/// Each modeled variant has a constructor, for mocks and providers.
 #[derive(Clone, Debug, Serialize, Deserialize, Hash, PartialEq)]
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -15,6 +26,7 @@ use serde::{Deserialize, Serialize};
 pub enum Citation {
     /// Citation from a plain text document (character offsets, 0-indexed,
     /// exclusive end).
+    #[non_exhaustive]
     CharLocation {
         /// The exact text being cited.
         cited_text: Cow<'static, str>,
@@ -26,6 +38,10 @@ pub enum Citation {
         /// breaks multi-turn conversations that echo a prior cited response.
         #[serde(default)]
         document_title: Option<Cow<'static, str>>,
+        /// The cited file, when the document came from the
+        /// [Files API](crate::files). The API omits it otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_id: Option<FileId>,
         /// Start character index (0-indexed, inclusive).
         start_char_index: u64,
         /// End character index (0-indexed, exclusive).
@@ -33,6 +49,7 @@ pub enum Citation {
     },
     /// Citation from a PDF document (page numbers, 1-indexed,
     /// exclusive end).
+    #[non_exhaustive]
     PageLocation {
         /// The exact text being cited.
         cited_text: Cow<'static, str>,
@@ -44,6 +61,10 @@ pub enum Citation {
         /// breaks multi-turn conversations that echo a prior cited response.
         #[serde(default)]
         document_title: Option<Cow<'static, str>>,
+        /// The cited file, when the document came from the
+        /// [Files API](crate::files). The API omits it otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_id: Option<FileId>,
         /// Start page number (1-indexed, inclusive).
         start_page_number: u64,
         /// End page number (1-indexed, exclusive).
@@ -51,6 +72,7 @@ pub enum Citation {
     },
     /// Citation from a custom content document (block indices,
     /// 0-indexed, exclusive end).
+    #[non_exhaustive]
     ContentBlockLocation {
         /// The exact text being cited.
         cited_text: Cow<'static, str>,
@@ -62,25 +84,174 @@ pub enum Citation {
         /// breaks multi-turn conversations that echo a prior cited response.
         #[serde(default)]
         document_title: Option<Cow<'static, str>>,
+        /// The cited file, when the document came from the
+        /// [Files API](crate::files). The API omits it otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_id: Option<FileId>,
         /// Start block index (0-indexed, inclusive).
         start_block_index: u64,
         /// End block index (0-indexed, exclusive).
         end_block_index: u64,
     },
     /// Citation from a web search result.
+    #[non_exhaustive]
     WebSearchResultLocation {
         /// The exact text being cited.
         cited_text: Cow<'static, str>,
-        /// Title of the search result.
-        title: Cow<'static, str>,
+        /// Title of the page, if it has one. Always serialized: the API
+        /// requires the field (`string | null`) when a citation is sent back.
+        #[serde(default)]
+        title: Option<Cow<'static, str>>,
         /// URL of the search result.
         url: Cow<'static, str>,
         /// Encrypted index for the search result.
         encrypted_index: Cow<'static, str>,
     },
+    /// Citation from a [`SearchResult`] the caller provided (block indices,
+    /// 0-indexed, exclusive end).
+    ///
+    /// [`SearchResult`]: super::message::SearchResult
+    #[non_exhaustive]
+    SearchResultLocation {
+        /// The full text of the cited blocks, joined.
+        cited_text: Cow<'static, str>,
+        /// The [`source`](super::message::SearchResult::source) cited.
+        source: Cow<'static, str>,
+        /// The [`title`](super::message::SearchResult::title) cited. Always
+        /// serialized, as the API requires the field (`string | null`).
+        #[serde(default)]
+        title: Option<Cow<'static, str>>,
+        /// 0-indexed position among all the search results in the request,
+        /// counted apart from documents.
+        search_result_index: u64,
+        /// Start block index (0-indexed, inclusive).
+        start_block_index: u64,
+        /// End block index (0-indexed, exclusive).
+        end_block_index: u64,
+    },
+    /// A citation not yet modeled, preserved verbatim so it round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
 }
 
-impl Citation {}
+impl Citation {
+    /// A [`CharLocation`](Self::CharLocation): `chars` of a plain text
+    /// document.
+    pub fn char_location(
+        cited_text: impl Into<Cow<'static, str>>,
+        document_index: u64,
+        document_title: Option<Cow<'static, str>>,
+        file_id: Option<FileId>,
+        chars: Range<u64>,
+    ) -> Self {
+        Self::CharLocation {
+            cited_text: cited_text.into(),
+            document_index,
+            document_title,
+            file_id,
+            start_char_index: chars.start,
+            end_char_index: chars.end,
+        }
+    }
+
+    /// A [`PageLocation`](Self::PageLocation): `pages` of a PDF, counted
+    /// from 1.
+    pub fn page_location(
+        cited_text: impl Into<Cow<'static, str>>,
+        document_index: u64,
+        document_title: Option<Cow<'static, str>>,
+        file_id: Option<FileId>,
+        pages: Range<u64>,
+    ) -> Self {
+        Self::PageLocation {
+            cited_text: cited_text.into(),
+            document_index,
+            document_title,
+            file_id,
+            start_page_number: pages.start,
+            end_page_number: pages.end,
+        }
+    }
+
+    /// A [`ContentBlockLocation`](Self::ContentBlockLocation): `blocks` of a
+    /// custom content document.
+    pub fn content_block_location(
+        cited_text: impl Into<Cow<'static, str>>,
+        document_index: u64,
+        document_title: Option<Cow<'static, str>>,
+        file_id: Option<FileId>,
+        blocks: Range<u64>,
+    ) -> Self {
+        Self::ContentBlockLocation {
+            cited_text: cited_text.into(),
+            document_index,
+            document_title,
+            file_id,
+            start_block_index: blocks.start,
+            end_block_index: blocks.end,
+        }
+    }
+
+    /// A [`WebSearchResultLocation`](Self::WebSearchResultLocation). A
+    /// made-up `encrypted_index` does for a test, but the API refuses it.
+    pub fn web_search_result_location(
+        cited_text: impl Into<Cow<'static, str>>,
+        title: Option<Cow<'static, str>>,
+        url: impl Into<Cow<'static, str>>,
+        encrypted_index: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::WebSearchResultLocation {
+            cited_text: cited_text.into(),
+            title,
+            url: url.into(),
+            encrypted_index: encrypted_index.into(),
+        }
+    }
+
+    /// A [`SearchResultLocation`](Self::SearchResultLocation): `blocks` of
+    /// one of your own search results.
+    pub fn search_result_location(
+        cited_text: impl Into<Cow<'static, str>>,
+        source: impl Into<Cow<'static, str>>,
+        title: Option<Cow<'static, str>>,
+        search_result_index: u64,
+        blocks: Range<u64>,
+    ) -> Self {
+        Self::SearchResultLocation {
+            cited_text: cited_text.into(),
+            source: source.into(),
+            title,
+            search_result_index,
+            start_block_index: blocks.start,
+            end_block_index: blocks.end,
+        }
+    }
+
+    /// The text being cited. An [unmodeled](Self::Other) citation is read
+    /// from its raw `cited_text`, if it has one.
+    pub fn cited_text(&self) -> Option<&str> {
+        match self {
+            Self::CharLocation { cited_text, .. }
+            | Self::PageLocation { cited_text, .. }
+            | Self::ContentBlockLocation { cited_text, .. }
+            | Self::WebSearchResultLocation { cited_text, .. }
+            | Self::SearchResultLocation { cited_text, .. } => Some(cited_text),
+            Self::Other(value) => value.get("cited_text")?.as_str(),
+        }
+    }
+
+    /// The cited [file](crate::files), when the document came from one.
+    pub fn file_id(&self) -> Option<&FileId> {
+        match self {
+            Self::CharLocation { file_id, .. }
+            | Self::PageLocation { file_id, .. }
+            | Self::ContentBlockLocation { file_id, .. } => file_id.as_ref(),
+            Self::WebSearchResultLocation { .. }
+            | Self::SearchResultLocation { .. }
+            | Self::Other(_) => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -189,6 +360,7 @@ mod tests {
             cited_text: "hello".into(),
             document_index: 0,
             document_title: Some("doc".into()),
+            file_id: None,
             start_char_index: 0,
             end_char_index: 5,
         };
@@ -205,6 +377,7 @@ mod tests {
             cited_text: "text".into(),
             document_index: 0,
             document_title: None,
+            file_id: None,
             start_char_index: 0,
             end_char_index: 4,
         };
@@ -221,6 +394,123 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// The citations of a message, in order.
+    fn citations(message: &crate::response::Message) -> Vec<Citation> {
+        message
+            .inner
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::prompt::message::Block::Text { citations, .. } => {
+                    citations.clone()
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Captured live 2026-12-23 (Haiku 4.5): a document from the Files API
+    /// is cited with its `file_id`, which an inline document's citations
+    /// leave out altogether.
+    #[test]
+    fn a_file_is_cited_with_its_id() {
+        let text = citations(&crate::utils::roundtrip(include_str!(
+            "../../test/data/files/document.response.json"
+        )));
+        assert!(matches!(text[..], [Citation::CharLocation { .. }]));
+        assert_eq!(
+            text[0].file_id(),
+            Some(&"file_01MFPKZ7xm9g7JUdzV7HuHQH".into())
+        );
+        let streamed = crate::stream::tests::assembled_sse(include_str!(
+            "../../test/data/files/document.sse.stream.txt"
+        ));
+        assert_eq!(citations(&streamed), text);
+
+        let pdf = citations(&crate::utils::roundtrip(include_str!(
+            "../../test/data/citations/pdf_file.response.json"
+        )));
+        assert!(matches!(pdf[..], [Citation::PageLocation { .. }]));
+        assert!(pdf[0].file_id().is_some());
+
+        // An image in custom content isn't cited, but counts as a block.
+        let inline = citations(&crate::utils::roundtrip(include_str!(
+            "../../test/data/citations/content_with_image.response.json"
+        )));
+        assert!(matches!(
+            inline[..],
+            [
+                Citation::ContentBlockLocation {
+                    start_block_index: 0,
+                    ..
+                },
+                Citation::ContentBlockLocation {
+                    start_block_index: 2,
+                    ..
+                },
+            ]
+        ));
+        for citation in &inline {
+            assert_eq!(citation.file_id(), None);
+            let wire = serde_json::to_value(citation).unwrap();
+            assert!(wire.get("file_id").is_none());
+        }
+    }
+
+    /// Captured live 2026-12-23 (Haiku 4.5).
+    #[test]
+    fn a_search_result_is_cited_by_source() {
+        let cited = citations(&crate::utils::roundtrip(include_str!(
+            "../../test/data/citations/search_result.response.json"
+        )));
+        assert_eq!(
+            cited,
+            [Citation::SearchResultLocation {
+                cited_text: "The ground on planet Zorblax is orange.".into(),
+                source: "kb://zorblax".into(),
+                title: Some("Zorblax facts".into()),
+                search_result_index: 0,
+                start_block_index: 1,
+                end_block_index: 2,
+            }]
+        );
+        let streamed = crate::stream::tests::assembled_sse(include_str!(
+            "../../test/data/citations/search_result.sse.stream.txt"
+        ));
+        assert_eq!(citations(&streamed), cited);
+    }
+
+    /// Every event of the captured streams round-trips exactly.
+    #[test]
+    fn captured_streams_round_trip() {
+        for sse in [
+            include_str!("../../test/data/files/document.sse.stream.txt"),
+            include_str!("../../test/data/files/image.sse.stream.txt"),
+            include_str!(
+                "../../test/data/files/container_upload.sse.stream.txt"
+            ),
+            include_str!(
+                "../../test/data/citations/search_result.sse.stream.txt"
+            ),
+        ] {
+            let jsonl = crate::stream::tests::sse_jsonl(sse);
+            crate::utils::roundtrip_sse(&jsonl).assert_round_trips();
+        }
+    }
+
+    /// A citation type the crate doesn't know neither fails the response
+    /// nor loses anything on the way back.
+    #[test]
+    fn an_unmodeled_citation_round_trips() {
+        let citation: Citation = crate::utils::roundtrip(
+            r#"{"type":"future_location","cited_text":"Hm.","at":[1,2]}"#,
+        );
+        assert!(matches!(citation, Citation::Other(_)));
+        assert_eq!(citation.cited_text(), Some("Hm."));
+        assert_eq!(citation.file_id(), None);
     }
 
     /// End-to-end citations check against the live API.

@@ -1,0 +1,17 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 2000,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Use web_search once, from code, to look up the capital of Portugal. Print the first result's title. Then answer in one sentence."
+    }
+  ],
+  "tools": [
+    {
+      "type": "web_search_20260318",
+      "name": "web_search",
+      "max_uses": 1
+    }
+  ]
+}

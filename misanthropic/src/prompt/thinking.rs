@@ -43,8 +43,22 @@ pub enum Thinking {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display: Option<Display>,
     },
-    /// Extended thinking explicitly disabled.
+    /// Extended thinking explicitly disabled. Models that always think
+    /// reject it, and Sonnet 5.5 takes [`BetweenTools`](Self::BetweenTools)
+    /// instead: see [turning off thinking].
+    ///
+    /// [turning off thinking]: <https://platform.claude.com/docs/en/build-with-claude/thinking/turn-off>
     Disabled,
+    /// No thinking up front; the short [progress updates] written between
+    /// tool calls still arrive as thinking blocks. Only for Sonnet 5.5, in
+    /// place of [`Disabled`](Self::Disabled), at [`Effort::High`] or below;
+    /// [`ThinkingSupport::types`] says whether a model takes it.
+    ///
+    /// [progress updates]: <https://platform.claude.com/docs/en/build-with-claude/thinking/progress-updates>
+    /// [`Effort::High`]: crate::prompt::Effort::High
+    /// [`ThinkingSupport::types`]: crate::model::ThinkingSupport::types
+    #[serde(rename = "between_tools")]
+    BetweenTools,
 }
 
 impl Thinking {
@@ -115,6 +129,16 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<Thinking>(json).unwrap(),
             Thinking::Disabled
+        );
+    }
+
+    #[test]
+    fn between_tools_round_trip() {
+        let json = serde_json::to_value(Thinking::BetweenTools).unwrap();
+        assert_eq!(json, serde_json::json!({"type": "between_tools"}));
+        assert_eq!(
+            serde_json::from_value::<Thinking>(json).unwrap(),
+            Thinking::BetweenTools
         );
     }
 

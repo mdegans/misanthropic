@@ -36,6 +36,7 @@
 //! | [`set_top_p`] | Not part of the cache key |
 //! | [`set_stop_sequences`] | Not part of the cache key |
 //! | [`set_metadata`] | Not part of the cache key |
+//! | [`set_diagnostics`] | Not part of the cache key |
 //! | [`set_auto_cache`] | Server-side trailing breakpoint — adds, never mutates |
 //!
 //! [`push_message`]: CachedPrompt::push_message
@@ -46,6 +47,7 @@
 //! [`set_top_p`]: CachedPrompt::set_top_p
 //! [`set_stop_sequences`]: CachedPrompt::set_stop_sequences
 //! [`set_metadata`]: CachedPrompt::set_metadata
+//! [`set_diagnostics`]: CachedPrompt::set_diagnostics
 //! [`set_auto_cache`]: CachedPrompt::set_auto_cache
 //!
 //! # Cache-breaking fields (immutable after construction)
@@ -57,6 +59,7 @@
 //! | `tool_choice` | Messages cache |
 //! | `thinking` | Messages cache |
 //! | `model` | Everything (different model = different cache) |
+//! | `speed` | Everything (as for `model`) |
 //!
 //! # Breakpoint budget
 //!
@@ -99,7 +102,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::message::CacheControl;
-use super::{CacheError, Message, Prompt, TurnOrderError};
+use super::{CacheError, Diagnostics, Message, Prompt, TurnOrderError};
 
 /// A [`Prompt`] with an immutable cache prefix.
 ///
@@ -402,6 +405,12 @@ impl CachedPrompt {
         metadata: serde_json::Map<String, serde_json::Value>,
     ) {
         self.inner.metadata = metadata;
+    }
+
+    /// Ask why the cache missed, compared to the `previous` request: see
+    /// [`Prompt::diagnostics`]. Not part of the cache key.
+    pub fn set_diagnostics(&mut self, previous: impl Into<Diagnostics>) {
+        self.inner.diagnostics = Some(previous.into());
     }
 
     /// Enable [automatic prompt caching]: the API places a breakpoint on the

@@ -49,6 +49,14 @@ pub trait ToolArgs:
     /// [`Prompt::defer_tools`]: crate::Prompt::defer_tools
     const DEFER_LOADING: bool = false;
 
+    /// The generated [`CustomMethodDef`]'s
+    /// [`eager_input_streaming`](CustomMethodDef::eager_input_streaming):
+    /// with `Some(true)`, a streamed call's input arrives as it is
+    /// generated. Defaults to `None`, which leaves the choice to the API. Set
+    /// it with `#[tool(eager_input_streaming)]` on a `#[derive(ToolArgs)]`
+    /// type or `#[method(eager_input_streaming)]`; `= false` sends `false`.
+    const EAGER_INPUT_STREAMING: Option<bool> = None;
+
     /// Contexts this method may be invoked from — the generated
     /// [`CustomMethodDef`]'s [`allowed_callers`](CustomMethodDef::allowed_callers). Empty
     /// (the default) omits the field, i.e. the API's `["direct"]`. Set it on a
@@ -124,6 +132,7 @@ pub trait ToolArgs:
                 panic!("tool method `{}`: {err}", Self::NAME)
             });
         def.defer_loading = Self::DEFER_LOADING.then_some(true);
+        def.eager_input_streaming = Self::EAGER_INPUT_STREAMING;
         def.strict = Self::STRICT.then_some(true);
         def.allowed_callers = (!Self::ALLOWED_CALLERS.is_empty())
             .then(|| Self::ALLOWED_CALLERS.to_vec());

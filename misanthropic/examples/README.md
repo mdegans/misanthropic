@@ -36,8 +36,9 @@ the `Chat` loop's tracing: `RUST_LOG=debug just run-example bash_background`.
 | `web_fetch` | The `web_fetch` server tool, paired with `web_search`. | `client` |
 | `code_execution` | The `code_execution` server tool — bash + file editing in a sandbox container. | `client` |
 | `programmatic_tool_calling` | The `code_execution` tool calling a custom `.programmatic()` tool from inside the container (PTC). | `client` |
+| `files` | **The Files API** — upload a file, ask about it with citations, delete it. | `client` |
 | `neologism` | A non-streaming `Client::message` call with a custom system prompt. | `client` |
-| `batch_haiku` | **The Batch API** — submit many prompts at half price via `Client::tagged_batch`, poll with `Client::batch_poll`, match results back by id. | `batch` |
+| `batch_haiku` | **The Batch API** — submit many prompts at half price via `Client::tagged_batch`, poll with `Client::batch_poll`, match results back by id. (To list, cancel or delete batches, see the `batch` module's docs.) | `batch` |
 | `prompt_caching` | **Prompt caching** with `CachedPrompt` — cache the crate's own docs as a frozen prefix, then watch `cache write` flip to `cache read` across turns. | `client` |
 | `website_wizard` | **Streaming** with `Client::stream` — collects a generated HTML page. | `client` |
 | `swarm` | **A multi-agent swarm** — a dev team in miniature: boss coordinates, ant designs, wasp critiques, bee implements, moth QAs; one concurrent `Chat` loop each, wired by a `#[tool]` mail tool with a postage ledger only the human refills (`/grant`). Needs Docker. | `client, bash-container, derive` |

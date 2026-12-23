@@ -1,0 +1,18 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 2000,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Fetch https://example.com and use code to print only its title, then tell me the title in one sentence."
+    }
+  ],
+  "tools": [
+    {
+      "type": "web_fetch_20260318",
+      "name": "web_fetch",
+      "max_uses": 1,
+      "response_inclusion": "excluded"
+    }
+  ]
+}

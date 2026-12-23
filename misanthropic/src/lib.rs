@@ -39,8 +39,14 @@ pub mod dioxus;
 #[cfg(feature = "batch")]
 pub mod batch;
 
+pub mod files;
+pub use files::FileId;
+
 pub mod model;
 pub use model::{Id, Model, ModelInfo};
+
+pub mod page;
+pub use page::Page;
 
 pub mod prompt;
 pub use prompt::{CachedPrompt, Prompt};
