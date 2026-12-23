@@ -1,0 +1,29 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 2000,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Here is a log.\nRow 0: the lamp is off."
+    },
+    {
+      "role": "assistant",
+      "content": "Noted."
+    },
+    {
+      "role": "user",
+      "content": "Reply with one word: is the lamp on or off?"
+    }
+  ],
+  "context_management": {
+    "edits": [
+      {
+        "type": "compact_20260112",
+        "trigger": {
+          "type": "input_tokens",
+          "value": 50000
+        }
+      }
+    ]
+  }
+}

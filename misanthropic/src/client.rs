@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)] // because lots of conditional compilation
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     env,
     num::NonZeroU16,
@@ -920,6 +921,9 @@ impl Client {
             "inference_geo",
             "container",
             "diagnostics",
+            // Probed 2026-12-23. `resumption` is countable.
+            "fallbacks",
+            "server_timeout_minutes",
         ];
 
         let mut body = serde_json::to_value(prompt)?;
@@ -957,10 +961,11 @@ pub(crate) async fn accepted(
     if status == reqwest::StatusCode::OK {
         return Ok(response);
     }
-    // Grab `retry-after` before `text()` consumes the response.
+    // Read the headers before `text()` consumes the response.
     let retry_after = parse_retry_after(response.headers());
+    let request_id = parse_request_id(response.headers());
     let body = response.text().await?;
-    Err(error_response(status, retry_after, &body))
+    Err(error_response(status, retry_after, request_id, &body))
 }
 
 /// The body of an [`accepted`] `response`.
@@ -1026,18 +1031,22 @@ where
 
 /// Build the [`Error`] for a non-OK response, shared by `Client::get` and
 /// [`Client::post`]. Tries the documented [`AnthropicError`] shape first,
-/// folding in the `retry-after` header and — for an unrecognized `type` —
-/// the HTTP status (see [`AnthropicError::Unknown`]); anything else becomes
+/// folding in the `retry-after` and (if the body has none) `request-id`
+/// headers and, for an unrecognized `type`, the HTTP status (see [`AnthropicError::Unknown`]); anything else becomes
 /// [`Error::NonJsonResponse`].
 #[cfg(feature = "client")]
 fn error_response(
     status: reqwest::StatusCode,
-    retry_after: Option<u64>,
+    retry_after: Option<u32>,
+    request_id: Option<Cow<'static, str>>,
     body: &str,
 ) -> Error {
     match serde_json::from_str::<AnthropicErrorWrapper>(body) {
         Ok(wrapper) => {
-            let mut error = wrapper.error;
+            let mut error = wrapper
+                .error
+                .or_request_id(wrapper.request_id)
+                .or_request_id(request_id);
             error.set_retry_after(retry_after);
             error.set_status(status.as_u16());
             error.into()
@@ -1059,6 +1068,15 @@ fn error_response(
     }
 }
 
+/// The `request-id` response header.
+#[cfg(feature = "client")]
+fn parse_request_id(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<Cow<'static, str>> {
+    let id = headers.get("request-id")?.to_str().ok()?;
+    Some(id.to_string().into())
+}
+
 /// Parse the `retry-after` response header as a whole number of seconds.
 ///
 /// Anthropic sends seconds on `429`/`529` responses. The HTTP-date form
@@ -1068,14 +1086,16 @@ fn error_response(
 /// via [`AnthropicError::set_retry_after`] and surfaced through
 /// [`AnthropicError::retry_after`].
 #[cfg(feature = "client")]
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u32> {
     headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim()
-        .parse()
+        .parse::<u64>()
         .ok()
+        // More than a century is still "don't".
+        .map(|secs| secs.try_into().unwrap_or(u32::MAX))
 }
 
 /// Truncate `body` to at most [`NON_JSON_BODY_SNIPPET_LEN`] bytes at a
@@ -1137,6 +1157,14 @@ pub enum Error {
     #[error("batch `{id}` has ended, and its results are not available")]
     #[allow(missing_docs)]
     NoBatchResults { id: String },
+}
+
+impl Error {
+    /// Whether a message thread was lost and the full conversation should be
+    /// replayed. See [`AnthropicError::thread_lost`].
+    pub fn thread_lost(&self) -> bool {
+        matches!(self, Self::Anthropic(error) if error.thread_lost())
+    }
 }
 
 /// The serialized shape of an [`Error`], tagged by `type`. The wrapped
@@ -1215,52 +1243,58 @@ impl Serialize for Error {
     }
 }
 
-/// Anthropic error type.
+/// Anthropic error type: the `error` object of an [error response], with the
+/// request it belongs to.
 ///
-/// Deserialization route:
-/// - Matches on the `type` string field using the explicit
-///   `#[serde(rename = "...")]` aliases below when populated by the
-///   custom [`Deserialize`] impl.
-/// - Any `type` value not matching a known variant falls through to
-///   [`Self::Unknown`] with `code: None` and `message` carrying both
-///   the unrecognized type name and the body's `message`. The client
-///   then fills `code` from the HTTP status, where there is one. This is the
-///   genuine catch-all — previously a `type` value Anthropic hadn't
-///   documented at crate release time (e.g. a new `gateway_timeout`
-///   variant) would fail deserialization entirely and surface as
-///   reqwest's opaque `"error decoding response body"`.
+/// The variant follows the body's `type`. One this crate doesn't know is an
+/// [`Unknown`](Self::Unknown) that keeps it, so a new kind of error still
+/// parses. Whatever the variant, [`request_id`](Self::request_id) and
+/// [`error_code`](Self::error_code) say more.
 ///
-/// `#[serde(tag = "type", rename_all = "snake_case")]` remains in the
-/// derive attributes purely for the `Serialize` path — we still emit
-/// variants in Anthropic's documented shape.
-#[derive(Debug, thiserror::Error, Serialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-#[serde(tag = "type")]
+/// [error response]: <https://platform.claude.com/docs/en/api/errors#error-shapes>
+#[derive(Debug, thiserror::Error, PartialEq)]
 #[allow(missing_docs)]
 // Test-only: `skills::tests` checks each variant is named in the skill docs.
 #[cfg_attr(test, derive(strum::VariantNames))]
 #[non_exhaustive]
 pub enum AnthropicError {
     #[error("invalid request (400): {message}")]
-    #[serde(rename = "invalid_request_error")]
-    InvalidRequest { message: String },
+    InvalidRequest {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
     #[error("authentication (401): {message}")]
-    #[serde(rename = "authentication_error")]
-    Authentication { message: String },
+    Authentication {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
     #[error("billing: {message}")]
-    #[serde(rename = "billing_error")]
-    Billing { message: String },
+    Billing {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
     #[error("permission (403): {message}")]
-    #[serde(rename = "permission_error")]
-    Permission { message: String },
+    Permission {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
     #[error("not found (404): {message}")]
-    #[serde(rename = "not_found_error")]
-    NotFound { message: String },
+    NotFound {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
+    /// The request conflicts with the current state of a resource.
+    #[error("conflict (409): {message}")]
+    Conflict {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
     #[error("request too large (413): {message}")]
-    // This inconsistency is in the API.
-    RequestTooLarge { message: String },
+    RequestTooLarge {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
     #[error("rate limit (429): {message}")]
-    #[serde(rename = "rate_limit_error")]
     RateLimit {
         message: String,
         /// Seconds to wait before retrying, taken from the `retry-after`
@@ -1268,14 +1302,15 @@ pub enum AnthropicError {
         /// plain integer. See [`Self::retry_after`] for a [`Duration`].
         ///
         /// [`Duration`]: std::time::Duration
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retry_after: Option<u64>,
+        retry_after: Option<u32>,
+        info: Box<ErrorInfo>,
     },
     #[error("api error (500): {message}")]
-    #[serde(rename = "api_error")]
-    API { message: String },
+    API {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
     #[error("overloaded (529): {message}")]
-    #[serde(rename = "overloaded_error")]
     Overloaded {
         message: String,
         /// Seconds to wait before retrying, taken from the `retry-after`
@@ -1283,46 +1318,274 @@ pub enum AnthropicError {
         /// plain integer. See [`Self::retry_after`] for a [`Duration`].
         ///
         /// [`Duration`]: std::time::Duration
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retry_after: Option<u64>,
+        retry_after: Option<u32>,
+        info: Box<ErrorInfo>,
     },
     #[error("timeout: {message}")]
-    #[serde(rename = "timeout_error")]
-    Timeout { message: String },
-    /// Fallback for any error `type` not covered by the variants above
-    /// — either an Anthropic error kind introduced after this crate
-    /// was released, or a synthetic error constructed by the crate
-    /// itself (e.g. batch results for cancelled/expired items).
-    ///
-    /// `code` carries the HTTP status when the error arrived as a non-OK
-    /// response to [`Client::get`](crate::Client)/[`Client::post`]. It is
-    /// `None` when there was no status to take: a bare deserialize, or an
-    /// SSE `error` event mid-stream (the HTTP status was already 200).
-    /// Synthetic constructors can pass `Some(code)` when they have a
-    /// meaningful status to carry.
-    #[error("unknown error{}: {message}", code.map(|c| format!(" ({c})")).unwrap_or_default())]
+    Timeout {
+        message: String,
+        info: Box<ErrorInfo>,
+    },
+    /// Any error `type` not covered by the variants above — either an
+    /// Anthropic error kind introduced after this crate was released, or a
+    /// synthetic error constructed by the crate itself (e.g. batch results
+    /// for cancelled/expired items).
+    #[error(
+        "unknown error{}: {}{message}",
+        code.map(|c| format!(" ({c})")).unwrap_or_default(),
+        info.kind.as_ref().map(|k| format!("{k}: ")).unwrap_or_default(),
+    )]
     Unknown {
+        /// The HTTP status when the error arrived as a non-OK response.
+        /// `None` when there was no status to take: a bare deserialize, or
+        /// an SSE `error` event mid-stream (the HTTP status was already
+        /// 200). Synthetic errors can pass `Some(code)` when they have a
+        /// meaningful status to carry.
         code: Option<NonZeroU16>,
         message: String,
+        info: Box<ErrorInfo>,
     },
 }
 
+/// What identifies an [`AnthropicError`] beyond its kind and message.
+/// [`Default`] is empty, for an error built by hand.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ErrorInfo {
+    /// The [request id], from the error body or else the `request-id`
+    /// header. Quote it to Anthropic's support.
+    ///
+    /// [request id]: <https://platform.claude.com/docs/en/api/errors#request-id>
+    pub request_id: Option<Cow<'static, str>>,
+    /// The body's `error.details`, if it has any.
+    pub details: Option<ErrorDetails>,
+    /// The `type` of an [`Unknown`](AnthropicError::Unknown) error, which
+    /// [`AnthropicError::kind`] gives. `None` for a synthetic one.
+    kind: Option<Cow<'static, str>>,
+}
+
+/// The `details` of an [`AnthropicError`]: an [error code] that names one
+/// cause among the several its kind can have, and what that code comes with.
+///
+/// [error code]: <https://platform.claude.com/docs/en/api/errors#error-codes>
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct ErrorDetails {
+    /// Which cause it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
+    /// The code's other fields, e.g. the `paths` of the blocks at fault.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ErrorDetails {
+    /// Details of just an [`error_code`](Self::error_code).
+    pub fn new(error_code: impl Into<ErrorCode>) -> Self {
+        Self {
+            error_code: Some(error_code.into()),
+            other: Default::default(),
+        }
+    }
+}
+
+/// A machine-readable cause within an [`AnthropicError`]'s kind. The known
+/// ones are about [message threads]; any other is [`Other`](Self::Other), by
+/// its id. The [set] is large and grows: on one you don't know, go by the
+/// error's kind.
+///
+/// [message threads]: <https://platform.claude.com/docs/en/build-with-claude/message-threads#errors>
+/// [set]: <https://platform.claude.com/docs/en/api/$shared#error_details>
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum ErrorCode {
+    /// The API cannot continue the thread: it expired, the previous turn was
+    /// never stored, or the new messages do not fit it. Replay.
+    ThreadNotFound,
+    /// The named response was already continued, and each can be once.
+    /// Continue from the latest one, or replay if it never arrived.
+    ThreadAlreadyContinued,
+    /// Another request is still continuing from the named response, usually
+    /// an earlier attempt of your own.
+    ThreadContinueInFlight,
+    /// A field that a thread fixes has changed; the message names it. See
+    /// [`Thread`](crate::prompt::Thread).
+    ThreadFingerprintMismatch,
+    /// The request uses something threads don't support, named in
+    /// [`ErrorDetails::other`]'s `unsupported`. Send it without
+    /// [`Prompt::thread`].
+    ThreadUnsupportedRequest,
+    /// Any other code, by its exact id, e.g. `enforced_spend_limit_reached`,
+    /// `media_processing_failed` or `resumption_token_invalid`.
+    #[serde(untagged)]
+    Other(Cow<'static, str>),
+}
+
+impl ErrorCode {
+    /// The code as the API sends it.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::ThreadNotFound => "thread_not_found",
+            Self::ThreadAlreadyContinued => "thread_already_continued",
+            Self::ThreadContinueInFlight => "thread_continue_in_flight",
+            Self::ThreadFingerprintMismatch => "thread_fingerprint_mismatch",
+            Self::ThreadUnsupportedRequest => "thread_unsupported_request",
+            Self::Other(name) => name,
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The code with this id, known or not.
+impl<T> From<T> for ErrorCode
+where
+    T: Into<Cow<'static, str>>,
+{
+    fn from(name: T) -> Self {
+        let name = name.into();
+        match name.as_ref() {
+            "thread_not_found" => Self::ThreadNotFound,
+            "thread_already_continued" => Self::ThreadAlreadyContinued,
+            "thread_continue_in_flight" => Self::ThreadContinueInFlight,
+            "thread_fingerprint_mismatch" => Self::ThreadFingerprintMismatch,
+            "thread_unsupported_request" => Self::ThreadUnsupportedRequest,
+            _ => Self::Other(name),
+        }
+    }
+}
+
 impl AnthropicError {
+    /// The error of the wire `kind` (its `type`, e.g. `not_found_error`): a
+    /// known kind's variant, else [`Unknown`](Self::Unknown).
+    pub fn new(
+        kind: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+    ) -> Self {
+        AnthropicErrorWire {
+            kind: kind.into(),
+            message: message.into(),
+            retry_after: None,
+            code: None,
+            details: None,
+            request_id: None,
+        }
+        .into()
+    }
+
+    /// The error's `type` on the wire, e.g. `rate_limit_error`.
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::InvalidRequest { .. } => "invalid_request_error",
+            Self::Authentication { .. } => "authentication_error",
+            Self::Billing { .. } => "billing_error",
+            Self::Permission { .. } => "permission_error",
+            Self::NotFound { .. } => "not_found_error",
+            Self::Conflict { .. } => "conflict_error",
+            // This inconsistency is in the API.
+            Self::RequestTooLarge { .. } => "request_too_large",
+            Self::RateLimit { .. } => "rate_limit_error",
+            Self::API { .. } => "api_error",
+            Self::Overloaded { .. } => "overloaded_error",
+            Self::Timeout { .. } => "timeout_error",
+            Self::Unknown { info, .. } => {
+                info.kind.as_deref().unwrap_or("unknown")
+            }
+        }
+    }
+
+    /// The human-readable message. Its wording can change, so match on the
+    /// variant or the [`error_code`](Self::error_code).
+    pub fn message(&self) -> &str {
+        match self {
+            Self::InvalidRequest { message, .. }
+            | Self::Authentication { message, .. }
+            | Self::Billing { message, .. }
+            | Self::Permission { message, .. }
+            | Self::NotFound { message, .. }
+            | Self::Conflict { message, .. }
+            | Self::RequestTooLarge { message, .. }
+            | Self::RateLimit { message, .. }
+            | Self::API { message, .. }
+            | Self::Overloaded { message, .. }
+            | Self::Timeout { message, .. }
+            | Self::Unknown { message, .. } => message,
+        }
+    }
+
+    /// The [`ErrorInfo`] every variant carries.
+    pub fn info(&self) -> &ErrorInfo {
+        match self {
+            Self::InvalidRequest { info, .. }
+            | Self::Authentication { info, .. }
+            | Self::Billing { info, .. }
+            | Self::Permission { info, .. }
+            | Self::NotFound { info, .. }
+            | Self::Conflict { info, .. }
+            | Self::RequestTooLarge { info, .. }
+            | Self::RateLimit { info, .. }
+            | Self::API { info, .. }
+            | Self::Overloaded { info, .. }
+            | Self::Timeout { info, .. }
+            | Self::Unknown { info, .. } => info,
+        }
+    }
+
+    /// [`Self::info`], mutably.
+    pub fn info_mut(&mut self) -> &mut ErrorInfo {
+        match self {
+            Self::InvalidRequest { info, .. }
+            | Self::Authentication { info, .. }
+            | Self::Billing { info, .. }
+            | Self::Permission { info, .. }
+            | Self::NotFound { info, .. }
+            | Self::Conflict { info, .. }
+            | Self::RequestTooLarge { info, .. }
+            | Self::RateLimit { info, .. }
+            | Self::API { info, .. }
+            | Self::Overloaded { info, .. }
+            | Self::Timeout { info, .. }
+            | Self::Unknown { info, .. } => info,
+        }
+    }
+
+    /// The [`ErrorInfo::request_id`], to quote to Anthropic's support.
+    pub fn request_id(&self) -> Option<&str> {
+        self.info().request_id.as_deref()
+    }
+
+    /// The [`ErrorDetails::error_code`], which names one cause of an error,
+    /// e.g. `enforced_spend_limit_reached` for a [`RateLimit`] that waiting
+    /// won't lift.
+    ///
+    /// [`RateLimit`]: Self::RateLimit
+    pub fn error_code(&self) -> Option<&ErrorCode> {
+        self.info().details.as_ref()?.error_code.as_ref()
+    }
+
     /// Get the HTTP status code for the error.
     pub fn status(&self) -> Option<NonZeroU16> {
-        match self {
-            Self::InvalidRequest { .. } => Some(NonZeroU16::new(400).unwrap()),
-            Self::Authentication { .. } => Some(NonZeroU16::new(401).unwrap()),
-            Self::Billing { .. } => None,
-            Self::Permission { .. } => Some(NonZeroU16::new(403).unwrap()),
-            Self::NotFound { .. } => Some(NonZeroU16::new(404).unwrap()),
-            Self::RequestTooLarge { .. } => Some(NonZeroU16::new(413).unwrap()),
-            Self::RateLimit { .. } => Some(NonZeroU16::new(429).unwrap()),
-            Self::API { .. } => Some(NonZeroU16::new(500).unwrap()),
-            Self::Overloaded { .. } => Some(NonZeroU16::new(529).unwrap()),
-            Self::Unknown { code, .. } => *code,
-            Self::Timeout { .. } => None,
-        }
+        let status = match self {
+            Self::InvalidRequest { .. } => 400,
+            Self::Authentication { .. } => 401,
+            Self::Permission { .. } => 403,
+            Self::NotFound { .. } => 404,
+            Self::Conflict { .. } => 409,
+            Self::RequestTooLarge { .. } => 413,
+            Self::RateLimit { .. } => 429,
+            Self::API { .. } => 500,
+            Self::Overloaded { .. } => 529,
+            Self::Unknown { code, .. } => return *code,
+            Self::Billing { .. } | Self::Timeout { .. } => return None,
+        };
+        NonZeroU16::new(status)
     }
 
     /// Suggested wait before retrying, parsed from the `retry-after`
@@ -1338,11 +1601,28 @@ impl AnthropicError {
     pub fn retry_after(&self) -> Option<std::time::Duration> {
         match self {
             Self::RateLimit { retry_after, .. }
-            | Self::Overloaded { retry_after, .. } => {
-                retry_after.map(std::time::Duration::from_secs)
-            }
+            | Self::Overloaded { retry_after, .. } => retry_after
+                .map(|secs| std::time::Duration::from_secs(secs.into())),
             _ => None,
         }
+    }
+
+    /// Whether the API could not continue a message thread and the full
+    /// conversation should be sent again, as a new one:
+    /// [`Prompt::on_thread`] with `None`. If the thread is lost again right
+    /// after a replay, the API may be unable to store the conversation (see
+    /// [Recover when a thread can't be continued]).
+    ///
+    /// [Recover when a thread can't be continued]: <https://platform.claude.com/docs/en/build-with-claude/message-threads#recover>
+    pub fn thread_lost(&self) -> bool {
+        matches!(
+            self.error_code(),
+            Some(
+                ErrorCode::ThreadNotFound
+                    | ErrorCode::ThreadAlreadyContinued
+                    | ErrorCode::ThreadContinueInFlight
+            )
+        )
     }
 
     /// Set the `retry-after` hint (in seconds) on the variants that
@@ -1353,7 +1633,7 @@ impl AnthropicError {
     /// [`RateLimit`]: Self::RateLimit
     /// [`Overloaded`]: Self::Overloaded
     #[cfg(feature = "client")]
-    pub(crate) fn set_retry_after(&mut self, seconds: Option<u64>) {
+    pub(crate) fn set_retry_after(&mut self, seconds: Option<u32>) {
         if let Self::RateLimit { retry_after, .. }
         | Self::Overloaded { retry_after, .. } = self
         {
@@ -1361,8 +1641,8 @@ impl AnthropicError {
         }
     }
 
-    /// Fill [`Unknown`]'s `code` from the response's HTTP status when the
-    /// body didn't supply one; a no-op for every other variant, whose
+    /// Set [`Unknown`]'s `code` to the response's HTTP status, whatever the
+    /// body calls its `code`; a no-op for every other variant, whose
     /// status is implied by its `type`. Keeps an unrecognized error's
     /// status visible to [`Self::status`] (e.g. a 5xx from a compatible
     /// server that reports `"type": "unknown"`).
@@ -1370,87 +1650,167 @@ impl AnthropicError {
     /// [`Unknown`]: Self::Unknown
     #[cfg(feature = "client")]
     pub(crate) fn set_status(&mut self, status: u16) {
-        if let Self::Unknown {
-            code: code @ None, ..
-        } = self
-        {
+        if let Self::Unknown { code, .. } = self {
             *code = NonZeroU16::new(status);
+        }
+    }
+
+    /// Set the [`request_id`](Self::request_id) unless there is one: it
+    /// travels beside the `error` object, not in it.
+    pub(crate) fn or_request_id(
+        mut self,
+        request_id: Option<Cow<'static, str>>,
+    ) -> Self {
+        let info = self.info_mut();
+        info.request_id = info.request_id.take().or(request_id);
+        self
+    }
+}
+
+/// The JSON of an [`AnthropicError`]: the wire's `error` object, plus what
+/// we learn outside it (`retry_after`, `code`, `request_id`). One shape for
+/// every variant, both ways, so any `type` parses and none is lost.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "AnthropicError"))]
+struct AnthropicErrorWire {
+    /// The error kind, e.g. `invalid_request_error`, `rate_limit_error`,
+    /// `overloaded_error`. Unrecognized kinds are accepted.
+    #[serde(rename = "type")]
+    kind: Cow<'static, str>,
+    /// A human-readable description of the error.
+    #[serde(default, deserialize_with = "lenient")]
+    message: String,
+    /// Seconds to wait before retrying (`rate_limit_error` and
+    /// `overloaded_error` only), from the `retry-after` header.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    retry_after: Option<u32>,
+    /// The HTTP status of an error of unrecognized kind, when known.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    code: Option<NonZeroU16>,
+    /// The error code and what it comes with.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    details: Option<ErrorDetails>,
+    /// The id of the request that failed.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    request_id: Option<Cow<'static, str>>,
+}
+
+/// A value of the wrong type is as good as none: an error whose extras a
+/// proxy or a compatible server shaped differently is still that error.
+fn lenient<'de, T, D>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+impl From<AnthropicErrorWire> for AnthropicError {
+    fn from(wire: AnthropicErrorWire) -> Self {
+        let AnthropicErrorWire {
+            kind,
+            message,
+            retry_after,
+            code,
+            details,
+            request_id,
+        } = wire;
+        let mut info = Box::new(ErrorInfo {
+            request_id,
+            details,
+            kind: None,
+        });
+        match kind.as_ref() {
+            "invalid_request_error" => Self::InvalidRequest { message, info },
+            "authentication_error" => Self::Authentication { message, info },
+            "billing_error" => Self::Billing { message, info },
+            "permission_error" => Self::Permission { message, info },
+            "not_found_error" => Self::NotFound { message, info },
+            "conflict_error" => Self::Conflict { message, info },
+            "request_too_large" => Self::RequestTooLarge { message, info },
+            "rate_limit_error" => Self::RateLimit {
+                message,
+                retry_after,
+                info,
+            },
+            "api_error" => Self::API { message, info },
+            "overloaded_error" => Self::Overloaded {
+                message,
+                retry_after,
+                info,
+            },
+            "timeout_error" => Self::Timeout { message, info },
+            _ => {
+                // A synthetic error has no kind of its own, and writes this.
+                info.kind = (kind != "unknown").then_some(kind);
+                Self::Unknown {
+                    // `code` is our field: another server may keep an error
+                    // number of its own there.
+                    code: code.filter(|c| (100..600).contains(&c.get())),
+                    message,
+                    info,
+                }
+            }
         }
     }
 }
 
-/// Custom `Deserialize` impl so unknown `type` values fall through to
-/// [`AnthropicError::Unknown`] instead of failing deserialization.
-/// The derive'd impl would reject anything outside the explicit
-/// variant list — and because `Unknown` requires a `code` field that
-/// real Anthropic bodies don't carry, it couldn't serve as a fallback
-/// on its own.
 impl<'de> Deserialize<'de> for AnthropicError {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::Error as _;
-
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let type_name =
-            value.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-                D::Error::custom("AnthropicError body missing 'type' field")
-            })?;
-        let message = value
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        Ok(match type_name {
-            "invalid_request_error" => Self::InvalidRequest { message },
-            "authentication_error" => Self::Authentication { message },
-            "billing_error" => Self::Billing { message },
-            "permission_error" => Self::Permission { message },
-            "not_found_error" => Self::NotFound { message },
-            "request_too_large" => Self::RequestTooLarge { message },
-            "rate_limit_error" => Self::RateLimit {
-                message,
-                retry_after: None,
-            },
-            "api_error" => Self::API { message },
-            "overloaded_error" => Self::Overloaded {
-                message,
-                retry_after: None,
-            },
-            "timeout_error" => Self::Timeout { message },
-            unknown => Self::Unknown {
-                code: None,
-                message: format!("{unknown}: {message}"),
-            },
-        })
+        AnthropicErrorWire::deserialize(deserializer).map(Self::from)
     }
 }
 
-/// The schema of an [`AnthropicError`] body. One object shape covers both
-/// directions: the `Deserialize` above accepts any `type` (an unknown one
-/// becomes [`AnthropicError::Unknown`]), and every serialized variant is this
-/// object with its own `type`.
-#[cfg(feature = "json-schema")]
-#[derive(schemars::JsonSchema)]
-#[schemars(rename = "AnthropicError")]
-#[allow(dead_code)] // never built: only its schema is used
-struct AnthropicErrorWire {
-    /// The error kind, e.g. `invalid_request_error`, `rate_limit_error`,
-    /// `overloaded_error`. Unrecognized kinds are accepted.
-    #[serde(rename = "type")]
-    kind: String,
-    /// A human-readable description of the error.
-    #[serde(default)]
-    message: String,
-    /// Seconds to wait before retrying (`rate_limit_error` and
-    /// `overloaded_error` only), from the `retry-after` header.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    retry_after: Option<u64>,
-    /// The HTTP status of an error of unrecognized kind, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    code: Option<NonZeroU16>,
+impl Serialize for AnthropicError {
+    fn serialize<S>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let (retry_after, code) = match self {
+            Self::RateLimit { retry_after, .. }
+            | Self::Overloaded { retry_after, .. } => (*retry_after, None),
+            Self::Unknown { code, .. } => (None, *code),
+            _ => (None, None),
+        };
+        let ErrorInfo {
+            request_id,
+            details,
+            ..
+        } = self.info().clone();
+        AnthropicErrorWire {
+            kind: self.kind().to_string().into(),
+            message: self.message().to_string(),
+            retry_after,
+            code,
+            details,
+            request_id,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[cfg(feature = "json-schema")]
@@ -1459,7 +1819,7 @@ impl schemars::JsonSchema for AnthropicError {
         true
     }
 
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+    fn schema_name() -> Cow<'static, str> {
         AnthropicErrorWire::schema_name()
     }
 
@@ -1477,6 +1837,8 @@ impl schemars::JsonSchema for AnthropicError {
 #[cfg(feature = "client")]
 pub(crate) struct AnthropicErrorWrapper {
     pub(crate) error: AnthropicError,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(crate) request_id: Option<Cow<'static, str>>,
 }
 
 #[cfg(test)]
@@ -1590,6 +1952,7 @@ mod tests {
 
         let anthropic: Error = AnthropicError::NotFound {
             message: "no".into(),
+            info: Default::default(),
         }
         .into();
         assert_eq!(
@@ -1645,7 +2008,8 @@ mod tests {
         assert_eq!(
             error,
             AnthropicError::InvalidRequest {
-                message: "Invalid request".to_string()
+                message: "Invalid request".to_string(),
+                info: Default::default()
             }
         );
 
@@ -1655,7 +2019,8 @@ mod tests {
         assert_eq!(
             error,
             AnthropicError::Authentication {
-                message: "Authentication error".to_string()
+                message: "Authentication error".to_string(),
+                info: Default::default()
             }
         );
 
@@ -1665,7 +2030,8 @@ mod tests {
         assert_eq!(
             error,
             AnthropicError::Permission {
-                message: "Permission denied".to_string()
+                message: "Permission denied".to_string(),
+                info: Default::default()
             }
         );
 
@@ -1675,7 +2041,8 @@ mod tests {
         assert_eq!(
             error,
             AnthropicError::NotFound {
-                message: "Resource not found".to_string()
+                message: "Resource not found".to_string(),
+                info: Default::default()
             }
         );
 
@@ -1686,7 +2053,8 @@ mod tests {
         assert_eq!(
             error,
             AnthropicError::RequestTooLarge {
-                message: "Request too large".to_string()
+                message: "Request too large".to_string(),
+                info: Default::default()
             }
         );
 
@@ -1698,6 +2066,7 @@ mod tests {
             AnthropicError::RateLimit {
                 message: "Rate limit exceeded".to_string(),
                 retry_after: None,
+                info: Default::default()
             }
         );
 
@@ -1707,7 +2076,8 @@ mod tests {
         assert_eq!(
             error,
             AnthropicError::API {
-                message: "Internal server error".to_string()
+                message: "Internal server error".to_string(),
+                info: Default::default()
             }
         );
 
@@ -1719,6 +2089,7 @@ mod tests {
             AnthropicError::Overloaded {
                 message: "Service overloaded".to_string(),
                 retry_after: None,
+                info: Default::default()
             }
         );
 
@@ -1740,7 +2111,8 @@ mod tests {
             assert_eq!(
                 error.error,
                 AnthropicError::InvalidRequest {
-                    message: "<string>".to_string()
+                    message: "<string>".to_string(),
+                    info: Default::default()
                 }
             );
         }
@@ -1757,11 +2129,7 @@ mod tests {
         let error: AnthropicError = serde_json::from_str(UNKNOWN).unwrap();
         assert_eq!(
             error,
-            AnthropicError::Unknown {
-                code: None,
-                message: "gateway_timeout_error: upstream timed out"
-                    .to_string()
-            }
+            AnthropicError::new("gateway_timeout_error", "upstream timed out")
         );
         // `status()` returns None for deserialize-fallback Unknowns —
         // we have no way to infer HTTP status from a type string alone.
@@ -1775,13 +2143,7 @@ mod tests {
         // deserialize for that — default to empty string.
         const UNKNOWN: &str = r#"{"type":"brand_new_error"}"#;
         let error: AnthropicError = serde_json::from_str(UNKNOWN).unwrap();
-        assert_eq!(
-            error,
-            AnthropicError::Unknown {
-                code: None,
-                message: "brand_new_error: ".to_string()
-            }
-        );
+        assert_eq!(error, AnthropicError::new("brand_new_error", ""));
     }
 
     #[test]
@@ -1803,6 +2165,7 @@ mod tests {
         let e = AnthropicError::Unknown {
             code: Some(NonZeroU16::new(408).unwrap()),
             message: "Batch result expired".to_string(),
+            info: Default::default(),
         };
         assert_eq!(e.status(), Some(NonZeroU16::new(408).unwrap()));
     }
@@ -1817,18 +2180,21 @@ mod tests {
         let e = AnthropicError::RateLimit {
             message: "slow down".to_string(),
             retry_after: Some(30),
+            info: Default::default(),
         };
         assert_eq!(e.retry_after(), Some(Duration::from_secs(30)));
 
         let o = AnthropicError::Overloaded {
             message: "busy".to_string(),
             retry_after: None,
+            info: Default::default(),
         };
         assert_eq!(o.retry_after(), None);
 
         // Variants without the field always return None.
         let other = AnthropicError::API {
             message: "boom".to_string(),
+            info: Default::default(),
         };
         assert_eq!(other.retry_after(), None);
     }
@@ -1854,19 +2220,21 @@ mod tests {
         let e = anthropic(error_response(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             None,
+            None,
             BLALLAMA_500,
         ));
         assert_eq!(e.status(), NonZeroU16::new(500));
         assert!(matches!(e, AnthropicError::Unknown { .. }));
         assert_eq!(
             e.to_string(),
-            "unknown error (500): unknown: generation emitted a reserved \
+            "unknown error (500): generation emitted a reserved \
              chat-framing special token in free text; resample"
         );
 
         // A 4xx stays a 4xx.
         let e = anthropic(error_response(
             reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            None,
             None,
             r#"{"type":"error","error":{"type":"grammar_error","message":"x"}}"#,
         ));
@@ -1881,6 +2249,7 @@ mod tests {
         let e = anthropic(error_response(
             reqwest::StatusCode::from_u16(529).unwrap(),
             Some(7),
+            None,
             r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
         ));
         assert_eq!(
@@ -1888,6 +2257,7 @@ mod tests {
             AnthropicError::Overloaded {
                 message: "Overloaded".to_string(),
                 retry_after: Some(7),
+                info: Default::default()
             }
         );
         assert_eq!(e.status(), NonZeroU16::new(529));
@@ -1895,12 +2265,14 @@ mod tests {
         let e = anthropic(error_response(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             None,
+            None,
             r#"{"type":"error","error":{"type":"api_error","message":"boom"}}"#,
         ));
         assert_eq!(
             e,
             AnthropicError::API {
-                message: "boom".to_string()
+                message: "boom".to_string(),
+                info: Default::default()
             }
         );
         assert_eq!(e.status(), NonZeroU16::new(500));
@@ -1914,17 +2286,91 @@ mod tests {
         let e = anthropic(error_response(
             reqwest::StatusCode::BAD_REQUEST,
             None,
+            None,
             include_str!("../test/data/stop/whitespace_stop.error.json"),
         ));
+        assert!(matches!(e, AnthropicError::InvalidRequest { .. }));
         assert_eq!(
-            e,
-            AnthropicError::InvalidRequest {
-                message: "stop_sequences: each stop sequence must contain \
-                          non-whitespace"
-                    .to_string()
-            }
+            e.message(),
+            "stop_sequences: each stop sequence must contain non-whitespace"
         );
+        assert_eq!(e.request_id(), Some("req_011CSYNTHETICSYNTHETIC00"));
         assert_eq!(e.status(), NonZeroU16::new(400));
+    }
+
+    /// Live (Haiku 4.5, 2026-12-23): what the API says when a thread can't
+    /// be continued. The code decides; a 404 alone could be the model.
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_error_response_thread_codes() {
+        use reqwest::StatusCode;
+
+        for (status, body, code, lost) in [
+            (
+                StatusCode::NOT_FOUND,
+                include_str!("../test/data/threads/not_found.error.json"),
+                ErrorCode::ThreadNotFound,
+                true,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                include_str!(
+                    "../test/data/threads/already_continued.error.json"
+                ),
+                ErrorCode::ThreadAlreadyContinued,
+                true,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                include_str!(
+                    "../test/data/threads/fingerprint_mismatch.error.json"
+                ),
+                ErrorCode::ThreadFingerprintMismatch,
+                false,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                include_str!(
+                    "../test/data/threads/unsupported_request.error.json"
+                ),
+                ErrorCode::ThreadUnsupportedRequest,
+                false,
+            ),
+        ] {
+            let error = error_response(status, None, None, body);
+            assert_eq!(error.thread_lost(), lost, "{code:?}");
+            let error = anthropic(error);
+            assert_eq!(error.error_code(), Some(&code));
+            assert_eq!(ErrorCode::from(code.name().to_string()), code);
+            assert_eq!(
+                error.status().map(NonZeroU16::get),
+                Some(status.as_u16())
+            );
+            // Nothing in the error's body is dropped.
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            let event = crate::stream::ErrorEvent::from(error);
+            assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+        }
+
+        let model = AnthropicError::new("not_found_error", "model: nope");
+        assert!(!model.thread_lost());
+    }
+
+    #[test]
+    fn test_error_details_keep_what_they_do_not_know() {
+        const FUTURE: &str = r#"{"type":"invalid_request_error","message":"m",
+            "details":{"error_code":"a_future_code","paths":["x"]}}"#;
+        let error: AnthropicError = crate::utils::roundtrip(FUTURE);
+        assert_eq!(
+            error.error_code(),
+            Some(&ErrorCode::Other("a_future_code".into()))
+        );
+
+        // Details that aren't an object don't cost the caller the error.
+        const ODD: &str =
+            r#"{"type":"not_found_error","message":"m","details":7}"#;
+        let error: AnthropicError = serde_json::from_str(ODD).unwrap();
+        assert_eq!(error.error_code(), None);
     }
 
     #[cfg(feature = "client")]
@@ -1932,6 +2378,7 @@ mod tests {
     fn test_error_response_non_json() {
         match error_response(
             reqwest::StatusCode::BAD_GATEWAY,
+            None,
             None,
             "<html>bad gateway</html>",
         ) {
@@ -1950,21 +2397,24 @@ mod tests {
         let mut e = AnthropicError::Unknown {
             code: None,
             message: "x".to_string(),
+            info: Default::default(),
         };
         e.set_status(503);
         assert_eq!(e.status(), NonZeroU16::new(503));
 
-        // Never overwrites a code that's already there.
+        // The response's status, not a code from its body.
         let mut e = AnthropicError::Unknown {
             code: NonZeroU16::new(408),
             message: "x".to_string(),
+            info: Default::default(),
         };
         e.set_status(500);
-        assert_eq!(e.status(), NonZeroU16::new(408));
+        assert_eq!(e.status(), NonZeroU16::new(500));
 
         // No-op on known variants: status comes from the `type`.
         let mut e = AnthropicError::API {
             message: "x".to_string(),
+            info: Default::default(),
         };
         e.set_status(503);
         assert_eq!(e.status(), NonZeroU16::new(500));
@@ -1978,6 +2428,7 @@ mod tests {
         let mut e = AnthropicError::RateLimit {
             message: "slow down".to_string(),
             retry_after: None,
+            info: Default::default(),
         };
         e.set_retry_after(Some(30));
         assert_eq!(e.retry_after(), Some(Duration::from_secs(30)));
@@ -1985,6 +2436,7 @@ mod tests {
         let mut o = AnthropicError::Overloaded {
             message: "busy".to_string(),
             retry_after: None,
+            info: Default::default(),
         };
         o.set_retry_after(Some(5));
         assert_eq!(o.retry_after(), Some(Duration::from_secs(5)));
@@ -1992,6 +2444,7 @@ mod tests {
         // No-op on variants without the field.
         let mut other = AnthropicError::API {
             message: "boom".to_string(),
+            info: Default::default(),
         };
         other.set_retry_after(Some(99));
         assert_eq!(other.retry_after(), None);
@@ -2003,6 +2456,7 @@ mod tests {
         let none = AnthropicError::RateLimit {
             message: "x".to_string(),
             retry_after: None,
+            info: Default::default(),
         };
         let json = serde_json::to_value(&none).unwrap();
         assert!(json.get("retry_after").is_none(), "should skip None");
@@ -2014,6 +2468,7 @@ mod tests {
         let some = AnthropicError::RateLimit {
             message: "x".to_string(),
             retry_after: Some(42),
+            info: Default::default(),
         };
         let json = serde_json::to_value(&some).unwrap();
         assert_eq!(json["retry_after"], 42);
@@ -2973,6 +3428,84 @@ mod tests {
         assert_eq!(msg, "🙏");
     }
 
+    /// Compact on demand, then carry on from the signed block; clear a tool
+    /// result; and compare the count with and without the clearing.
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    #[ignore = "This test requires a real API key."]
+    async fn test_client_context_management() {
+        use crate::{
+            Id,
+            beta::Beta,
+            prompt::{ClearToolUses, Compaction, context::Trigger},
+            response::{AppliedEdit, StopReason},
+            tool,
+        };
+
+        #[cfg(feature = "log")]
+        init_log();
+
+        let client = Client::new(load_api_key().await)
+            .unwrap()
+            .beta(Beta::CompactOnDemand)
+            .beta(Beta::ContextManagement);
+        let name = "test_client_context_management";
+
+        let mut chat = Prompt::default()
+            .model(Id::Haiku55)
+            .messages([
+                (Role::User, "My lamp is called Bob. Say ok."),
+                (Role::Assistant, "ok"),
+            ])
+            .unwrap();
+        let ask = chat.clone().compaction(Compaction::summarize());
+        let summary =
+            crate::utils::retry_transient(name, || client.message(&ask))
+                .await
+                .unwrap();
+        assert_eq!(summary.stop_reason, Some(StopReason::Compaction));
+        assert!(summary.usage.billed().output_tokens > 0);
+
+        chat.messages = vec![summary.into()];
+        chat.push_message((Role::User, "What is my lamp called?"))
+            .unwrap();
+        let reply =
+            crate::utils::retry_transient(name, || client.message(&chat))
+                .await
+                .unwrap();
+        assert!(reply.to_string().contains("Bob"), "{reply}");
+
+        let mut prompt = Prompt::user("Weather in Oslo and Rome?")
+            .model(Id::Haiku45)
+            .add_tool(tool::CustomMethodDef::simple("weather", "Get it."));
+        // Long results: ones as short as the placeholder are not counted.
+        for (id, weather) in [("toolu_1", "3C, snow. "), ("toolu_2", "15C. ")] {
+            let weather = weather.repeat(100);
+            let call = tool::Use::new("weather", serde_json::json!({}));
+            prompt.push_message(call.with_id(id)).unwrap();
+            prompt.push_message(tool::Result::new(id, weather)).unwrap();
+        }
+        let whole = client.count_tokens(&prompt).await.unwrap();
+        let prompt = prompt.context_management(
+            ClearToolUses::default()
+                .trigger(Trigger::tool_uses(1))
+                .keep(1),
+        );
+        let cleared = client.count_tokens(&prompt).await.unwrap();
+        assert!(cleared < whole, "{cleared} of {whole}");
+        let reply =
+            crate::utils::retry_transient(name, || client.message(&prompt))
+                .await
+                .unwrap();
+        assert!(matches!(
+            reply.context_management.unwrap().applied_edits.as_slice(),
+            [AppliedEdit::ClearToolUses {
+                cleared_tool_uses: 1,
+                ..
+            }]
+        ));
+    }
+
     #[cfg(feature = "client")]
     #[tokio::test]
     #[ignore = "This test requires a real API key."]
@@ -3093,5 +3626,191 @@ mod tests {
         let info = client.model(crate::Id::Haiku45).await.unwrap();
         assert_eq!(info.id, crate::Id::Haiku45_20251001);
         assert_eq!(info.line, Some(crate::model::Line::Haiku));
+    }
+
+    /// The captured error bodies (2026-12-23), whole: read as the client
+    /// reads them, then written back.
+    #[cfg(feature = "client")]
+    #[test]
+    fn captured_errors_keep_everything() {
+        let read = |status: u16, body: &str| {
+            let error = anthropic(error_response(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                None,
+                Some("req_header".into()),
+                body,
+            ));
+            let event = crate::stream::ErrorEvent::from(error);
+            let captured: serde_json::Value =
+                serde_json::from_str(body).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), captured);
+            AnthropicError::from(event)
+        };
+
+        let error = read(
+            404,
+            include_str!("../test/data/errors/not_found.error.json"),
+        );
+        assert!(matches!(error, AnthropicError::NotFound { .. }));
+        assert_eq!(error.message(), "model: claude-nope");
+        // The body's own id, not the header's.
+        assert_eq!(error.request_id(), Some("req_011CSYNTHETICSYNTHETIC00"));
+        assert_eq!(error.error_code(), None);
+
+        let error = read(
+            400,
+            include_str!(
+                "../test/data/errors/media_processing_failed.error.json"
+            ),
+        );
+        assert_eq!(error.kind(), "invalid_request_error");
+        assert_eq!(error.error_code(), Some(&"media_processing_failed".into()));
+        let details = error.info().details.as_ref().unwrap();
+        assert_eq!(details.other["paths"][0], "messages.0.content.0");
+
+        let error = read(
+            400,
+            include_str!(
+                "../test/data/errors/resumption_token_invalid.error.json"
+            ),
+        );
+        assert_eq!(
+            error.error_code(),
+            Some(&"resumption_token_invalid".into())
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn request_id_falls_back_to_the_header() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_request_id(&headers), None);
+        headers.insert("request-id", "req_1".parse().unwrap());
+        let error = anthropic(error_response(
+            reqwest::StatusCode::CONFLICT,
+            None,
+            parse_request_id(&headers),
+            r#"{"error":{"type":"conflict_error","message":"x"}}"#,
+        ));
+        assert_eq!(error.request_id(), Some("req_1"));
+        assert_eq!(error.status(), NonZeroU16::new(409));
+    }
+
+    /// Every variant's JSON reads back as itself, an unknown kind's too.
+    #[test]
+    fn errors_round_trip() {
+        for kind in [
+            "invalid_request_error",
+            "authentication_error",
+            "billing_error",
+            "permission_error",
+            "not_found_error",
+            "conflict_error",
+            "request_too_large",
+            "rate_limit_error",
+            "api_error",
+            "overloaded_error",
+            "timeout_error",
+            "a_new_error",
+        ] {
+            let mut error = AnthropicError::new(kind, "why");
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                matches!(error, AnthropicError::Unknown { .. }),
+                kind == "a_new_error"
+            );
+            error.info_mut().request_id = Some("req_1".into());
+            error.info_mut().details = Some(ErrorDetails::new("some_code"));
+            let json = serde_json::to_string(&error).unwrap();
+            let back: AnthropicError = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, error);
+        }
+    }
+
+    /// A synthetic error (an expired or canceled batch item) has no kind to
+    /// write, and none when read back.
+    #[test]
+    fn a_synthetic_error_round_trips() {
+        let error = AnthropicError::Unknown {
+            code: NonZeroU16::new(408),
+            message: "Batch result expired".into(),
+            info: Default::default(),
+        };
+        let json = serde_json::to_string(&error).unwrap();
+        let back: AnthropicError = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, error);
+        assert_eq!(
+            back.to_string(),
+            "unknown error (408): Batch result expired"
+        );
+    }
+
+    /// Retry logic goes by the status: a body's own `code` never stands in
+    /// for it, not even where there was no status (mid-stream).
+    #[cfg(feature = "client")]
+    #[test]
+    fn the_http_status_wins_over_a_body_code() {
+        for code in ["1302", "404"] {
+            let body = format!(
+                r#"{{"type":"error","error":{{"type":"weird",
+                    "message":"busy","code":{code}}}}}"#
+            );
+            let error = anthropic(error_response(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                None,
+                &body,
+            ));
+            assert_eq!(error.status(), NonZeroU16::new(503));
+        }
+        let mid_stream: AnthropicError =
+            serde_json::from_str(r#"{"type":"weird","code":1302}"#).unwrap();
+        assert_eq!(mid_stream.status(), None);
+    }
+
+    /// Another server's idea of the extra fields doesn't lose the error.
+    #[test]
+    fn oddly_shaped_extras_are_ignored() {
+        let error: AnthropicError = serde_json::from_str(
+            r#"{"type":"api_error","message":null,"code":"E1",
+                "details":"none","request_id":7}"#,
+        )
+        .unwrap();
+        assert_eq!(error, AnthropicError::new("api_error", ""));
+    }
+
+    /// Fallbacks and resumption are accepted together, and an error says
+    /// which request it was.
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    #[ignore = "This test requires a real API key."]
+    async fn test_fallbacks_and_resumption_live() {
+        use crate::{Id, prompt::Fallback, response::IncompleteBlock};
+
+        let client = Client::new(crate::utils::load_api_key().await)
+            .unwrap()
+            .beta(Beta::ServerSideFallback)
+            .beta(Beta::Resumption);
+        let prompt = Prompt::user("Describe a lighthouse in 300 words.")
+            .model(Id::Sonnet55)
+            .fallbacks([Fallback::new(Id::Sonnet5).thinking(None)])
+            .resumable()
+            .max_tokens(400.try_into().unwrap());
+        let reply = client.message(&prompt).await.unwrap();
+        assert!(!reply.used_fallback());
+        assert!(reply.usage.iterations.is_some());
+        assert!(reply.stop_details.is_some());
+        assert!(!matches!(
+            reply.incomplete_content.as_deref(),
+            None | Some([IncompleteBlock::Other(_), ..])
+        ));
+
+        let error = client
+            .message(prompt.fallbacks([Id::Sonnet55]))
+            .await
+            .expect_err("a model can't fall back to itself");
+        let error = anthropic(error);
+        assert_eq!(error.kind(), "invalid_request_error");
+        assert!(error.request_id().unwrap().starts_with("req_"));
     }
 }

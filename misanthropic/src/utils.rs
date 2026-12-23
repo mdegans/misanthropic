@@ -324,21 +324,24 @@ mod retry_tests {
     use std::cell::Cell;
     use std::time::Duration;
 
-    fn rate_limit(retry_after: Option<u64>) -> Error {
+    fn rate_limit(retry_after: Option<u32>) -> Error {
         Error::Anthropic(AnthropicError::RateLimit {
             message: "slow down".into(),
             retry_after,
+            info: Default::default(),
         })
     }
-    fn overloaded(retry_after: Option<u64>) -> Error {
+    fn overloaded(retry_after: Option<u32>) -> Error {
         Error::Anthropic(AnthropicError::Overloaded {
             message: "busy".into(),
             retry_after,
+            info: Default::default(),
         })
     }
     fn invalid() -> Error {
         Error::Anthropic(AnthropicError::InvalidRequest {
             message: "nope".into(),
+            info: Default::default(),
         })
     }
 

@@ -110,7 +110,7 @@ pub struct Session {
     notes: Vec<String>,
     /// First shown message, and blocks of it not shown.
     visible: (usize, usize),
-    pending: Option<SystemMessage>,
+    pending: Vec<SystemMessage>,
     last: Option<TokenCounts>,
     total: TokenCounts,
     dump: Option<PathBuf>,
@@ -178,7 +178,7 @@ impl Session {
         // The messages loaded; the recap counts back from here, before any
         // receipt is seated, so a receipt is always shown.
         let loaded = prompt.messages.len();
-        let mut pending = None;
+        let mut pending = vec![];
         let dangling: Vec<Block> = prompt
             .messages
             .last()
@@ -229,7 +229,7 @@ impl Session {
             source,
             notes,
             visible,
-            pending: None,
+            pending: vec![],
             last: None,
             total: TokenCounts::default(),
             dump: None,
@@ -299,9 +299,9 @@ impl Session {
         &mut self,
         reply: response::Message,
     ) -> Result<Reply, TurnOrderError> {
-        let counts = reply.usage.counts;
-        self.last = Some(counts);
-        self.total += counts;
+        self.last = Some(reply.usage.counts);
+        // What a compaction or a declined model used is in no other count.
+        self.total += reply.usage.billed();
 
         if matches!(reply.stop_reason, Some(StopReason::Refusal)) {
             return Ok(Reply::Dropped(
@@ -324,18 +324,21 @@ impl Session {
                  message was removed."
             )));
         }
+        if matches!(reply.disposition(), Disposition::Compaction) {
+            return Ok(Reply::Dropped(
+                "Claude summarized the conversation instead of answering, \
+                 so your last message was removed."
+                    .into(),
+            ));
+        }
         // Every client call in the reply, whatever the stop reason says:
         // `tool_uses()` is empty unless it is `tool_use`, but a call left
         // in the transcript unanswered (a stop sequence inside a call, a
         // missing stop reason) makes every later request a 400. None is
-        // run, so answering a call cut short is harmless.
-        let calls: Vec<tool::Use> = reply
-            .inner
-            .content
-            .iter()
-            .filter_map(Block::tool_use)
-            .cloned()
-            .collect();
+        // run, so answering a call cut short is harmless. (Not those of a
+        // model that declined, which `seat` takes out.)
+        let calls: Vec<tool::Use> =
+            reply.inner.content.tool_uses().cloned().collect();
         let disposition = reply.disposition();
         if matches!(disposition, Disposition::Clipped)
             && reply.inner.content.iter().any(|block| {
@@ -442,16 +445,16 @@ impl Session {
             .skip(first)
             .map(|(i, message)| {
                 let skip = if i == first { blocks } else { 0 };
-                Message {
-                    role: message.role,
-                    content: Content(
+                Message::new(
+                    message.role,
+                    Content(
                         message.content[skip.min(message.content.len())..]
                             .iter()
                             .filter(shown)
                             .cloned()
                             .collect(),
                     ),
-                }
+                )
             })
             .filter(|message| !message.content.is_empty())
             .collect();
@@ -583,9 +586,9 @@ pub(crate) mod tests {
                 Message::from((Role::User, "MEMORY: private notes")),
                 Message::from((Role::Assistant, "I will vote.")),
                 Message::from((Role::User, "The vote is open.")),
-                Message {
-                    role: Role::Assistant,
-                    content: Content(vec![
+                Message::new(
+                    Role::Assistant,
+                    Content(vec![
                         "Voting now.".into(),
                         tool::Use::new(
                             "vote",
@@ -594,7 +597,7 @@ pub(crate) mod tests {
                         .with_id("toolu_dangling")
                         .into(),
                     ]),
-                },
+                ),
             ])
             .unwrap()
     }

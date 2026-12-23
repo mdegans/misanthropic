@@ -1,0 +1,25 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 100,
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "document",
+          "source": {
+            "type": "content",
+            "content": "The plum is purple. The pear is green."
+          },
+          "citations": {
+            "enabled": true
+          }
+        },
+        {
+          "type": "text",
+          "text": "What color is the plum? Cite."
+        }
+      ]
+    }
+  ]
+}

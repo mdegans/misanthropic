@@ -1,0 +1,121 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 64,
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Get the weather for a city.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "city"
+        ]
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Weather in Oslo, Paris and Rome? Then say which is warmest, in five words."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_0",
+          "name": "get_weather",
+          "input": {
+            "city": "Oslo"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_0",
+          "content": "3C, snow"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_1",
+          "name": "get_weather",
+          "input": {
+            "city": "Paris"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_1",
+          "content": "9C, rain"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_2",
+          "name": "get_weather",
+          "input": {
+            "city": "Rome"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_2",
+          "content": "15C, sun"
+        }
+      ]
+    }
+  ],
+  "context_management": {
+    "edits": [
+      {
+        "type": "clear_tool_uses_20250919",
+        "trigger": {
+          "type": "tool_uses",
+          "value": 2
+        },
+        "keep": {
+          "type": "tool_uses",
+          "value": 1
+        },
+        "exclude_tools": [
+          "other"
+        ],
+        "clear_tool_inputs": [
+          "get_weather"
+        ],
+        "clear_at_least": {
+          "type": "input_tokens",
+          "value": 1
+        }
+      }
+    ]
+  }
+}

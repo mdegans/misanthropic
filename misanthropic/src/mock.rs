@@ -55,10 +55,10 @@ use serde::Serialize;
 
 use crate::{
     Prompt, Quirks, Transport,
-    client::{self, AnthropicError},
+    client::{self, AnthropicError, ErrorInfo},
     model,
     prompt::{AssistantMessage, message::Content},
-    response::{self, StopDetails, StopReason},
+    response::{self, RefusalCategory, StopDetails, StopReason},
     tool,
 };
 
@@ -436,26 +436,31 @@ pub fn error(error: impl Into<client::Error>) -> Outcome {
 /// it, carrying `retry_after` (seconds) where that variant can (`429`,
 /// `529`); any other status becomes [`AnthropicError::Unknown`] with the
 /// status as its code.
-pub fn http_error(status: u16, retry_after: Option<u64>) -> Outcome {
+pub fn http_error(status: u16, retry_after: Option<u32>) -> Outcome {
     let message = format!("mock HTTP {status}");
+    let info = Box::<ErrorInfo>::default();
     error(match status {
-        400 => AnthropicError::InvalidRequest { message },
-        401 => AnthropicError::Authentication { message },
-        403 => AnthropicError::Permission { message },
-        404 => AnthropicError::NotFound { message },
-        413 => AnthropicError::RequestTooLarge { message },
+        400 => AnthropicError::InvalidRequest { message, info },
+        401 => AnthropicError::Authentication { message, info },
+        403 => AnthropicError::Permission { message, info },
+        404 => AnthropicError::NotFound { message, info },
+        409 => AnthropicError::Conflict { message, info },
+        413 => AnthropicError::RequestTooLarge { message, info },
         429 => AnthropicError::RateLimit {
             message,
             retry_after,
+            info,
         },
-        500 => AnthropicError::API { message },
+        500 => AnthropicError::API { message, info },
         529 => AnthropicError::Overloaded {
             message,
             retry_after,
+            info,
         },
         code => AnthropicError::Unknown {
             code: std::num::NonZeroU16::new(code),
             message,
+            info,
         },
     })
 }
@@ -500,7 +505,7 @@ impl Reply {
     /// [`StopDetails`].
     pub fn refusal(
         mut self,
-        category: impl Into<Cow<'static, str>>,
+        category: impl Into<RefusalCategory>,
         explanation: impl Into<Cow<'static, str>>,
     ) -> Self {
         self.message.stop_details = Some(Box::new(
@@ -629,7 +634,7 @@ mod tests {
         assert_eq!(bare.stop_reason, Some(StopReason::Refusal));
         assert!(bare.inner.content.is_empty());
         let details = bare.stop_details.unwrap();
-        assert_eq!(details.category.as_deref(), Some("cyber"));
+        assert_eq!(details.category, Some(RefusalCategory::Cyber));
         assert_eq!(details.explanation.as_deref(), Some("Flagged."));
 
         // A refusal can carry content; the stop reason is the refusal's.
@@ -680,6 +685,7 @@ mod tests {
             .then(http_error(502, Some(1)))
             .then(error(AnthropicError::InvalidRequest {
                 message: "bad".into(),
+                info: Default::default(),
             }));
 
         let anthropic = |e| match e {

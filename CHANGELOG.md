@@ -15,6 +15,144 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.31] — 2026-12-23
+
+**Most of what is new here is in beta**: each feature names the `Beta` flag
+it needs, which the client sends only when asked (`Client::beta`). A prompt
+that uses none of it is sent byte for byte as before.
+
+### Breaking
+
+- **`response::Disposition` has a new case, `Compaction`**, for a response
+  that is a summary rather than a turn (or a pause that failed to write one).
+  The enum is exhaustive on purpose, so every `match` needs it: never seat
+  such a response and resend. `Chat` stops with the new `Stop::Compaction`.
+- **`Prompt::seat` takes `&mut Vec<SystemMessage>`** where it took
+  `&mut Option<SystemMessage>`, and `chat::Parts::pending` and
+  `chat::Error::pending` are that `Vec`: notes that last differently, or set
+  the effort, can't be merged into one. Pass `&mut vec![]` for `&mut None`.
+- **`RoleMessage` (`Message`, `UserMessage`, …) is `#[non_exhaustive]`**, with
+  two new fields, `clear_at` and `output_config`. Replace
+  `Message { role, content }` with `Message::new(role, content)` or
+  `Message::from((role, content))`.
+- **Every `AnthropicError` variant has an `info: Box<ErrorInfo>` field**
+  (request id, error details). Match with `..`; build one with
+  `AnthropicError::new(kind, message)` or `info: Default::default()`.
+- **An error from the API carries its `request_id`, so `==` against one built
+  by hand is false.** Compare the variant, `kind`, `message` or `error_code`.
+- **`Content::tool_uses` (and `Message::tool_uses`) skips the calls of a
+  model that declined**, those before a `Block::Fallback`: they are never to
+  be run or answered.
+- **`Chat::track_usage` adds `Usage::billed`**, not the top-level counts. The
+  two are the same unless the request compacted, fell back to another model
+  or ran the advisor, whose tokens the top-level counts leave out.
+- **`StopReason::ServerTimeout` and `Compaction` are variants** where they
+  were `Other("server_timeout")` and `Other("compaction")`. They are
+  `Disposition::Clipped`, and `Paused` or `Compaction`.
+- **`StopDetails::kind` is an `Option<StopReason>`**, and `StopDetailsKind` is
+  gone: every stop of a resumable request has details, not only a refusal.
+  **`StopDetails::category` is an `Option<RefusalCategory>`** (was a string),
+  and `mock::Reply::refusal` takes one; a string still converts.
+- **`AnthropicError::Unknown`'s `message` no longer starts with the error's
+  `type`**, which is in `AnthropicError::kind`. `Display` still shows it,
+  except for the type `unknown`. The error serializes under its own `type`,
+  not `"unknown"`.
+- **`retry_after` in `AnthropicError::{RateLimit, Overloaded}` and
+  `mock::http_error` is an `Option<u32>`** (was `u64`).
+- **`stream::Event::{ContentBlockDelta, ContentBlockStop, MessageDelta}` have
+  new fields and are `#[non_exhaustive]`**, so that the next one won't
+  break: match with `..`, and build with `Event::content_block_delta`,
+  `content_block_stop` and `message_delta`.
+- **`Thinking::Adaptive` and `Thinking::Enabled` are `#[non_exhaustive]`** and
+  gained `block_binding`. Set the display with `Thinking::display`.
+- **`DocumentSource::Content` holds a `DocumentContent`** where it held the
+  chunks: they are `DocumentContent::Chunks`, beside a `Text` string form.
+  `DocumentSource::from_content` takes a string, or a `Vec` or an array of
+  chunks; `collect` another iterator into a `DocumentContent` first.
+- **`Block::Image` has a `transformations` field**, `None` for the defaults.
+  `Image` still converts into a `Block` by itself.
+- **Consecutive system messages are legal turn order**, as they now are on the
+  wire, and an assistant turn holding a `Block::Compaction` may open a
+  conversation. `Prompt::seat` still merges alike notes.
+- **`Prompt` and `markdown::Options` have new public fields.** A struct
+  literal without `..` needs them.
+
+### Added
+
+- **Server-side fallback** (`Beta::ServerSideFallback`):
+  `Prompt::fallbacks` lets other models answer when the requested one
+  refuses. `Message::used_fallback` says whether one did, `Block::Fallback`
+  where it took over, and `Content::drop_declined` (which `Prompt::seat`
+  applies) takes out what the API won't have back from the model that
+  declined.
+- **Resumable Messages** (`Beta::Resumption`): with `Prompt::resumable`, a
+  turn cut off by `max_tokens`, the server's timeout
+  (`Prompt::server_timeout_minutes`) or a long server tool goes on from where
+  it stopped: see `Prompt::resume`, `Message::resumption_token` and
+  `Message::incomplete_content`. `Chat` resumes a paused turn by itself, and
+  stops with `Stop::NoResumptionToken` if it can't.
+- **Context editing** (#127, `Beta::ContextManagement`):
+  `Prompt::context_management` with the `ClearToolUses` and `ClearThinking`
+  edits, and `response::Message::context_management` for what they cleared.
+- **Compaction**, at a token threshold (the `Compact` edit,
+  `Beta::CompactThreshold`) or on demand (`Prompt::compaction`,
+  `Beta::CompactOnDemand`): the API's summary in place of the history, as a
+  `Block::Compaction`. See `Content::compaction_summary` and the `compaction`
+  example. Rendered Markdown hides it unless `markdown::Options::compaction`
+  is set.
+- **Message threads** (`Beta::MessageThreads`): the API keeps a conversation
+  for about five minutes, so a request sends only its new messages.
+  `Prompt::on_thread` makes that request from the full conversation, given
+  the last reply's `ThreadId` (`response::Message::thread`), or starts a new
+  thread given `None`; `Error::thread_lost` says when to replay. See the
+  `message_threads` example, and `prompt::Thread` for what a thread fixes and
+  what it cannot be combined with.
+- **System messages for one turn**: `SystemMessage::clear_at` with
+  `ClearAt::NextUserMessage` (`Beta::MidConversationSystemClearAt`). Cache
+  placement passes over them, and one marked by hand is
+  `CacheError::TurnScoped`.
+- **Effort per message**: `SystemMessage::effort` and `with_effort`
+  (`Beta::MidConversationOutputConfig`), which keep the cache that changing
+  `Prompt::effort` loses. An effort-only message may stand anywhere.
+- **Task budgets**: `Prompt::task_budget` and `TaskBudget`
+  (`Beta::TaskBudgets`).
+- **`ThinkingDisplay::Updates` and `Titles`** (`Beta::ThinkingDisplayUpdates`,
+  `Beta::ThinkingDisplayTitles`), and the `Thinking::display` setter.
+- **Preserved-thinking controls** (`Beta::ThinkingBindingControls`):
+  `Thinking::block_binding` on the request, and
+  `Message::input_transformations` on the response, streamed or not.
+- **`AnthropicError::request_id`** (quote it to Anthropic's support),
+  **`error_code`** (`client::ErrorCode`, one cause of the error, typed for
+  message threads), `kind`, `message` and `info`; `AnthropicError::new`; and
+  `AnthropicError::Conflict` (409).
+- **`Usage::billed`** and **`Usage::iterations`** (`response::Iteration`): what
+  each step or model of a request used. To price a request that more than one
+  model ran, go by the iterations.
+- **The rest of `StopDetails`**: `RefusalCategory`, `recommended_model`,
+  `fallback_credit_token` (its `Debug` hides the token),
+  `fallback_has_prefill_claim` and `resumption`.
+- **`Block::image_with`** and `ImageTransformations`: have the API refuse an
+  oversized image (`OversizedImage::Error`) instead of scaling it down.
+- Constructors for the new payloads, for tests, mocks and providers
+  (`Iteration::new`, `Block::fallback`, `IncompleteBlock::text`, …), and
+  `response::Builder` and `StopDetails` setters. `RoleMessage::new`.
+- `Prompt`'s `Debug` shows `cache_control`, which it left out.
+
+### Fixed
+
+- **API errors kept neither the request id nor `details`** (the error code and
+  what comes with it), also mid-stream and in batch results.
+- **An error of unknown kind reports the HTTP status**, not a `code` that a
+  compatible server put in its body, so retry logic isn't misled. A synthetic
+  one (an expired or canceled batch item) reads back from JSON equal.
+- **A streamed turn's final zero counts are kept** when the usage comes with
+  `iterations`: a turn that is only a compaction reports no top-level tokens,
+  as its non-streaming twin does.
+- **A custom-content document whose `content` is a bare string now
+  deserializes**, and is sent back as a string.
+- `Client::count_tokens` leaves out `fallbacks` and
+  `server_timeout_minutes`, which the endpoint rejects.
+
 ## [1.0.0-alpha.30] — 2026-12-23
 
 **The default API version is `2023-06-01`, and a later release may change

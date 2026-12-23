@@ -1355,7 +1355,11 @@ impl<'de> Deserialize<'de> for BatchResult {
                 let err: client::AnthropicError =
                     serde_json::from_value(inner.clone())
                         .map_err(serde::de::Error::custom)?;
-                Ok(BatchResult::Error(err))
+                let request_id = error
+                    .get("request_id")
+                    .and_then(|id| id.as_str())
+                    .map(|id| id.to_string().into());
+                Ok(BatchResult::Error(err.or_request_id(request_id)))
             }
             "canceled" => Ok(BatchResult::Canceled),
             "expired" => Ok(BatchResult::Expired),
@@ -1372,15 +1376,18 @@ impl From<BatchResult> for Result<response::Message, client::AnthropicError> {
             BatchResult::Canceled => Err(client::AnthropicError::Unknown {
                 code: Some(NonZeroU16::new(204).unwrap()),
                 message: "Batch result was cancelled.".into(),
+                info: Default::default(),
             }),
             BatchResult::Expired => Err(client::AnthropicError::Unknown {
                 code: Some(NonZeroU16::new(408).unwrap()),
                 message: "Batch result expired".into(),
+                info: Default::default(),
             }),
             BatchResult::Unknown(value) => {
                 Err(client::AnthropicError::Unknown {
                     code: None,
                     message: format!("Unknown batch result: {value}"),
+                    info: Default::default(),
                 })
             }
         }
@@ -1717,12 +1724,16 @@ mod tests {
                 usage: Usage::default(),
                 container: None,
                 diagnostics: None,
+                incomplete_content: None,
+                context_management: None,
+                input_transformations: None,
             }),
         );
         results.insert(
             ERROR_ID,
             BatchResult::Error(client::AnthropicError::Billing {
                 message: "you are too poor".into(),
+                info: Default::default(),
             }),
         );
         results.insert(CANCELED_ID, BatchResult::Canceled);
@@ -1807,7 +1818,8 @@ mod tests {
         assert_eq!(
             err,
             &client::AnthropicError::Billing {
-                message: "you are too poor".into()
+                message: "you are too poor".into(),
+                info: Default::default()
             }
         );
         assert!(iter.next().is_none());
@@ -1822,7 +1834,8 @@ mod tests {
         assert_eq!(
             err,
             client::AnthropicError::Billing {
-                message: "you are too poor".into()
+                message: "you are too poor".into(),
+                info: Default::default()
             }
         );
         assert_eq!(ready.pending.meta.stats.errored, 29);
@@ -1908,12 +1921,16 @@ mod tests {
             usage: Usage::default(),
             container: None,
             diagnostics: None,
+            incomplete_content: None,
+            context_management: None,
+            input_transformations: None,
         }));
         assert!(ok.is_ok());
 
         let err =
             Result::from(BatchResult::Error(client::AnthropicError::Billing {
                 message: "you are too poor".into(),
+                info: Default::default(),
             }));
         assert!(err.is_err());
 
@@ -1957,6 +1974,7 @@ mod tests {
         match identified.result {
             BatchResult::Error(client::AnthropicError::InvalidRequest {
                 message,
+                ..
             }) => {
                 assert_eq!(
                     message,
@@ -1983,6 +2001,7 @@ mod tests {
         match result {
             BatchResult::Error(client::AnthropicError::InvalidRequest {
                 message,
+                ..
             }) => {
                 assert_eq!(message, "x");
             }
@@ -2150,9 +2169,10 @@ mod tests {
         assert_eq!(message.usage.speed, Some(crate::prompt::Speed::Standard));
         assert_eq!(
             *error,
-            BatchResult::Error(client::AnthropicError::InvalidRequest {
-                message: "messages: at least one message is required".into()
-            })
+            BatchResult::Error(client::AnthropicError::new(
+                "invalid_request_error",
+                "messages: at least one message is required"
+            ))
         );
         assert!(canceled.is_canceled() && also_canceled.is_canceled());
     }

@@ -1,0 +1,1 @@
+{"type":"error","error":{"type":"not_found_error","message":"No thread state was found for the requested `previous_message_id`. Replay the full conversation with `thread: {\"type\": \"create\"}` to start a new Thread.","details":{"error_code":"thread_not_found"}},"request_id":"req_011CSYNTHETICSYNTHETIC00"}

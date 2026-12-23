@@ -8,7 +8,7 @@
 //! constrained ([`TurnOrderError`]: must follow a user turn, can't open the
 //! conversation); the demo exercises rejected cases offline. Never place
 //! untrusted content in a system turn — use [`tool::Result`] blocks instead.
-//! Available on [Opus 4.8]+; unavailable on Bedrock/Vertex/Foundry.
+//! Available on [Opus 4.8] and later. See [the docs] for the rest.
 //!
 //! ```sh
 //! cargo run --features client --example mid_conversation_system
@@ -16,6 +16,7 @@
 //!
 //! [Project Vend]: <https://www.anthropic.com/research/project-vend-1>
 //! [Opus 4.8]: misanthropic::model::Id::Opus48
+//! [the docs]: <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages>
 //! [`Role::System`]: misanthropic::prompt::message::Role::System
 //! [`Prompt::system`]: misanthropic::Prompt::system
 //! [`TurnOrderError`]: misanthropic::prompt::TurnOrderError

@@ -1,0 +1,25 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 400,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Name a color."
+    },
+    {
+      "role": "system",
+      "clear_at": "next_user_message",
+      "content": "Answer in one word."
+    },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "Use lowercase."
+        }
+      ],
+      "clear_at": "never"
+    }
+  ]
+}

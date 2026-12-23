@@ -108,6 +108,15 @@ pub enum CacheError {
         /// How many the request carries.
         found: usize,
     },
+    /// A marker in a [turn-scoped] message, which takes none: it is cleared,
+    /// so nothing could ever be read back through it. Mark the turn before it.
+    ///
+    /// [turn-scoped]: super::message::RoleMessage::is_turn_scoped
+    #[error("{at}: a turn-scoped system message takes no cache_control")]
+    TurnScoped {
+        /// The marked block.
+        at: Breakpoint,
+    },
     /// The automatic slot lands on a block with a marker of its own, and
     /// their TTLs differ.
     #[error(
@@ -212,7 +221,28 @@ impl Prompt {
         if let Some(error) = self.nested().next() {
             return Err(error);
         }
-        check(&self.marks(), self.auto_target())
+        let marks = self.marks();
+        if let Some(mark) = marks.iter().find(|mark| {
+            mark.message()
+                .is_some_and(|m| self.messages[m].is_turn_scoped())
+        }) {
+            return Err(CacheError::TurnScoped { at: mark.at });
+        }
+        check(&marks, self.auto_target())
+    }
+
+    /// The message a marker meant for `messages[m]` goes in: the last one, at
+    /// or before it, that can hold a cache entry. A [turn-scoped] message
+    /// can't, as it clears, and an effort-only one has no block.
+    ///
+    /// [turn-scoped]: super::message::RoleMessage::is_turn_scoped
+    pub(super) fn settled(&self, m: usize) -> usize {
+        let Some(upto) = self.messages.get(..=m) else {
+            return m; // yet to come
+        };
+        upto.iter()
+            .rposition(|m| !m.is_turn_scoped() && !m.is_directive())
+            .unwrap_or(m)
     }
 
     /// The rule a `cache_control` window breaks wherever its turns land: a
@@ -309,9 +339,11 @@ impl Prompt {
     /// marker on the `server_tool_use` before it doesn't have to match
     /// (probed on `count_tokens`, 2026-09-30, with `web_search`,
     /// `web_fetch` and `bash_code_execution` results). Thinking it skips,
-    /// matching the block before it.
+    /// matching the block before it, and turn-scoped system messages too
+    /// (probed likewise on Haiku 5.5, 2026-12-23).
     fn auto_target(&self) -> Option<Breakpoint> {
         let messages = self.messages.iter().enumerate().rev();
+        let messages = messages.filter(|(_, m)| !m.is_turn_scoped());
         let messages = messages.flat_map(|(m, message)| {
             let blocks = message.content.iter().enumerate().rev();
             blocks.map(move |(b, block)| (BlockIndex::Message((m, b)), block))
@@ -334,7 +366,11 @@ impl Prompt {
 
     /// The last block of `messages[m]`, if it can carry a marker.
     pub(super) fn message_end(&self, m: usize) -> Option<Breakpoint> {
-        let content = &self.messages.get(m)?.content;
+        let message = self.messages.get(m)?;
+        let content = &message.content;
+        if message.is_turn_scoped() {
+            return None;
+        }
         let b = content.len().checked_sub(1)?;
         content[b]
             .cache_slot()
@@ -577,9 +613,8 @@ mod tests {
         let blocks = |marks: &[Option<CacheControl>]| {
             Content(marks.iter().cloned().map(text).collect())
         };
-        let messages = turns.iter().enumerate().map(|(i, marks)| Message {
-            role: [Role::User, Role::Assistant][i % 2],
-            content: blocks(marks),
+        let messages = turns.iter().enumerate().map(|(i, marks)| {
+            Message::new([Role::User, Role::Assistant][i % 2], blocks(marks))
         });
         Prompt {
             system: (!system.is_empty()).then(|| blocks(system)),
@@ -645,6 +680,89 @@ mod tests {
 
     fn message(m: usize, b: usize) -> Breakpoint {
         Breakpoint::Block(BlockIndex::Message((m, b)))
+    }
+
+    /// A compaction block takes a marker, and the rules hold across it: the
+    /// messages before it still count, though the API drops them. Each case
+    /// probed on `count_tokens` (claude-haiku-5-5, 2026-12-23).
+    #[test]
+    fn a_compaction_block_is_marked_like_text() {
+        let summary = |cache_control| Block::Compaction {
+            content: Some("x".into()),
+            encrypted_content: None,
+            signature: None,
+            tool_changes: None,
+            cache_control,
+        };
+        let after = |mut prompt: Prompt, cache_control| {
+            let turn = (Role::Assistant, vec![summary(cache_control)]);
+            prompt.messages.push(Message::from(turn));
+            prompt
+        };
+        let one: &[Option<CacheControl>] = &[None];
+
+        let landed = with_auto(after(prompt(&[], &[one]), five()), hour());
+        assert_eq!(
+            landed.check_cache(),
+            Err(CacheError::AutoMismatch { at: message(1, 0) })
+        );
+        assert_eq!(
+            after(prompt(&[], &[&[five()]]), hour()).check_cache(),
+            Err(CacheError::TtlOrder {
+                earlier: message(0, 0),
+                later: message(1, 0),
+            })
+        );
+        let four = &[five(), five(), five(), five()];
+        assert_eq!(
+            after(prompt(&[], &[four]), five()).check_cache(),
+            Err(CacheError::TooMany { found: 5 })
+        );
+
+        // So `cache` marks the block and evicts the oldest marker before it.
+        let cached = after(prompt(&[], &[four]), None).cache();
+        assert_eq!(cached.check_cache(), Ok(()));
+        assert!(cached.messages[1].content[0].is_cached());
+        assert!(!cached.messages[0].content[0].is_cached());
+    }
+
+    /// A turn-scoped or effort-only system message at the end holds no
+    /// marker: every placement goes to the turn before it, as Anthropic's own
+    /// automatic slot does (probed on `count_tokens`, 2026-12-23).
+    #[test]
+    fn placements_pass_over_messages_that_take_no_marker() {
+        use crate::prompt::{ClearAt, Effort, SystemMessage};
+
+        let scoped =
+            SystemMessage::from("note").clear_at(ClearAt::NextUserMessage);
+        for last in [scoped, SystemMessage::effort(Effort::Low)] {
+            let mut bare = prompt(&[], &[&[None], &[None], &[None]]);
+            bare.messages.push(last.into());
+
+            let marked = bare.clone().cache();
+            assert_eq!(marked.marks()[0].at, message(2, 0));
+            assert_eq!(
+                marked.auto_cache_1h().unwrap_err(),
+                CacheError::AutoMismatch { at: message(2, 0) }
+            );
+            let mut windowed = bare;
+            windowed.cache_windowed(2);
+            let at: Vec<_> =
+                windowed.marks().iter().map(|mark| mark.at).collect();
+            assert_eq!(at, [message(1, 0), message(2, 0)]);
+            windowed.check_cache().unwrap();
+        }
+
+        // Marked by hand, it is refused as Anthropic refuses it.
+        let mut marked = SystemMessage::from(Content(vec![text(five())]))
+            .clear_at(ClearAt::NextUserMessage);
+        let mut prompt = prompt(&[], &[&[None]]);
+        prompt.messages.push(marked.clone().into());
+        let at = message(1, 0);
+        assert_eq!(prompt.check_cache(), Err(CacheError::TurnScoped { at }));
+        marked.clear_at = Some(ClearAt::Never);
+        prompt.messages[1] = marked.into();
+        prompt.check_cache().unwrap();
     }
 
     /// The `count_tokens` probes of 2026-09-30 (claude-haiku-4-5), each a

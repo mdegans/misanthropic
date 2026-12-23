@@ -1,0 +1,25 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 600,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Name a color."
+    },
+    {
+      "role": "assistant",
+      "content": "Blue."
+    },
+    {
+      "role": "system",
+      "content": [],
+      "output_config": {
+        "effort": "low"
+      }
+    },
+    {
+      "role": "user",
+      "content": "Another one."
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 1500,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Which is larger, 17*23*3 or 19*62? Work it out carefully."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "I'm multiplying 17 by 23 to get 391, then tripling that to 1173. Then 19 times 62 comes to 1178, which is 5 more than 1173. I'll recheck both products by splitting them into smaller parts, and they hold up.\n\n",
+          "signature": "CAQSjwYKEAgkGAI4AUIIdGhpbmtpbmcSDPJLO0QTJ1FGLunpRxoMKXG4+Z2ZIoN/c96+IjC4pFr6PtbYSQPFxTkozgGLhwUOJBA9HxiMjr1LocAUaNbcjS7APiJTpyDu38Vm27QqrAWS8e/z5zvItUW9XqW9y1vCYgDayDrHlD0dxHcNlzjIgG40FuvK5TVc2JIjGTTTL4XyvZUnBWZfNNhpUw3wg1W93KwsjOyh6bUaQKa7X/I3RD//fdX+xDqJvvGe6n0Sxucf9vo43d54sxOGJ9Iiij5bZIDdSmZEYt9fxYXGw9PXKp9V5U7aiexd12rh4tB3WnFDWdRjb3lbBZqGWv3AAiyt6kSW5PX3Bo/1ORHXlSbP/4U5PnYoK1zcIBrfdMlnWsJ95HeBLs7jW1Vl3EUTp9rbXmD7Sbb5hnS0/cUKqSufDaO67YFFPoVk3IrLO/JuCNZ91T0mtiY6vM2ozmJu1V+8fd58SAVMK2WsHkEH+xavAj424LpCDJnJDaq+ieBI9wKfXw7gCxfMH88RX/is3//QD3y4WkZutgRDUusziXsNnbKZUus085NWQP3Rq53xPCsWRHBDJ4gWQu5+ag6y2EagbmJaS6jpcBzhi+duT84MeTSky113SMOCtbraetL8tfG+7WV9MojdmNNQZfQv5mRnDBSnUS2YGOQ88XOMgOAwtRxQFz3Iw2c1LKn0yASAuCk+lLiyvJuKaE5Px6yieNBM4X/flGIFOv1r2ZVauYDr3DiINiUnqsB3URC40t0+KAUbSV6GOd6f7CphpuXy4cHatMChDvp22JMkTlr2Td3nQ5YdCh3vSR8cDMHWzInc9zrLKDWtAT0qZ1zhs1wYFQruZN7Vx3IycQMNVuAiScEjjgXn3zBchO4AumQc2TS/QcGuPSmR/Eou/EHIVGzIvshvW6fYLNNZ3YaxNb6/PLZ/UN4REvEoo/97nDFYqrDfJJU0Vlpw/PDiG48Op47onZdNTfhH6UK2c5WXd0wNWHSSzyJUI/WCOkxwt9HUwhzG0H7SdzaSBbZjH+HesDUYAQ=="
+        },
+        {
+          "type": "text",
+          "text": "**19 × 62 is larger.**\n\n- 17 × 23 = 17 × 20 + 17 × 3 = 340 + 51 = 391\n- 391 × 3 = 1173\n- 19 × 62 = 19 × 60 + 19 × 2 = 1140 + 38 = 1178\n\nSo 17 × 23 × 3 = 1173, and 19 × 62 = 1178. The difference is 5."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": "Say OK."
+    }
+  ],
+  "thinking": {
+    "type": "adaptive",
+    "block_binding": {
+      "prefix_mismatch_behavior": "drop_block"
+    }
+  },
+  "system": "Be brief."
+}

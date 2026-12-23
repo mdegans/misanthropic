@@ -1,0 +1,18 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 64,
+  "messages": [
+    {
+      "role": "user",
+      "content": "x"
+    }
+  ],
+  "thread": {
+    "type": "continue",
+    "previous_message_id": "msg_011CiK8JHDi11zZM5DGtFy87"
+  },
+  "cache_control": {
+    "type": "ephemeral",
+    "ttl": "1h"
+  }
+}

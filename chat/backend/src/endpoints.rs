@@ -349,7 +349,10 @@ pub fn shown_event(
                 Delta::Thought { .. }
                 | Delta::RedactedThought { .. }
                 | Delta::Signature { .. } => display.thinking,
-                Delta::Json { .. } => display.tool_calls,
+                // A summary is withheld with its block, as a call is.
+                Delta::Json { .. } | Delta::Compaction { .. } => {
+                    display.tool_calls
+                }
                 _ => true,
             };
             shown.then_some(event)
@@ -1273,25 +1276,25 @@ mod tests {
     #[test]
     fn the_stream_withholds_what_the_flags_do_not_allow() {
         let off = model::view::Display::default();
-        let thinking = stream::Event::ContentBlockDelta {
-            index: 0,
-            delta: Delta::Thought {
+        let thinking = stream::Event::content_block_delta(
+            0,
+            Delta::Thought {
                 thinking: "private".into(),
                 signature: None,
             },
-        };
+        );
         assert!(shown_event(off, &mut 0, thinking).is_none());
-        let json = stream::Event::ContentBlockDelta {
-            index: 1,
-            delta: Delta::Json {
+        let json = stream::Event::content_block_delta(
+            1,
+            Delta::Json {
                 partial_json: "{}".into(),
             },
-        };
+        );
         assert!(shown_event(off, &mut 0, json).is_none());
-        let text = stream::Event::ContentBlockDelta {
-            index: 2,
-            delta: Delta::Text { text: "hi".into() },
-        };
+        let text = stream::Event::content_block_delta(
+            2,
+            Delta::Text { text: "hi".into() },
+        );
         assert!(shown_event(off, &mut 0, text).is_some());
 
         let on = model::view::Display {
@@ -1299,13 +1302,13 @@ mod tests {
             tool_calls: true,
             ..Default::default()
         };
-        let thinking = stream::Event::ContentBlockDelta {
-            index: 0,
-            delta: Delta::Thought {
+        let thinking = stream::Event::content_block_delta(
+            0,
+            Delta::Thought {
                 thinking: "shown".into(),
                 signature: None,
             },
-        };
+        );
         assert!(shown_event(on, &mut 0, thinking).is_some());
 
         // A withheld call keeps its place: the page sees an empty block at

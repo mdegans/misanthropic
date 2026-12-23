@@ -1,0 +1,11 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 3000,
+  "thinking": { "type": "enabled", "budget_tokens": 2000, "display": "titles" },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Three boxes: one holds two gold coins, one two silver, one one of each. I draw a gold coin. What is the chance that the other coin in that box is gold? Check it two ways, then answer in one short sentence."
+    }
+  ]
+}

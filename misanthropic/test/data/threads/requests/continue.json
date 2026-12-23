@@ -1,0 +1,14 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 64,
+  "messages": [
+    {
+      "role": "user",
+      "content": "What is my word?"
+    }
+  ],
+  "thread": {
+    "type": "continue",
+    "previous_message_id": "msg_011CiK8D5Y6dp9quPV1Wa4pY"
+  }
+}

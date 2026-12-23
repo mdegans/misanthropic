@@ -61,6 +61,12 @@
 //! | `model` | Everything (different model = different cache) |
 //! | `speed` | Everything (as for `model`) |
 //!
+//! A [message thread] fixes most of these too. [`Prompt::on_thread`] works on
+//! a [`CachedPrompt`] as it is, and returns the request to send; turn on
+//! [`set_auto_cache`] before the first one, not in the middle of a thread.
+//!
+//! [message thread]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
+//!
 //! # Breakpoint budget
 //!
 //! Anthropic rejects a request carrying more than 4 `cache_control` markers
@@ -89,6 +95,38 @@
 //! automatic placements return a [`CacheError`] rather than build a request
 //! that breaks them, and the 5-minute ones never do (see
 //! [`Prompt::check_cache`]).
+//!
+//! # Context editing and compaction
+//!
+//! A frozen prompt can carry [`Prompt::context_management`], set before
+//! wrapping. Its edits change the prefix on the server, where the wrapper
+//! can't see it: one that clears something invalidates the cache from there
+//! on, and a compaction replaces every message. The `tools` and `system`
+//! entries survive both, given a marker of their own.
+//!
+//! To compact on demand, ask with the same prefix, which reads its cache,
+//! then swap the messages and wrap the prompt again:
+//!
+//! ```no_run
+//! # #[cfg(feature = "client")]
+//! # async fn run(
+//! #     client: misanthropic::Client,
+//! #     mut chat: misanthropic::CachedPrompt,
+//! # ) -> Result<(), Box<dyn std::error::Error>> {
+//! use misanthropic::{CachedPrompt, prompt::Compaction};
+//!
+//! let ask = chat.clone().into_inner().compaction(Compaction::summarize());
+//! let summary = client.message(&ask).await?;
+//! if summary.inner.content.compaction_summary().is_some() {
+//!     let mut prompt = chat.into_inner();
+//!     prompt.messages = vec![summary.into()];
+//!     chat = CachedPrompt::cached(prompt);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See [`context`](crate::prompt::context#prompt-caching).
 //!
 //! [`cache`]: CachedPrompt::cache
 //! [`cache_windowed`]: CachedPrompt::cache_windowed

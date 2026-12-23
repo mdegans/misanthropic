@@ -184,21 +184,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // not when it isn't. The more examples here, with more varied prompts,
         // the better the Assistant will be at this.
         .messages([
-            Message {
-                role: Role::User,
-                content: "Write a haiku about Python.".into(),
-            },
-            Message {
-                role: Role::Assistant,
-                content: "Elegant syntax\rPowerful and versatile\nPython, my delight.".into(),
-            },
-            Message {
-                role: Role::User,
-                content: "Count the number of r's in 'strawberry'".into(),
-            },
-            Message {
-                role: Role::Assistant,
-                content: Content(vec![
+            Message::from((Role::User, "Write a haiku about Python.")),
+            (Role::Assistant, "Elegant syntax\rPowerful and versatile\nPython, my delight.").into(),
+            (Role::User, "Count the number of r's in 'strawberry'").into(),
+            (Role::Assistant, Content(vec![
                     r#"<thinking>I can't do that myself, but I can run a Python script to count the number of r's in "strawberry". The user did not specify case sensitivity so I will default to case insensitive.</thinking>"#.into(),
                     tool::Use::new(
                         "python",
@@ -208,14 +197,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .with_id("calibration_000")
                     .into()
-                ]),
-            },
+                ])).into(),
             tool::Result::new("calibration_000", "3").into(),
             (Role::Assistant, r#"The number of r's in "strawberry" is 3.""#).into(),
             (Role::User, "List the permutations of the first four letters of the alphabet.").into(),
-            Message {
-                role: Role::Assistant,
-                content: Content(vec![
+            (Role::Assistant, Content(vec![
                     r#"<thinking>This request is complex enough to need Python. I should use the itertools module for this.</thinking>"#.into(),
                     tool::Use::new(
                         "python",
@@ -225,8 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .with_id("calibration_001")
                     .into()
-                ]),
-            },
+                ])).into(),
             tool::Result::new(
                 "calibration_001",
                 "abcd,abdc,acbd,acdb,adbc,adcb,bacd,badc,bcad,bcda,bdac,bdca,cabd,cadb,cbad,cbda,cdab,cdba,dabc,dacb,dbac,dbca,dcab,dcba",
