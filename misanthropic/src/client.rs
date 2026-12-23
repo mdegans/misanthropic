@@ -1,7 +1,12 @@
 //! [`Client`] for the Anthropic Messages API and related types.
 
 #[allow(unused_imports)] // because lots of conditional compilation
-use std::{collections::HashMap, env, num::NonZeroU16, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    num::NonZeroU16,
+    sync::Arc,
+};
 
 #[cfg(feature = "client")]
 use eventsource_stream::Eventsource;
@@ -10,7 +15,9 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 #[allow(unused_imports)] // because lots of conditional compilation
-use crate::{ApiVersion, Key, Prompt, key, model::Models, response};
+use crate::{
+    ApiVersion, Beta, Key, Prompt, beta, key, model::Models, response,
+};
 
 #[cfg(all(feature = "batch", feature = "client"))]
 use crate::batch::{self, IdentifiedBatchResult, Prompts};
@@ -48,11 +55,10 @@ pub struct Client {
     /// Custom endpoint for the token counting API. Defaults to
     /// [`Self::COUNT_TOKENS_URL`].
     pub count_tokens_url: Arc<Url>,
-    /// Value for the `anthropic-beta` header, or `None` to omit it. A
-    /// comma-separated list of beta feature flags (e.g.
-    /// [`Self::INTERLEAVED_THINKING_BETA`]). Injected on every request via
-    /// [`Self::request_raw`]. Set with [`Self::beta`].
-    pub beta: Arc<Option<String>>,
+    /// The [`Beta`] flags sent in the `anthropic-beta` header of every
+    /// request (see [`Self::request_raw`]); none by default, and then no
+    /// header is sent. Add to them with [`Self::beta`].
+    pub betas: Arc<BTreeSet<Beta>>,
     /// The API version requests ask for, in the `anthropic-version` header.
     /// Defaults to [`ApiVersion::LATEST`]. A request that sets a parameter
     /// this version removed is refused before it is sent
@@ -63,12 +69,6 @@ pub struct Client {
 /// Claude client. Uses the Messages API.
 #[cfg(feature = "client")]
 impl Client {
-    /// `anthropic-beta` flag enabling interleaved thinking — thinking between
-    /// tool calls — on models that still gate it behind a header (older Claude
-    /// 4). Opus 4.7+ enable it automatically with adaptive thinking. Pass to
-    /// [`Self::beta`].
-    pub const INTERLEAVED_THINKING_BETA: &'static str =
-        "interleaved-thinking-2025-05-14";
     /// Our user agent.
     pub const USER_AGENT: &'static str =
         concat!(env!("CARGO_PKG_NAME"), "-", env!("CARGO_PKG_VERSION"));
@@ -129,7 +129,7 @@ impl Client {
             count_tokens_url: Arc::new(
                 Url::parse(Self::COUNT_TOKENS_URL).unwrap(),
             ),
-            beta: Arc::new(None),
+            betas: Arc::default(),
             api_version: ApiVersion::LATEST,
         }
     }
@@ -154,24 +154,40 @@ impl Client {
         self
     }
 
-    /// Set the `anthropic-beta` header sent on every request, replacing any
-    /// previous value. Pass a comma-separated list to enable multiple beta
-    /// features at once.
+    /// Add a [`Beta`] flag to the `anthropic-beta` header sent on every
+    /// request. Flags accumulate: a second call adds to the first, a flag
+    /// added twice is sent once, and the header lists them in a fixed
+    /// order. A string names a flag by its id (a comma-separated list adds
+    /// each of its flags); to drop flags, set the public `betas` field.
     ///
-    /// Most current features need no beta header — for example adaptive
-    /// thinking auto-enables interleaved thinking on Opus 4.7+. This is for
-    /// the cases that still gate behind one, such as
-    /// [`Self::INTERLEAVED_THINKING_BETA`] on older Claude 4 models.
+    /// Nothing sets a flag for you, and the API is what decides whether one
+    /// is allowed: an id it does not know, or one your organization has no
+    /// access to, is answered with a `400`. A [`Client`] clones cheaply, so
+    /// a request that needs other flags can go through
+    /// `client.clone().beta(…)`.
     ///
     /// ```rust
-    /// # use misanthropic::Client;
+    /// # use misanthropic::{Beta, Client};
     /// let client = Client::new("x".repeat(108))?
-    ///     .beta(Client::INTERLEAVED_THINKING_BETA);
+    ///     .beta(Beta::InterleavedThinking)
+    ///     .beta("some-feature-2026-01-01");
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn beta(mut self, beta: impl Into<String>) -> Self {
-        self.beta = Arc::new(Some(beta.into()));
+    pub fn beta<B>(mut self, beta: B) -> Self
+    where
+        B: Into<Beta>,
+    {
+        Arc::make_mut(&mut self.betas).extend(beta::flags(beta.into()));
         self
+    }
+
+    /// [`Self::beta`] for each of `betas`.
+    pub fn betas<I>(self, betas: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Beta>,
+    {
+        betas.into_iter().fold(self, Self::beta)
     }
 
     /// Set a custom base URL for all API endpoints.
@@ -247,8 +263,8 @@ impl Client {
 
         // Inject the `anthropic-beta` header here — the single chokepoint every
         // GET and POST routes through — so all requests pick it up.
-        match self.beta.as_deref() {
-            Some(beta) => builder.header("anthropic-beta", beta),
+        match beta::header(&self.betas) {
+            Some(betas) => builder.header("anthropic-beta", betas),
             None => builder,
         }
     }
@@ -1266,20 +1282,31 @@ mod tests {
 
     #[cfg(feature = "client")]
     #[test]
-    fn test_beta_sets_header_value() {
+    fn test_betas_accumulate() {
         let client = Client::new("x".repeat(108)).unwrap();
         // Off by default — no header is sent.
-        assert!(client.beta.is_none());
+        assert!(client.betas.is_empty());
+        assert_eq!(beta::header(&client.betas), None);
 
-        let client = client.beta(Client::INTERLEAVED_THINKING_BETA);
+        let one = client.beta(Beta::InterleavedThinking);
         assert_eq!(
-            client.beta.as_deref(),
-            Some(Client::INTERLEAVED_THINKING_BETA)
+            beta::header(&one.betas).as_deref(),
+            Some("interleaved-thinking-2025-05-14")
         );
 
-        // Setting again replaces, and clones share the value cheaply.
-        let client = client.beta("a,b");
-        assert_eq!(client.clone().beta.as_deref(), Some("a,b"));
+        // A second flag adds to the first; a repeat and a comma-separated
+        // list change nothing but what they name. The clone it was built
+        // from keeps its own set.
+        let more = one
+            .clone()
+            .beta("b-2026-01-01, a-2026-01-01")
+            .beta("interleaved-thinking-2025-05-14")
+            .betas(["a-2026-01-01"]);
+        assert_eq!(
+            beta::header(&more.betas).as_deref(),
+            Some("a-2026-01-01,b-2026-01-01,interleaved-thinking-2025-05-14")
+        );
+        assert_eq!(one.betas.len(), 1);
     }
 
     // Test body truncation for NonJsonResponse payloads.

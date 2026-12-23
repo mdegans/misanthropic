@@ -7,7 +7,7 @@
 
 use futures::TryStreamExt;
 use misanthropic::{
-    CachedPrompt, Client, Prompt, Transport,
+    Beta, CachedPrompt, Client, Prompt, Transport,
     batch::{Batch, Id, Status},
     client::{AnthropicError, Error},
     prompt::message::Role,
@@ -105,14 +105,42 @@ async fn message_replays_captured_response() {
 #[tokio::test]
 async fn beta_header_rides_every_request() {
     let (server, client) = setup().await;
-    let client = client.beta(Client::INTERLEAVED_THINKING_BETA);
-    Mock::given(header("anthropic-beta", Client::INTERLEAVED_THINKING_BETA))
+    let client = client
+        .beta("zeta-2026-01-01")
+        .beta(Beta::InterleavedThinking)
+        .beta("zeta-2026-01-01");
+    Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_string(MESSAGE))
         .expect(1)
         .mount(&server)
         .await;
 
     client.message(prompt()).await.unwrap();
+
+    // Read the header as it was sent (wiremock's `header` matcher splits a
+    // value at commas): one header, the flags once each, in a fixed order.
+    let requests = server.received_requests().await.unwrap();
+    let sent: Vec<_> = requests[0]
+        .headers
+        .get_all("anthropic-beta")
+        .iter()
+        .collect();
+    assert_eq!(sent, ["interleaved-thinking-2025-05-14,zeta-2026-01-01"]);
+}
+
+#[tokio::test]
+async fn no_beta_header_without_a_flag() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(MESSAGE))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client.message(prompt()).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests[0].headers.contains_key("anthropic-beta"));
 }
 
 #[tokio::test]

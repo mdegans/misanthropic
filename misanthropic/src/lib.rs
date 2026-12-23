@@ -23,6 +23,9 @@
 // (e.g. the `Notepad` tool). Same trick `serde` uses for `serde_derive`.
 extern crate self as misanthropic;
 
+pub mod beta;
+pub use beta::Beta;
+
 pub mod key;
 pub use key::Key;
 
