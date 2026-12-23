@@ -99,10 +99,7 @@
 //!   one that overreads its tip, and ones that aren't deterministic cold.
 
 use std::{
-    collections::HashMap,
-    num::{NonZeroU16, NonZeroU32},
-    panic::AssertUnwindSafe,
-    sync::Mutex,
+    collections::HashMap, num::NonZeroU16, panic::AssertUnwindSafe, sync::Mutex,
 };
 
 use crate::{
@@ -118,7 +115,7 @@ const ARCHIVE: &str = "archive";
 /// `top_k: 1` — greedy, whatever the server's sampling chain.
 const GREEDY: NonZeroU16 = NonZeroU16::MIN;
 /// The clipped step's output budget.
-const CLIP_TOKENS: NonZeroU32 = NonZeroU32::new(40).unwrap();
+const CLIP_TOKENS: u32 = 40;
 /// Tool rounds a step may take before its turns are dropped.
 const MAX_ROUNDS: usize = 3;
 /// Flushes before a cold replay, doubled on each retry. Twice blallama's
@@ -463,7 +460,7 @@ fn tip(before: Option<&Exchange>, now: &Exchange) -> u64 {
 fn flush(model: &crate::model::Model, id: &str) -> Prompt {
     Prompt::default()
         .model(model.clone())
-        .max_tokens(NonZeroU32::MIN)
+        .max_tokens(1)
         .top_k(GREEDY)
         .system(format!("{id}: cache flush."))
         .add_message((Role::User, "ok"))
@@ -1305,7 +1302,7 @@ mod blallama {
     use super::*;
 
     /// Room for a local model's thinking.
-    const MAX_TOKENS: NonZeroU32 = NonZeroU32::new(4096).unwrap();
+    const MAX_TOKENS: u32 = 4096;
 
     /// Whether the run is opted into, with `BLALLAMA_EQUIVALENCE=1`: it
     /// evicts every slot of the server's cache.

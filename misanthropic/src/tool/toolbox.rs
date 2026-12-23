@@ -716,6 +716,7 @@ mod tests {
                 strict: None,
                 defer_loading: None,
                 eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]
         }
@@ -1222,6 +1223,7 @@ mod tests {
                 strict: None,
                 defer_loading: None,
                 eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]
         }

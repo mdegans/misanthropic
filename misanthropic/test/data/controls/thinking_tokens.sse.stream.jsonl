@@ -1,0 +1,15 @@
+{"Ok":{"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_011CiKK8aodTvSo68jEVzTVK","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":51,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":4,"service_tier":"standard","inference_geo":"not_available","speed":"standard"},"diagnostics":null}    }}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}      }}
+{"Ok":{"type": "ping"}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":50}   }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":200}   }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":200}     }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":150} }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":null}           }}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c3ludGhldGlj"}    }}
+{"Ok":{"type":"content_block_stop","index":0           }}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}       }}
+{"Ok":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"18"}            }}
+{"Ok":{"type":"content_block_stop","index":1     }}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":51,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":726,"output_tokens_details":{"thinking_tokens":719}}    }}
+{"Ok":{"type":"message_stop"             }}

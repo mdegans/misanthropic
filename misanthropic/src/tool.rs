@@ -11,11 +11,8 @@ mod toolbox;
 pub use toolbox::ToolBox;
 
 mod mcp;
-#[cfg(any(
-    all(feature = "client", feature = "log"),
-    feature = "markdown"
-))]
-pub(crate) use mcp::redact as redact_mcp_servers;
+#[cfg(any(feature = "log", feature = "markdown", test))]
+pub(crate) use mcp::redact_url;
 pub use mcp::{McpServer, McpTool, McpToolConfig, McpToolListing, McpToolset};
 
 mod mailbox;
@@ -244,6 +241,13 @@ pub enum ServerMethodDef {
     /// [`tool_search_regex`]: ServerMethodDef::tool_search_regex
     #[serde(rename = "tool_search_tool_regex_20251119")]
     ToolSearchRegex(ToolSearch<ToolSearchRegexName>),
+    /// [`ToolSearchRegex`](Self::ToolSearchRegex) by its undated `type`,
+    /// `tool_search_tool_regex`, which the API takes for the latest version.
+    /// A definition that came so stays so, as another `type` would lose its
+    /// prompt cache.
+    #[from(skip)]
+    #[serde(rename = "tool_search_tool_regex")]
+    ToolSearchRegexLatest(ToolSearch<ToolSearchRegexName>),
     /// The [tool-search tool], BM25 variant (`tool_search_tool_bm25_20251119`).
     /// Like [`ToolSearchRegex`](Self::ToolSearchRegex) but the model searches
     /// with natural-language queries instead of regex. See
@@ -253,6 +257,12 @@ pub enum ServerMethodDef {
     /// [`tool_search_bm25`]: ServerMethodDef::tool_search_bm25
     #[serde(rename = "tool_search_tool_bm25_20251119")]
     ToolSearchBm25(ToolSearch<ToolSearchBm25Name>),
+    /// [`ToolSearchBm25`](Self::ToolSearchBm25) by its undated `type`,
+    /// `tool_search_tool_bm25`: see
+    /// [`ToolSearchRegexLatest`](Self::ToolSearchRegexLatest).
+    #[from(skip)]
+    #[serde(rename = "tool_search_tool_bm25")]
+    ToolSearchBm25Latest(ToolSearch<ToolSearchBm25Name>),
     /// The tools of an [`McpServer`] (`mcp_toolset`): many tools, which the
     /// API runs through its [MCP connector]. A call is a
     /// [`Block::McpToolUse`].
@@ -453,11 +463,6 @@ impl ServerMethodDef {
         self.cache_control().is_some()
     }
 
-    /// The bare wire `name` the model emits for this tool (e.g. `"memory"`,
-    /// `"web_search"`) — *not* the versioned `type` tag. Used by
-    /// [`ToolBox`] to route client-executed predefined
-    /// tools (like [`memory`](Self::Memory)) by their fixed, un-namespaced name.
-    ///
     /// Whether you answer its calls, with a [`tool::Result`](Result): the
     /// memory, text editor and bash tools, [`Wait`], and computer and browser
     /// use. The API runs the others.
@@ -467,7 +472,9 @@ impl ServerMethodDef {
             Self::WebSearch(_)
             | Self::WebFetch(_)
             | Self::ToolSearchRegex(_)
+            | Self::ToolSearchRegexLatest(_)
             | Self::ToolSearchBm25(_)
+            | Self::ToolSearchBm25Latest(_)
             | Self::CodeExecution(_)
             | Self::Advisor(_)
             | Self::McpToolset(_) => false,
@@ -485,6 +492,11 @@ impl ServerMethodDef {
         }
     }
 
+    /// The bare wire `name` the model emits for this tool (e.g. `"memory"`,
+    /// `"web_search"`) — *not* the versioned `type` tag. Used by
+    /// [`ToolBox`] to route client-executed predefined
+    /// tools (like [`memory`](Self::Memory)) by their fixed, un-namespaced name.
+    ///
     /// A client toolset's is its calls' [`toolset_name`](Use::toolset_name):
     /// their [`name`](Use::name) is a member's, like `"left_click"`. An
     /// [`McpToolset`](Self::McpToolset) has no name of its own; this is its
@@ -494,8 +506,12 @@ impl ServerMethodDef {
             Self::McpToolset(c) => &c.mcp_server_name,
             Self::WebSearch(_) => "web_search",
             Self::WebFetch(_) => "web_fetch",
-            Self::ToolSearchRegex(_) => "tool_search_tool_regex",
-            Self::ToolSearchBm25(_) => "tool_search_tool_bm25",
+            Self::ToolSearchRegex(_) | Self::ToolSearchRegexLatest(_) => {
+                "tool_search_tool_regex"
+            }
+            Self::ToolSearchBm25(_) | Self::ToolSearchBm25Latest(_) => {
+                "tool_search_tool_bm25"
+            }
             Self::CodeExecution(_) => "code_execution",
             Self::Wait(_) => Wait::NAME,
             #[cfg(feature = "memory")]
@@ -517,8 +533,12 @@ impl ServerMethodDef {
         match self {
             Self::WebSearch(c) => c.cache_control.as_ref(),
             Self::WebFetch(c) => c.cache_control.as_ref(),
-            Self::ToolSearchRegex(c) => c.cache_control.as_ref(),
-            Self::ToolSearchBm25(c) => c.cache_control.as_ref(),
+            Self::ToolSearchRegex(c) | Self::ToolSearchRegexLatest(c) => {
+                c.cache_control.as_ref()
+            }
+            Self::ToolSearchBm25(c) | Self::ToolSearchBm25Latest(c) => {
+                c.cache_control.as_ref()
+            }
             Self::CodeExecution(c) => c.cache_control.as_ref(),
             Self::Wait(c) => c.cache_control.as_ref(),
             Self::McpToolset(c) => c.cache_control.as_ref(),
@@ -546,8 +566,12 @@ impl ServerMethodDef {
         match self {
             Self::WebSearch(c) => c.cache_control = Some(cache_control),
             Self::WebFetch(c) => c.cache_control = Some(cache_control),
-            Self::ToolSearchRegex(c) => c.cache_control = Some(cache_control),
-            Self::ToolSearchBm25(c) => c.cache_control = Some(cache_control),
+            Self::ToolSearchRegex(c) | Self::ToolSearchRegexLatest(c) => {
+                c.cache_control = Some(cache_control)
+            }
+            Self::ToolSearchBm25(c) | Self::ToolSearchBm25Latest(c) => {
+                c.cache_control = Some(cache_control)
+            }
             Self::CodeExecution(c) => c.cache_control = Some(cache_control),
             Self::Wait(c) => c.cache_control = Some(cache_control),
             Self::McpToolset(c) => c.cache_control = Some(cache_control),
@@ -2336,6 +2360,9 @@ pub struct CustomMethodDef {
     /// Name of the function. This should be in a `Tool::function` format.
     pub name: Cow<'static, str>,
     /// Description of the tool. The model will use this as documentation.
+    /// Empty (then not sent) in a definition someone else wrote without one:
+    /// the API takes that, but [`MethodBuilder::build`] doesn't.
+    #[serde(default, skip_serializing_if = "str::is_empty")]
     pub description: Cow<'static, str>,
     /// Input schema for the tool. See [tool use guide] for more information.
     /// The schema is not validated by this crate but should conform to the
@@ -2385,6 +2412,14 @@ pub struct CustomMethodDef {
     /// [`Error::MessageAssembly`]: crate::stream::Error::MessageAssembly
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eager_input_streaming: Option<bool>,
+    /// Example inputs that show the model how to call the tool: which optional
+    /// fields go together, say, or a format. Each has to match the
+    /// [`schema`](Self::schema), and costs its input tokens. Set with
+    /// [`MethodBuilder::input_examples`]. See [tool use examples].
+    ///
+    /// [tool use examples]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#providing-tool-use-examples>
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_examples: Option<Vec<serde_json::Value>>,
     /// Which contexts may invoke this tool — the
     /// [`allowed_callers`](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling)
     /// field. [`None`] (omitted) means the API's default of `["direct"]`. List
@@ -2427,6 +2462,7 @@ impl crate::markdown::ToMarkdown for CustomMethodDef {
                     | "strict"
                     | "defer_loading"
                     | "eager_input_streaming"
+                    | "input_examples"
                     | "allowed_callers"
             )
         });
@@ -2471,11 +2507,11 @@ mod received {
     pub struct Received(pub(super) super::MethodBuilder);
 
     /// A [`MethodBuilder`](super::MethodBuilder)'s shape, narrowed by what
-    /// `build_structural` checks: a non-empty `name` and `description`, and an
-    /// `input_schema` that is a non-empty object whose `properties` (if any)
-    /// is an object and `required` (if any) an array of strings. The one check
-    /// a schema can't state — each `required` key names a property — stays
-    /// the deserializer's.
+    /// `build_structural` checks: a non-empty `name`, and an `input_schema`
+    /// that is a non-empty object whose `properties` (if any) is an object and
+    /// `required` (if any) an array of strings. The one check a schema can't
+    /// state — each `required` key names a property — stays the
+    /// deserializer's.
     #[cfg(feature = "json-schema")]
     impl schemars::JsonSchema for Received {
         fn inline_schema() -> bool {
@@ -2497,9 +2533,7 @@ mod received {
                 .get_mut("properties")
                 .and_then(serde_json::Value::as_object_mut)
                 .expect("a struct schema has properties");
-            for name in ["name", "description"] {
-                properties[name]["minLength"] = 1.into();
-            }
+            properties["name"]["minLength"] = 1.into();
             let input = &mut properties["input_schema"];
             let structural = schemars::json_schema!({
                 "type": "object",
@@ -2557,6 +2591,7 @@ struct Foreign {
     /// Name of the tool.
     name: Cow<'static, str>,
     /// Description of the tool. The model uses this as documentation.
+    #[serde(default)]
     description: Cow<'static, str>,
     /// JSON Schema for the tool's input.
     input_schema: serde_json::Value,
@@ -2572,6 +2607,9 @@ struct Foreign {
     /// Whether a streamed call's input arrives unbuffered and unvalidated.
     #[serde(default)]
     eager_input_streaming: Option<bool>,
+    /// Example inputs, each matching the `input_schema`.
+    #[serde(default)]
+    input_examples: Option<Vec<serde_json::Value>>,
     /// Which contexts may invoke this tool.
     #[serde(default)]
     allowed_callers: Option<Vec<AllowedCaller>>,
@@ -2592,6 +2630,7 @@ impl<'de> Deserialize<'de> for MethodBuilder {
             strict,
             defer_loading,
             eager_input_streaming,
+            input_examples,
             allowed_callers,
         } = foreign;
 
@@ -2604,6 +2643,7 @@ impl<'de> Deserialize<'de> for MethodBuilder {
                 strict,
                 defer_loading,
                 eager_input_streaming,
+                input_examples,
                 allowed_callers,
             },
         })
@@ -2664,6 +2704,55 @@ impl MethodBuilder {
     pub fn eager_input_streaming(mut self, eager: bool) -> Self {
         self.tool.eager_input_streaming = Some(eager);
         self
+    }
+
+    /// Set the [`input_examples`] — inputs that show the model how to call the
+    /// tool — from anything that serializes to one. An empty iterator clears
+    /// them.
+    ///
+    /// ```
+    /// use misanthropic::tool::CustomMethodDef;
+    ///
+    /// #[derive(serde::Serialize)]
+    /// struct Search {
+    ///     query: &'static str,
+    ///     #[serde(skip_serializing_if = "Option::is_none")]
+    ///     lang: Option<&'static str>,
+    /// }
+    ///
+    /// let search = CustomMethodDef::builder("search")
+    ///     .description("Search the docs.")
+    ///     .string_param("query", "What to look for.", true)
+    ///     .string_param("lang", "Two letters. Any language if left out.", false)
+    ///     .input_examples([
+    ///         Search { query: "cache ttl", lang: Some("en") },
+    ///         Search { query: "Kontingent", lang: None },
+    ///     ])?
+    ///     .build()?;
+    /// # assert_eq!(search.input_examples.unwrap()[1].as_object().unwrap().len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// Not checked against the schema: the API answers most mismatches with
+    /// a 400.
+    ///
+    /// # Errors
+    /// If an example fails to serialize.
+    ///
+    /// [`input_examples`]: CustomMethodDef::input_examples
+    pub fn input_examples<T>(
+        mut self,
+        examples: impl IntoIterator<Item = T>,
+    ) -> std::result::Result<Self, serde_json::Error>
+    where
+        T: Serialize,
+    {
+        let examples = examples
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.tool.input_examples = (!examples.is_empty()).then_some(examples);
+        Ok(self)
     }
 
     /// Set [`allowed_callers`] — the contexts that may invoke this tool — from
@@ -2933,18 +3022,14 @@ impl MethodBuilder {
         Ok(def)
     }
 
-    /// Structural validation only: what a *received* definition gets.
+    /// Structural validation only: what a *received* definition gets. The API
+    /// doesn't require a description, so neither does this.
     fn build_structural(
         self,
     ) -> std::result::Result<CustomMethodDef, ToolBuildError> {
         if self.tool.name.is_empty() {
             crate::utils::cold_path();
             return Err(ToolBuildError::EmptyName);
-        }
-
-        if self.tool.description.is_empty() {
-            crate::utils::cold_path();
-            return Err(ToolBuildError::EmptyDescription);
         }
 
         if self.tool.schema.is_null() {
@@ -2969,7 +3054,12 @@ impl MethodBuilder {
         self,
         hint: &str,
     ) -> std::result::Result<CustomMethodDef, ToolBuildError> {
-        Self::check_order(self.build_structural()?, hint)
+        let def = self.build_structural()?;
+        if def.description.is_empty() {
+            crate::utils::cold_path();
+            return Err(ToolBuildError::EmptyDescription);
+        }
+        Self::check_order(def, hint)
     }
 
     /// Build the [`CustomMethodDef`], with some basic validation on the
@@ -3026,6 +3116,7 @@ impl CustomMethodDef {
                 strict: None,
                 defer_loading: None,
                 eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             },
         }
@@ -3045,6 +3136,7 @@ impl CustomMethodDef {
             strict: None,
             defer_loading: None,
             eager_input_streaming: None,
+            input_examples: None,
             allowed_callers: None,
         }
     }
@@ -3078,6 +3170,7 @@ impl CustomMethodDef {
             strict: None,
             defer_loading: None,
             eager_input_streaming: None,
+            input_examples: None,
             allowed_callers: None,
         }
     }
@@ -3264,6 +3357,16 @@ pub enum KnownCaller {
 }
 
 impl Caller {
+    /// The error that names this caller, if it is an [`Other`](Self::Other).
+    pub(crate) fn unknown(&self) -> Option<crate::response::UnknownError> {
+        match self {
+            Self::Other(raw) => Some(crate::response::UnknownError::Caller {
+                kind: crate::response::unknown::kind_of(raw),
+            }),
+            Self::Known(_) => None,
+        }
+    }
+
     /// The model called the tool directly (traditional tool use). Equivalent
     /// to the API omitting the `caller` field; see [`KnownCaller::Direct`].
     pub fn direct() -> Self {
@@ -5172,6 +5275,65 @@ mod tests {
         assert_eq!(json["eager_input_streaming"], true);
         let back: CustomMethodDef = serde_json::from_value(json).unwrap();
         assert_eq!(back, method);
+    }
+
+    /// Both accepted live (Haiku 4.5, 2026-12-23), by `tools` that this used
+    /// to change or refuse.
+    #[test]
+    fn a_received_definition_keeps_its_examples_and_may_lack_a_description() {
+        let request: serde_json::Value = serde_json::from_str(include_str!(
+            "../test/data/requests/input_examples.json"
+        ))
+        .unwrap();
+        let wire = &request["tools"][0];
+        let def: MethodDef = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&def).unwrap(), *wire);
+        let examples = def.as_method().unwrap().input_examples.as_ref();
+        assert_eq!(examples.unwrap().len(), 2);
+
+        let mut bare = wire.clone();
+        bare.as_object_mut().unwrap().remove("description");
+        for import in [
+            CustomMethodDef::try_from(bare.clone()).unwrap(),
+            serde_json::from_value(bare.clone()).unwrap(),
+        ] {
+            assert_eq!(import.description, "");
+            assert_eq!(serde_json::to_value(import).unwrap(), bare);
+        }
+        // One of your own still needs it.
+        assert!(matches!(
+            CustomMethodDef::try_from_checked(bare),
+            Err(ToolBuildError::EmptyDescription)
+        ));
+    }
+
+    /// The API takes these for the latest dated version (Haiku 4.5,
+    /// 2026-12-23). They stay as they came: the `type` is part of the cached
+    /// prefix.
+    #[test]
+    fn undated_tool_search_stays_undated() {
+        for (name, undated) in [
+            (
+                "tool_search_tool_regex",
+                ServerMethodDef::ToolSearchRegexLatest(ToolSearch::regex()),
+            ),
+            (
+                "tool_search_tool_bm25",
+                ServerMethodDef::ToolSearchBm25Latest(ToolSearch::bm25()),
+            ),
+        ] {
+            let mut def: MethodDef = crate::utils::roundtrip(&format!(
+                r#"{{"type":"{name}","name":"{name}"}}"#
+            ));
+            assert_eq!(def, MethodDef::Server(undated));
+            assert_eq!(def.name(), name);
+            def.cache_with(crate::prompt::message::CacheControl::one_hour());
+            assert!(def.is_cached());
+            assert_eq!(serde_json::to_value(&def).unwrap()["type"], name);
+        }
+        // Ours are still the dated ones.
+        let ours: MethodDef = ToolSearch::regex().into();
+        assert_eq!(ours, ServerMethodDef::tool_search_regex().into());
     }
 
     #[test]

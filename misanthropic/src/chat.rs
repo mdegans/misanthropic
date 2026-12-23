@@ -24,8 +24,12 @@
 //!   never matched the output format's or a strict tool's schema. The whole
 //!   turn is discarded.
 //! - [`Compaction`](Stop::Compaction): a summary, not a turn.
+//! - [`Prewarm`](Stop::Prewarm): no turn, as the prompt asked for no output.
 //! - [`NoResumptionToken`](Stop::NoResumptionToken): a paused turn of a
 //!   [`resumable`](Prompt::resumable) prompt that can't be continued.
+//! - [`UnknownContent`](Stop::UnknownContent): a turn that calls tools and
+//!   holds something this crate doesn't know, which may be one more call.
+//!   With [`Chat::deny_unknown`], any turn that holds such a thing.
 //! - [`Unusable`](Stop::Unusable): a finished turn — a `refusal` above all —
 //!   that still calls client tools or leaves a server tool in flight. A
 //!   refusal can cut either short.
@@ -179,6 +183,27 @@ pub enum Stop {
         .0.stop_reason
     )]
     UnknownStopReason(Box<response::Message>),
+    /// A turn that holds something this crate doesn't know. Nothing was seated
+    /// or run, and the whole turn is dropped (with any paused turn it
+    /// continued). It stops the run when the turn
+    ///
+    /// - calls client tools, or stopped to have them called: the unknown
+    ///   block (here or in the paused turn it continues) or delta may be a
+    ///   call too, or part of one, and then not every call would be answered;
+    /// - holds a block that arrived in pieces, which can't be sent back
+    ///   ([`UnknownBlock::is_unassembled`]);
+    /// - is any that [`has_unknown`], with [`Chat::deny_unknown`].
+    ///
+    /// Any other such turn is seated, with a warning in the log.
+    ///
+    /// [`UnknownBlock::is_unassembled`]: response::UnknownBlock::is_unassembled
+    /// [`has_unknown`]: response::Message::has_unknown
+    #[error(
+        "the model's turn holds something this crate doesn't know{}; nothing \
+         was seated or run",
+        .0.unknown().map(|e| format!(" ({e})")).unwrap_or_default()
+    )]
+    UnknownContent(Box<response::Message>),
     /// A [`Compaction`](Disposition::Compaction), not a turn: the summary a
     /// [`Prompt::compaction`] asked for, or a [`Compact`] edit that wrote
     /// none. Nothing was seated: the prompt is exactly as sent, and resuming
@@ -207,6 +232,14 @@ pub enum Stop {
         .0.stop_reason
     )]
     Compaction(Box<response::Message>),
+    /// The answer to a [pre-warm]: the prompt's
+    /// [`max_tokens`](Prompt::max_tokens) is 0, so the API wrote the cache
+    /// and generated nothing. Nothing was seated: the prompt is exactly as
+    /// sent. Set `max_tokens`, and resume for the answer.
+    ///
+    /// [pre-warm]: Prompt::prewarm
+    #[error("max_tokens is 0, so the cache was written and nothing generated")]
+    Prewarm(Box<response::Message>),
     /// A [`Paused`](Disposition::Paused) turn of a [`resumable`] prompt that
     /// came without a token ([`Message::resumption_token`]): the API
     /// refuses to go on from it. The whole turn is dropped, for a resume to
@@ -226,7 +259,8 @@ pub enum Stop {
     /// `stop_sequence` above all — that still calls client tools, or leaves
     /// a server tool in flight (its own, or the paused turn's it continued):
     /// a refusal can cut either short, and a stop sequence matched in a
-    /// call's input truncates it. Nothing runs and the whole turn is
+    /// call's input truncates it. Or a [`ToolUse`](Disposition::ToolUse) turn
+    /// without a client call to answer. Nothing runs and the whole turn is
     /// dropped (with any paused turn it continued), never stripped —
     /// stripping could strand a `server_tool_use`. Inspect its
     /// [`stop_reason`](response::Message::stop_reason) and resume.
@@ -258,7 +292,8 @@ pub enum Stop {
     /// too — so the offending request was never sent. The one reply that
     /// may have been paid for and lost is one the window still can't mark
     /// once seated (reshaped by the [`on_assistant`](Chat::on_assistant)
-    /// hook, or ending in a server-tool result): it is taken back, unseated.
+    /// hook, or ending where no marker fits, like a lone unknown block): it is
+    /// taken back, unseated.
     ///
     /// What else is taken back depends on when. Refused before a round's
     /// first request, the beat that request would have carried is dropped,
@@ -308,8 +343,6 @@ impl<State> std::fmt::Debug for Parts<State> {
 /// answers the prompt before asking for the next beat.
 ///
 /// ```
-/// use std::num::NonZeroU32;
-///
 /// use misanthropic::{
 ///     Prompt, Transport,
 ///     chat::{BoxError, Chat, Stop},
@@ -341,9 +374,8 @@ impl<State> std::fmt::Debug for Parts<State> {
 ///             return Err(error.into());
 ///         };
 ///         // Nothing was seated or run: raise the limit and resume.
-///         let two = NonZeroU32::new(2).unwrap();
-///         let max_tokens = error.prompt.max_tokens.saturating_mul(two);
-///         error.prompt.max_tokens = max_tokens;
+///         let doubled = error.prompt.max_tokens.saturating_mul(2);
+///         error.prompt.max_tokens = doubled;
 ///         (chat, _) = error.resume(transport.clone());
 ///     }
 /// }
@@ -484,6 +516,8 @@ struct Config<State> {
     /// [`Quirks`](crate::Quirks) once, up front.
     cache: Option<CacheControl>,
     on_assistant: Option<Hook<State>>,
+    /// Stop at anything unknown — see [`Chat::deny_unknown`].
+    deny_unknown: bool,
     /// Cumulative token-usage sink — see [`track_usage`](Chat::track_usage).
     usage: Option<Arc<Mutex<TokenCounts>>>,
 }
@@ -495,6 +529,7 @@ impl<State> Default for Config<State> {
             budget_policy: BudgetPolicy::default(),
             cache: None,
             on_assistant: None,
+            deny_unknown: false,
             usage: None,
         }
     }
@@ -558,6 +593,15 @@ impl<State, T: Transport> Chat<State, T> {
     /// caching (the prior behavior: callers pre-configure the prompt).
     pub fn cache(mut self, cache_control: CacheControl) -> Self {
         self.config.cache = Some(cache_control);
+        self
+    }
+
+    /// Stop with [`Stop::UnknownContent`] at any response that
+    /// [`has_unknown`](response::Message::has_unknown) things, before it is
+    /// seated. Without this, only a turn that calls tools stops so, and
+    /// another is seated with a warning.
+    pub fn deny_unknown(mut self) -> Self {
+        self.config.deny_unknown = true;
         self
     }
 
@@ -932,6 +976,9 @@ impl<State, T: Transport> Chat<State, T> {
                     );
                     return Err(Stop::Compaction(Box::new(response)));
                 }
+                Disposition::Done if response.is_prewarm() => {
+                    return Err(Stop::Prewarm(Box::new(response)));
+                }
                 Disposition::Done if self.unusable_done(&response) => {
                     return Err(self.unusable(response, paused_at));
                 }
@@ -948,6 +995,14 @@ impl<State, T: Transport> Chat<State, T> {
                 Disposition::Paused => true,
                 Disposition::ToolUse | Disposition::Done => false,
             };
+            if self.refuses_unknown(&response) {
+                return Err(self.unknown_content(response, paused_at));
+            }
+            if response.disposition().is_tool_use()
+                && !self.calls_client_tools(&response)
+            {
+                return Err(self.unusable(response, paused_at));
+            }
             let token = response.resumption_token().cloned();
             let container = response.container.map(|c| c.id);
 
@@ -1145,6 +1200,77 @@ impl<State, T: Transport> Chat<State, T> {
             || turn.unfinished_server_tool_uses().next().is_some()
     }
 
+    /// Whether `response`, with the paused turn it continues, has a client
+    /// call.
+    fn calls_client_tools(&self, response: &response::Message) -> bool {
+        self.continued_turn()
+            .chain([&response.inner.content])
+            .flat_map(|content| content.iter().cloned())
+            .collect::<Content>()
+            .tool_uses()
+            .next()
+            .is_some()
+    }
+
+    /// The content of the assistant turn the next response continues, if one
+    /// is paused.
+    fn continued_turn(&self) -> impl Iterator<Item = &Content> {
+        self.prompt
+            .last_turn()
+            .filter(|tail| tail.role == Role::Assistant)
+            .map(|tail| &tail.content)
+            .into_iter()
+    }
+
+    /// Whether what `response` holds that this crate doesn't know stops the
+    /// run — see [`Stop::UnknownContent`]. Says so if it doesn't.
+    fn refuses_unknown(&self, response: &response::Message) -> bool {
+        let Some(unknown) = response.unknown() else {
+            // Of a paused turn it was let through with, before any call.
+            return self.dispatches(response)
+                && self.continued_turn().any(holds_unknown);
+        };
+        let content = &response.inner.content;
+        let a_call =
+            holds_unknown(content) || !response.unknown_deltas.is_empty();
+        let pieces = content.unknown_blocks();
+        let refuses = self.config.deny_unknown
+            || pieces.iter().any(|block| block.is_unassembled())
+            || self.dispatches(response)
+                && (a_call || self.continued_turn().any(holds_unknown));
+        if !refuses {
+            log::warn!(
+                "seating a turn with something unknown in it: {unknown}"
+            );
+        }
+        refuses
+    }
+
+    /// Whether seating `response` would have client tools run, or should.
+    fn dispatches(&self, response: &response::Message) -> bool {
+        response.disposition().is_tool_use()
+            || response.inner.content.tool_uses().next().is_some()
+    }
+
+    /// A turn with [something unknown in it](Self::refuses_unknown): nothing
+    /// runs, and the whole turn goes, as for [`Self::unusable`].
+    fn unknown_content(
+        &mut self,
+        response: response::Message,
+        paused_at: Option<usize>,
+    ) -> Stop {
+        cold_path();
+        log::warn!(
+            "turn holds something unknown ({:?}): running nothing, handing \
+             back without seating it",
+            response.unknown()
+        );
+        match self.drop_turn(paused_at) {
+            Ok(()) => Stop::UnknownContent(Box::new(response)),
+            Err(error) => error,
+        }
+    }
+
     /// A finished turn [the driver can't seat](Self::unusable_done): nothing
     /// runs, and the whole turn goes — with the paused turn it continued
     /// (from `paused_at`), so the prompt ends where the caller left it.
@@ -1313,7 +1439,7 @@ impl<State, T: Transport> Chat<State, T> {
     /// the turn to come), so a turn the window can't legally mark is
     /// refused before it is paid for. One that still can't be, once seated —
     /// reshaped by the [`on_assistant`](Chat::on_assistant) hook, or ending
-    /// where no marker fits (a server-tool result) — is taken back
+    /// where no marker fits (a lone unknown block) — is taken back
     /// ([`Stop::Cache`]).
     fn seat_assistant(
         &mut self,
@@ -1476,8 +1602,14 @@ impl<State, T: Transport> Chat<State, T> {
             Disposition::Compaction => {
                 Err(Stop::Compaction(Box::new(response)))
             }
+            Disposition::Done if response.is_prewarm() => {
+                Err(Stop::Prewarm(Box::new(response)))
+            }
             Disposition::Done if self.unusable_done(&response) => {
                 Err(self.unusable(response, None))
+            }
+            _ if self.refuses_unknown(&response) => {
+                Err(self.unknown_content(response, None))
             }
             // A paused wrap-up (on a server tool, or a compaction) has no
             // budget left to go on with: not seated.
@@ -1527,6 +1659,12 @@ impl<State, T: Transport> Chat<State, T> {
     fn seat(&mut self, message: impl Into<Message>) -> Result<Seated, Stop> {
         Ok(self.prompt.seat(message, &mut self.pending_system)?)
     }
+}
+
+/// Whether one of the blocks is unknown, and so may be a call. One in an MCP
+/// server's result is not: that is only read.
+fn holds_unknown(content: &Content) -> bool {
+    content.iter().any(Block::is_other)
 }
 
 /// The system messages among `messages`, each with its own settings.
@@ -1618,6 +1756,7 @@ mod tests {
                 strict: None,
                 defer_loading: None,
                 eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]
         }
@@ -2825,7 +2964,7 @@ mod tests {
 
         // Resume with more room: answered at once, no beat needed.
         let mut error = error;
-        error.prompt.max_tokens = std::num::NonZeroU32::new(8192).unwrap();
+        error.prompt.max_tokens = 8192;
         let (chat, ()) = error.resume(transport.clone());
         let (Parts { prompt, .. }, ()) =
             futures::executor::block_on(chat.run((), beats(vec![]))).unwrap();
@@ -2835,6 +2974,38 @@ mod tests {
         let requests = transport.requests();
         assert_eq!(requests[0]["messages"], requests[1]["messages"]);
         assert_eq!(requests[1]["max_tokens"], 8192);
+    }
+
+    /// A prompt that asks for no output gets no turn: say so, rather than
+    /// carry on as if the model had nothing to say.
+    #[cfg(feature = "mock")]
+    #[test]
+    fn a_prewarm_hands_back() {
+        use crate::mock::{self, MockTransport};
+
+        let warmed: response::Message = serde_json::from_str(include_str!(
+            "../test/data/prewarm/written.response.json"
+        ))
+        .unwrap();
+        let transport = Arc::new(
+            MockTransport::new()
+                .then(mock::message(warmed))
+                .then(mock::text("done")),
+        );
+        let prompt = Prompt::default().max_tokens(0);
+        let chat = Chat::new(transport.clone(), prompt, ToolBox::new());
+
+        let mut error =
+            futures::executor::block_on(chat.run((), beats(vec![user("go")])))
+                .unwrap_err();
+        assert!(matches!(error.kind, Stop::Prewarm(_)), "{}", error.kind);
+        assert_eq!(error.prompt.messages.len(), 1);
+
+        error.prompt.max_tokens = 64;
+        let (chat, ()) = error.resume(transport);
+        let (Parts { prompt, .. }, ()) =
+            futures::executor::block_on(chat.run((), beats(vec![]))).unwrap();
+        assert_eq!(prompt.messages[1].content.to_string(), "done");
     }
 
     /// A clipped resume of a paused turn hands back the prompt as sent — the

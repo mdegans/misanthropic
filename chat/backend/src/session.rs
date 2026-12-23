@@ -126,7 +126,7 @@ impl Session {
             prompt.model = model.clone().into();
         }
         if let Some(max_tokens) = options.max_tokens {
-            prompt.max_tokens = max_tokens;
+            prompt.max_tokens = max_tokens.get();
         }
         if let Some(choice) = &options.tool_choice {
             prompt.tool_choice = Some(choice.clone());
@@ -154,7 +154,15 @@ impl Session {
             prompt.model = model.clone().into();
         }
         if let Some(max_tokens) = options.max_tokens {
-            prompt.max_tokens = max_tokens;
+            prompt.max_tokens = max_tokens.get();
+        } else if prompt.max_tokens == 0 {
+            // A saved cache pre-warm, which asks for no answer.
+            prompt.max_tokens = Prompt::default().max_tokens;
+            notes.push(format!(
+                "The prompt asked for no output (max_tokens 0); it is set to \
+                 {}.",
+                prompt.max_tokens
+            ));
         }
         let has_tools = prompt.tools.as_ref().is_some_and(|t| !t.is_empty());
         if options.clear_tools {
@@ -482,7 +490,7 @@ impl Session {
             server_tools,
             tool_choice: describe_choice(self.prompt.tool_choice.as_ref()),
             server_tools_run,
-            max_tokens: self.prompt.max_tokens.get(),
+            max_tokens: self.prompt.max_tokens,
             dump: self.dump.as_ref().map(|path| path.display().to_string()),
             endpoint: self.settings.endpoint.clone(),
             notes: self
@@ -677,7 +685,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(session.prompt.model.to_string(), "claude-haiku-5-5");
-        assert_eq!(session.prompt.max_tokens.get(), 1000);
+        assert_eq!(session.prompt.max_tokens, 1000);
         assert!(matches!(
             session.prompt.tool_choice,
             Some(tool::Choice::Auto { .. })

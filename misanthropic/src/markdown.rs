@@ -19,6 +19,7 @@ pub const DEFAULT_OPTIONS: Options = Options {
     label_thoughts: false,
     settings: false,
     separators: false,
+    unknown: false,
 };
 
 /// Verbose [`Options`]
@@ -37,6 +38,7 @@ pub const VERBOSE_OPTIONS: Options = Options {
     label_thoughts: false,
     settings: false,
     separators: false,
+    unknown: true,
 };
 
 mod serde_inner {
@@ -122,7 +124,8 @@ pub struct Options {
     /// [`tool_use`]: Options::tool_use
     /// [`tool_results`]: Options::tool_results
     pub readable_tools: bool,
-    /// Include a [`Prompt`]'s tool definitions, after the system prompt
+    /// Include a [`Prompt`]'s tool definitions, after the system prompt, and
+    /// each tool offered or withdrawn later, where it was
     ///
     /// [`Prompt`]: crate::prompt::Prompt
     pub tools: bool,
@@ -141,6 +144,11 @@ pub struct Options {
     /// A horizontal rule before each message's heading, so a message's
     /// start can't be mistaken for a heading inside the content before it
     pub separators: bool,
+    /// Mark where there is a block this crate doesn't know
+    /// ([`Block::Other`]), by its `type`. What it says is never rendered.
+    ///
+    /// [`Block::Other`]: crate::prompt::message::Block::Other
+    pub unknown: bool,
 }
 
 impl Options {
@@ -237,10 +245,19 @@ impl Options {
         self
     }
 
+    /// Set [`unknown`] to true
+    ///
+    /// [`unknown`]: Options::unknown
+    pub fn with_unknown(mut self) -> Self {
+        self.unknown = true;
+        self
+    }
+
     /// Everything a reader needs to see exactly what a model was sent: the
     /// system prompt, the settings, tool definitions, calls and results
     /// (readable), labelled thinking and compaction summaries, with text
-    /// verbatim and each message set off by a rule. No attributes.
+    /// verbatim and each message set off by a rule. No attributes. A block
+    /// this crate doesn't know ([`Block::Other`]) is named, not shown.
     ///
     /// Left out, as they have no text: how long a system message lasts
     /// ([`clear_at`]), a message that only sets the [`effort`], and where a
@@ -249,6 +266,7 @@ impl Options {
     /// [`clear_at`]: crate::prompt::SystemMessage::clear_at
     /// [`effort`]: crate::prompt::SystemMessage::effort
     /// [`Block::Fallback`]: crate::prompt::message::Block::Fallback
+    /// [`Block::Other`]: crate::prompt::message::Block::Other
     pub fn transcript() -> Self {
         Self {
             attrs: false,
@@ -562,6 +580,7 @@ mod tests {
                 strict: None,
                 defer_loading: None,
                 eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]),
             messages: vec![
@@ -611,6 +630,23 @@ mod tests {
         );
     }
 
+    /// The settings are for a reader, who gets no token to spend.
+    #[test]
+    fn settings_leave_out_tokens() {
+        use crate::prompt::{Prompt, ResumptionToken};
+
+        let prompt = Prompt::user("Hi!")
+            .fallback_credit_token("s3cr3t")
+            .resumption(ResumptionToken::from("s3cr3t"));
+        let options = Options {
+            settings: true,
+            ..Options::default()
+        };
+        let md = prompt.markdown_custom(options).unwrap().to_string();
+        assert!(md.contains("\"resumption\""), "{md}");
+        assert!(!md.contains("s3cr3t"), "{md}");
+    }
+
     /// A message of several results is headed Tool even when its last is an
     /// error; each result says its own. Verbatim text is set off from the
     /// next block by a blank line. A definition is shown whole.
@@ -642,6 +678,7 @@ mod tests {
                 strict: Some(true),
                 defer_loading: None,
                 eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]),
             messages: vec![Message::new(Role::User, results)],

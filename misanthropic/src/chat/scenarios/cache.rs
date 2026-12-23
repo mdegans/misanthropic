@@ -55,10 +55,7 @@
 //! - `simulated_*`: offline, through a [`MockTransport`] standing in for a
 //!   healthy cache and a broken one.
 
-use std::{
-    num::NonZeroU32,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
@@ -177,7 +174,7 @@ struct Script {
     /// `max_tokens` on a local server: room for a model's thinking, less
     /// where the conversation must leave room in the context for it.
     #[cfg(feature = "blallama")]
-    local_max_tokens: NonZeroU32,
+    local_max_tokens: u32,
 }
 
 /// Ten beats, four with a tool round: the conversation stays around a
@@ -187,7 +184,7 @@ const SHORT: Script = Script {
     logbook: false,
     input_cap: 1024,
     #[cfg(feature = "blallama")]
-    local_max_tokens: NonZeroU32::new(8192).unwrap(),
+    local_max_tokens: 8192,
 };
 
 /// Twenty beats, twelve with a tool round, nine of them reading ten days
@@ -202,7 +199,7 @@ const LONG: Script = Script {
     logbook: true,
     input_cap: 2048,
     #[cfg(feature = "blallama")]
-    local_max_tokens: NonZeroU32::new(4096).unwrap(),
+    local_max_tokens: 4096,
 };
 
 /// [`SHORT`]'s beats. Four ask for a tool (`ledger`, `stores`), which a
@@ -573,7 +570,7 @@ fn requests(log: &Log, counted: Option<&[Counted]>) -> Vec<Request> {
                 written: counts.cache_creation_input_tokens,
                 read: counts.cache_read_input_tokens,
                 counted: counted.map(|counted| counted[n].clone()),
-                max_tokens: u64::from(log.sent[n].max_tokens.get()),
+                max_tokens: u64::from(log.sent[n].max_tokens),
                 output: counts.output_tokens,
                 millis: elapsed.as_secs_f64() * 1e3,
             }
@@ -1150,9 +1147,7 @@ mod anthropic {
             return;
         }
         let client = Client::new(crate::utils::load_api_key().await).unwrap();
-        let base = Prompt::default()
-            .model(Id::Haiku45)
-            .max_tokens(NonZeroU32::new(512).unwrap());
+        let base = Prompt::default().model(Id::Haiku45).max_tokens(512);
         let transport = Checked::new(Retrying(client));
         let log = scenario(transport, base, script, ANTHROPIC).await;
         assert_caches(&log, None, script, ANTHROPIC);

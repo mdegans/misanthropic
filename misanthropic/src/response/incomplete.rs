@@ -156,6 +156,21 @@ impl IncompleteBlock {
 }
 
 impl IncompleteBlock {
+    /// The first thing in the block this crate doesn't know, itself included.
+    pub(crate) fn unknown(&self) -> Option<super::UnknownError> {
+        match self {
+            Self::Other(raw) => Some(super::UnknownError::Block {
+                kind: super::unknown::kind_of(raw),
+            }),
+            Self::Text { citations, .. } => {
+                citations.iter().flatten().find_map(Citation::unknown)
+            }
+            Self::ToolUse { caller, .. }
+            | Self::ServerToolUse { caller, .. } => caller.as_ref()?.unknown(),
+            Self::Thought { .. } | Self::McpToolUse { .. } => None,
+        }
+    }
+
     /// What `block` is when the response stops inside it, given the
     /// `partial_json` streamed for a call's input. `None` for a block the
     /// API doesn't show the part of, like a redacted thought.
@@ -184,6 +199,10 @@ impl IncompleteBlock {
                 server_name,
                 partial_json: partial_json.into(),
             },
+            // Its opening and its deltas, under its own `type`.
+            Block::Other(block) => {
+                Self::Other(serde_json::to_value(block).ok()?)
+            }
             _ => return None,
         })
     }

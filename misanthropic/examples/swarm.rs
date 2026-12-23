@@ -60,7 +60,6 @@ mod utils;
 
 use std::{
     collections::HashMap,
-    num::NonZeroU32,
     sync::{Arc, Mutex},
 };
 
@@ -85,7 +84,7 @@ use utils::{BoxError, BudgetPolicy, Printer};
 const BOSS: &str = "boss";
 /// The most a worker's `max_tokens` grows to when its turns clip — Sonnet
 /// 4.6's output ceiling.
-const WORKER_CEILING: NonZeroU32 = NonZeroU32::new(64_000).unwrap();
+const WORKER_CEILING: u32 = 64_000;
 /// How many unusable turns (a refusal that still called tools) a worker
 /// resumes past before it gives up.
 const MAX_REFUSALS: usize = 3;
@@ -468,7 +467,7 @@ async fn main() -> Result<(), BoxError> {
     let worker_max_tokens = cli
         .common
         .max_tokens
-        .unwrap_or(NonZeroU32::new(16_384).unwrap());
+        .map_or(16_384, std::num::NonZeroU32::get);
     let (quit, _) = tokio::sync::watch::channel(false);
     let mut swarm = tokio::task::JoinSet::new();
     for (name, toolbox) in worker_boxes {
@@ -512,8 +511,7 @@ async fn main() -> Result<(), BoxError> {
                 let max_tokens = error.prompt.max_tokens;
                 let resume = match &error.kind {
                     Stop::Clipped(_) if max_tokens < WORKER_CEILING => {
-                        let two = NonZeroU32::new(2).unwrap();
-                        let room = max_tokens.saturating_mul(two);
+                        let room = max_tokens.saturating_mul(2);
                         error.prompt.max_tokens = room.min(WORKER_CEILING);
                         true
                     }

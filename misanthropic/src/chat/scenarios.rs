@@ -15,7 +15,6 @@ mod live;
 
 use std::{
     collections::VecDeque,
-    num::NonZeroU32,
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
 };
@@ -537,6 +536,7 @@ enum Kind {
     Discarded,
     Unknown,
     Compaction,
+    Prewarm,
     NoToken,
     Unusable,
     Transport,
@@ -551,8 +551,11 @@ impl Kind {
         match stop {
             Stop::Clipped(_) => Kind::Clipped,
             Stop::SchemaEnforcementFailed(_) => Kind::Discarded,
-            Stop::UnknownStopReason(_) => Kind::Unknown,
+            Stop::UnknownStopReason(_) | Stop::UnknownContent(_) => {
+                Kind::Unknown
+            }
             Stop::Compaction(_) => Kind::Compaction,
+            Stop::Prewarm(_) => Kind::Prewarm,
             Stop::NoResumptionToken(_) => Kind::NoToken,
             Stop::Unusable(_) => Kind::Unusable,
             Stop::Transport(_) => Kind::Transport,
@@ -867,9 +870,7 @@ where
             break (error.prompt, error.pending, error.state);
         }
         if let Stop::Clipped(_) = error.kind {
-            let two = NonZeroU32::new(2).unwrap();
-            error.prompt.max_tokens =
-                error.prompt.max_tokens.saturating_mul(two);
+            error.prompt.max_tokens *= 2;
         }
         (chat, tally) = error.resume(transport.clone());
     };
@@ -1257,10 +1258,7 @@ fn rows() -> Vec<Row> {
         // Clips: never seated, never dispatched.
         row("clip_first_round")
             .live()
-            .prompt(|p| {
-                p.max_tokens(NonZeroU32::new(16).unwrap())
-                    .tool_choice(Choice::any())
-            })
+            .prompt(|p| p.max_tokens(16).tool_choice(Choice::any()))
             .beats([
                 "Use the echo tool to echo the full first paragraph of the \
                  US Declaration of Independence.",
@@ -1308,7 +1306,7 @@ fn rows() -> Vec<Row> {
                 let [first, second] = &run.log.sent[..] else {
                     panic!("two requests");
                 };
-                assert_eq!(second.max_tokens.get(), 2 * first.max_tokens.get());
+                assert_eq!(second.max_tokens, 2 * first.max_tokens);
                 let wire = |p: &Prompt| serde_json::to_value(&p.messages);
                 assert_eq!(wire(first).unwrap(), wire(second).unwrap());
             }),

@@ -7,7 +7,7 @@
 use super::{
     MAX_CACHE_CONTROLS_PER_REQUEST, Prompt,
     index::{BlockIndex, Index, IndexMut},
-    message::{CacheControl, CacheTtl},
+    message::{Block, CacheControl, CacheTtl},
 };
 
 /// Where a `cache_control` marker sits in a [`Prompt`]. The derived [`Ord`]
@@ -82,20 +82,33 @@ impl std::fmt::Display for Breakpoint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CacheError {
-    /// A tool result marked twice: on itself and on a block of its content,
-    /// or on two content blocks. Anthropic reads a marker in its content as
-    /// the result's own, so it takes one ("cache_control may not be
+    /// A tool result or a document marked twice: on itself and on a block of
+    /// its content, or on two content blocks. Anthropic reads a marker in its
+    /// content as its own, so it takes one ("cache_control may not be
     /// specified within `tool_result.content`. Instead, place it directly
-    /// on `tool_result`").
+    /// on `tool_result`", and likewise for `document.source.content`).
     #[error(
-        "{at}.tool_result.content.{block}: a tool_result takes one \
+        "{at}, content block {block}: a tool_result or document takes one \
          cache_control, on itself or on one block of its content"
     )]
     Nested {
-        /// The tool result.
+        /// The tool result or document.
         at: Breakpoint,
         /// Its first marked content block.
         block: usize,
+    },
+    /// An offered tool marked twice: on its [`Block::ToolAddition`] and in the
+    /// definition there ("set `cache_control` on the `tool_addition` block or
+    /// in its `definition`, not both").
+    ///
+    /// [`Block::ToolAddition`]: super::message::Block::ToolAddition
+    #[error(
+        "{at}: a tool_addition takes one cache_control, on itself or in its \
+         definition"
+    )]
+    OnToolAndBlock {
+        /// The tool addition.
+        at: Breakpoint,
     },
     /// More markers than Anthropic accepts — each marked block counts (a
     /// tool result marked in its content once), and the automatic slot
@@ -176,8 +189,8 @@ pub(super) struct Plan {
     fresh: Vec<Breakpoint>,
     /// Positions to unmark, to fit the budget.
     evicted: Vec<Breakpoint>,
-    /// A tool result the plan leaves marked twice — see
-    /// [`CacheError::Nested`].
+    /// A tool result or an offered tool the plan leaves marked twice — see
+    /// [`CacheError::Nested`] and [`CacheError::OnToolAndBlock`].
     nested: Option<CacheError>,
     cache_control: CacheControl,
 }
@@ -206,8 +219,8 @@ impl Plan {
 impl Prompt {
     /// Check this request's `cache_control` markers against the rules
     /// Anthropic rejects a request for (see [`CacheError`]): one per tool
-    /// result, on it or on one block of its content (which counts as the
-    /// result's own); at most 4, counting the automatic slot; no 1-hour
+    /// result or document, on it or on one block of its content (which counts
+    /// as its own); at most 4, counting the automatic slot; no 1-hour
     /// marker after a 5-minute one, in `tools` → `system` → `messages`
     /// order with the automatic slot last; and an automatic slot landing on
     /// a marked block matches its TTL.
@@ -233,7 +246,8 @@ impl Prompt {
 
     /// The message a marker meant for `messages[m]` goes in: the last one, at
     /// or before it, that can hold a cache entry. A [turn-scoped] message
-    /// can't, as it clears, and an effort-only one has no block.
+    /// can't, as it clears, an effort-only one has no block, and one that
+    /// ends in an unknown block needs another to hold it.
     ///
     /// [turn-scoped]: super::message::RoleMessage::is_turn_scoped
     pub(super) fn settled(&self, m: usize) -> usize {
@@ -241,7 +255,12 @@ impl Prompt {
             return m; // yet to come
         };
         upto.iter()
-            .rposition(|m| !m.is_turn_scoped() && !m.is_directive())
+            .rposition(|m| {
+                let content = &m.content;
+                let unknown = content.last().is_some_and(Block::is_other)
+                    && content.auto_cache_index().is_none();
+                !m.is_turn_scoped() && !m.is_directive() && !unknown
+            })
             .unwrap_or(m)
     }
 
@@ -283,19 +302,22 @@ impl Prompt {
         }
     }
 
-    /// Each tool result marked twice (see [`CacheError::Nested`]), naming
-    /// its first marked content block, as Anthropic's error does.
+    /// Each tool result or document marked twice (see [`CacheError::Nested`]),
+    /// naming its first marked content block, as Anthropic's error does, and
+    /// each offered tool ([`CacheError::OnToolAndBlock`]).
     fn nested(&self) -> impl Iterator<Item = CacheError> + '_ {
         self.messages.iter().enumerate().flat_map(|(m, message)| {
             let blocks = message.content.iter().enumerate();
             blocks.filter_map(move |(b, block)| {
-                let mut inner = block.content_cache_controls();
-                let (first, _) = inner.next()?;
+                let at = Breakpoint::Block(BlockIndex::Message((m, b)));
                 let own = block.cache_slot().is_some_and(Option::is_some);
-                (own || inner.next().is_some()).then_some(CacheError::Nested {
-                    at: Breakpoint::Block(BlockIndex::Message((m, b))),
-                    block: first,
-                })
+                if own && block.definition_cache_control().is_some() {
+                    return Some(CacheError::OnToolAndBlock { at });
+                }
+                let inner = block.content_cache_controls();
+                let (first, _) = *inner.first()?;
+                (own || inner.len() > 1)
+                    .then_some(CacheError::Nested { at, block: first })
             })
         })
     }
@@ -334,13 +356,17 @@ impl Prompt {
     }
 
     /// Where the automatic slot lands: the last block that isn't thinking,
-    /// the last tool when there is none. A server-tool result counts, though
-    /// the crate can't mark one: Anthropic lands the slot on it, and then a
+    /// the last tool when there is none. A server-tool result counts:
+    /// Anthropic lands the slot on it, and then a
     /// marker on the `server_tool_use` before it doesn't have to match
     /// (probed on `count_tokens`, 2026-09-30, with `web_search`,
     /// `web_fetch` and `bash_code_execution` results). Thinking it skips,
     /// matching the block before it, and turn-scoped system messages too
-    /// (probed likewise on Haiku 5.5, 2026-12-23).
+    /// (probed likewise on Haiku 5.5, 2026-12-23). Nor does the slot have to
+    /// match a marker in the definition of an offered tool, so that one is no
+    /// target. An unknown block is taken for a landing place too: only the
+    /// API can say, and that way none of its markers is refused here that it
+    /// might accept.
     fn auto_target(&self) -> Option<Breakpoint> {
         let messages = self.messages.iter().enumerate().rev();
         let messages = messages.filter(|(_, m)| !m.is_turn_scoped());
@@ -357,24 +383,25 @@ impl Prompt {
             .find(|(_, block)| {
                 !block.is_thought() && !block.is_redacted_thought()
             })
-            .map(|(at, _)| Breakpoint::Block(at))
-            .or_else(|| {
+            .map(|(at, block)| {
+                let inside = block.definition_cache_control().is_some();
+                (!inside).then_some(Breakpoint::Block(at))
+            })
+            .unwrap_or_else(|| {
                 let last = self.tools.as_ref()?.len().checked_sub(1)?;
                 Some(Breakpoint::Tool(last))
             })
     }
 
-    /// The last block of `messages[m]`, if it can carry a marker.
+    /// The last block of `messages[m]`, if it can carry a marker. See
+    /// [`Content::auto_cache_index`](super::message::Content).
     pub(super) fn message_end(&self, m: usize) -> Option<Breakpoint> {
         let message = self.messages.get(m)?;
-        let content = &message.content;
         if message.is_turn_scoped() {
             return None;
         }
-        let b = content.len().checked_sub(1)?;
-        content[b]
-            .cache_slot()
-            .map(|_| Breakpoint::Block(BlockIndex::Message((m, b))))
+        let b = message.content.auto_cache_index()?;
+        Some(Breakpoint::Block(BlockIndex::Message((m, b))))
     }
 
     /// Plan marking `targets` with `cache_control`, then sliding the message
@@ -451,7 +478,9 @@ impl Prompt {
         fresh.retain(|at| kept.contains(at));
         // Marking a tool result or evicting its marker clears its content's.
         let nested = self.nested().find(|error| {
-            let CacheError::Nested { at, .. } = error else {
+            let (CacheError::Nested { at, .. }
+            | CacheError::OnToolAndBlock { at }) = error
+            else {
                 return true;
             };
             !fresh.contains(at) && !evicted.contains(at)
@@ -519,18 +548,25 @@ impl Prompt {
 /// tail marker is what the next request hits. Then 1-hour markers — theirs
 /// are the entries still there after a pause of more than five minutes,
 /// and they must come first on the wire anyway — then, within a TTL, those
-/// of the other messages in `keep` (in its order, a message's last block
-/// first), then the newest.
+/// of the other messages in `keep` (in its order, each message's last marked
+/// block only), then the newest.
 fn kept(marks: &[Mark], keep: &[usize]) -> Vec<Breakpoint> {
     let (messages, prefix): (Vec<&Mark>, Vec<&Mark>) =
         marks.iter().partition(|mark| mark.message().is_some());
     let budget = MAX_CACHE_CONTROLS_PER_REQUEST.saturating_sub(prefix.len());
+    // A marker with a later one in its message ranks as outside the window:
+    // the later one covers it.
+    let covered = |mark: &Mark| {
+        messages
+            .iter()
+            .any(|m| m.message() == mark.message() && m.at > mark.at)
+    };
     let window = |mark: &Mark| {
         let m = mark.message();
         let at = keep.iter().position(|&k| Some(k) == m);
-        at.unwrap_or(keep.len())
+        at.filter(|_| !covered(mark)).unwrap_or(keep.len())
     };
-    let mut ranked: Vec<&Mark> = messages.into_iter().rev().collect();
+    let mut ranked: Vec<&Mark> = messages.iter().copied().rev().collect();
     let tail = keep.first().and_then(|&newest| {
         let mark = ranked.iter().find(|mark| mark.message() == Some(newest));
         mark.map(|mark| mark.at)
@@ -577,7 +613,7 @@ mod tests {
     use super::*;
     use crate::{
         CachedPrompt,
-        prompt::message::{Block, Content, Message, Role},
+        prompt::message::{Content, Message, Role},
         tool::{CustomMethodDef, MethodDef},
     };
 
@@ -1008,7 +1044,7 @@ mod tests {
 
         let prompt = prompt.unwrap();
         let end = &prompt.messages[2].content[0];
-        assert_eq!(end.content_cache_controls().count(), 0);
+        assert_eq!(end.content_cache_controls().len(), 0);
         assert!(matches!(
             end.cache_control().unwrap().ttl(),
             CacheTtl::OneHour
@@ -1096,8 +1132,194 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .starts_with("messages.2.content.1.tool_result.content.3: ")
+                .starts_with("messages.2.content.1, content block 3: ")
         );
+    }
+
+    /// A server tool's result takes a marker like any block, and so an
+    /// automatic one (`count_tokens` takes it on each, and counts, orders and
+    /// matches it, 2026-12-23). A `tool_reference` does too, where it is the
+    /// tool result's.
+    #[test]
+    fn server_tool_results_take_a_marker() {
+        let blocks = crate::prompt::message::tests::every_block();
+        let results = blocks.iter().filter(|b| b.is_server_tool_result());
+        let mut kinds = std::collections::BTreeSet::new();
+        for block in results {
+            let mut prompt = prompt(&[], &[&[None]]);
+            let turn = Message::new(Role::Assistant, vec![block.clone()]);
+            prompt.messages.push(turn);
+            let prompt = prompt.cache();
+            let marked = &prompt.messages[1].content[0];
+            assert!(marked.is_cached());
+            assert!(prompt.clone().auto_cache_1h().is_err(), "matched");
+
+            let json = serde_json::to_value(marked).unwrap();
+            assert_eq!(json["cache_control"]["type"], "ephemeral");
+            let read: Block = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(&read, marked);
+            kinds.insert(json["type"].to_string());
+        }
+        assert_eq!(kinds.len(), 8, "{kinds:?}");
+
+        let mut reference = Block::tool_reference("lookup");
+        assert!(reference.cache());
+        let mut result = crate::tool::Result::new("toolu_01", vec![reference]);
+        assert!(Block::from(result.clone()).is_cached());
+        result.cache_control = five();
+        let turn = Message::new(Role::User, vec![Block::from(result)]);
+        let mut prompt = Prompt::default();
+        prompt.messages.push(turn);
+        assert!(matches!(
+            prompt.check_cache(),
+            Err(CacheError::Nested { block: 0, .. })
+        ));
+    }
+
+    /// A turn that pauses, and is marked at the pause, is marked at its real
+    /// end once its continuation is seated: the pause ends in a server tool's
+    /// result, or in the call. The marker at the pause goes when there is no
+    /// room for it, before the window's own.
+    #[test]
+    fn a_continued_turn_is_marked_at_its_end() {
+        let read =
+            |json: &str| -> Block { serde_json::from_str(json).unwrap() };
+        let call = || {
+            read(include_str!(
+                "../../test/data/server_tools/server_tool_use.json"
+            ))
+        };
+        let result = || {
+            let mut result = read(include_str!(
+                "../../test/data/server_tools/web_search_result.json"
+            ));
+            if let Block::WebSearchToolResult { tool_use_id, .. } = &mut result
+                && let Block::ServerToolUse { call } = call()
+            {
+                *tool_use_id = call.id;
+            }
+            result
+        };
+        let assistant = |blocks| Message::new(Role::Assistant, Content(blocks));
+        for (paused, rest) in [
+            (vec![call(), result()], vec![Block::from("Found it.")]),
+            (vec![call()], vec![result(), Block::from("Found it.")]),
+        ] {
+            for system in [0, 1, 2] {
+                let mut prompt = prompt(&vec![five(); system], &[]);
+                for turn in ["Hi.", "Hello.", "Search."] {
+                    prompt.seat((Role::User, turn), &mut vec![]).unwrap();
+                    if turn != "Search." {
+                        let reply = (Role::Assistant, "Ok.");
+                        prompt.seat(reply, &mut vec![]).unwrap();
+                        prompt.cache_windowed(2);
+                    }
+                }
+                prompt.seat(assistant(paused.clone()), &mut vec![]).unwrap();
+                prompt.cache_windowed(2);
+                assert!(prompt.messages[5].content.is_cached_at_end());
+
+                prompt.seat(assistant(rest.clone()), &mut vec![]).unwrap();
+                prompt.cache_windowed(2);
+                let turn = &prompt.messages[5].content;
+                assert_eq!(turn.len(), 3);
+                assert!(turn[2].is_cached(), "{system}: {turn:?}");
+                // The window's second position is there whatever goes.
+                assert!(prompt.messages[3].content.is_cached_at_end());
+                let inner = turn[..2].iter().filter(|b| b.is_cached()).count();
+                assert_eq!(inner, usize::from(system < 2), "{system}");
+                prompt.check_cache().unwrap();
+            }
+        }
+
+        // An hour's window leaves a message with a 5-minute marker alone, as
+        // one after it would be refused.
+        let mut prompt = prompt(&[], &[&[five(), None]]);
+        prompt.cache_windowed_1h(1).unwrap();
+        assert!(!prompt.messages[0].content[1].is_cached());
+    }
+
+    /// A marker on a custom-content document's chunk is the document's: one
+    /// of them, or its own, and counted, ordered and matched as its own. One
+    /// on a search result's text is nothing at all. (Both probed on
+    /// `count_tokens`, 2026-12-23, and the second on `messages`.)
+    #[test]
+    fn markers_in_documents_and_search_results() {
+        use crate::prompt::message::{
+            ContentText, DocumentChunk, DocumentSource, SearchResult,
+        };
+
+        let marked = |marker: Option<CacheControl>| {
+            let mut text = ContentText::from("a");
+            text.cache_control = marker;
+            text
+        };
+        let doc = |markers: &[Option<CacheControl>]| {
+            let chunks = markers.iter().cloned().map(marked);
+            let chunks: Vec<DocumentChunk> = chunks.map(Into::into).collect();
+            Block::document(DocumentSource::from_content(chunks))
+        };
+        let user = |blocks: Vec<Block>| {
+            let mut prompt = Prompt::default();
+            prompt.messages.push(Message::new(Role::User, blocks));
+            prompt
+        };
+        let four = || vec![text(five()); 4];
+        let with = |mut blocks: Vec<Block>, block: Block| {
+            blocks.push(block);
+            user(blocks)
+        };
+
+        let one = doc(&[None, five()]);
+        assert!(one.is_cached() && !doc(&[None]).is_cached());
+        user(vec![one.clone()]).check_cache().unwrap();
+        assert_eq!(
+            with(four(), one.clone()).check_cache(),
+            Err(CacheError::TooMany { found: 5 })
+        );
+        assert!(matches!(
+            with(vec![one.clone()], text(hour())).check_cache(),
+            Err(CacheError::TtlOrder { .. })
+        ));
+        assert!(user(vec![doc(&[hour()])]).auto_cache().is_err(), "match");
+        assert!(matches!(
+            user(vec![doc(&[None, five(), five()])]).check_cache(),
+            Err(CacheError::Nested { block: 1, .. })
+        ));
+        // In a tool result, it is the tool result's.
+        let result = crate::tool::Result::new("toolu_01", vec![one.clone()]);
+        let mut result = Block::from(result);
+        assert!(result.is_cached());
+        user(vec![result.clone()]).check_cache().unwrap();
+        // Marking the block replaces it, unmarking takes it off.
+        for block in [&mut result, &mut one.clone()] {
+            assert!(block.cache_1h());
+            assert!(block.content_cache_controls().is_empty());
+            assert!(block.uncache() && !block.is_cached());
+        }
+
+        let search = SearchResult::new("kb://1", "t", vec![marked(five()); 5]);
+        let search = Block::from(search);
+        assert!(!search.is_cached());
+        with(four(), search.clone()).check_cache().unwrap();
+        with(vec![search.clone()], text(hour()))
+            .check_cache()
+            .unwrap();
+
+        // Neither is lost on the way.
+        let image = r#"{"type":"document","source":{"type":"content","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"},"transformations":{"oversized_image":"error"},"cache_control":{"type":"ephemeral"}}]}}"#;
+        assert_eq!(
+            serde_json::to_string(
+                &serde_json::from_str::<Block>(image).unwrap()
+            )
+            .unwrap(),
+            image
+        );
+        for block in [one, search] {
+            let json = serde_json::to_string(&block).unwrap();
+            assert!(json.contains("cache_control"));
+            assert_eq!(serde_json::from_str::<Block>(&json).unwrap(), block);
+        }
     }
 
     /// A placement step, on a [`CachedPrompt`] (whose `&mut` placements

@@ -3,12 +3,7 @@
 //!
 //! [Anthropic Messages API]: <https://docs.anthropic.com/en/api/messages>
 
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    num::{NonZeroU16, NonZeroU32},
-    vec,
-};
+use std::{borrow::Cow, collections::BTreeMap, num::NonZeroU16, vec};
 
 use crate::{
     model,
@@ -53,7 +48,10 @@ pub use output::{
 };
 
 pub mod fallback;
-pub use fallback::{Fallback, FallbackInfo, FallbackTrigger, Fallbacks};
+pub use fallback::{
+    Fallback, FallbackCredit, FallbackInfo, FallbackTrigger, Fallbacks,
+    RedemptionMode,
+};
 
 pub mod resumption;
 pub use resumption::{Resumption, ResumptionToken};
@@ -62,6 +60,9 @@ pub use context::{
     ClearThinking, ClearToolUses, Compact, Compaction, ContextEdit,
     ContextManagement,
 };
+
+pub mod tool_change;
+pub use tool_change::{ToolChange, ToolOffer, ToolTarget};
 
 pub mod index;
 pub use index::{BlockIndex, Index, IndexMut, IndexRef, MethodIndex};
@@ -105,8 +106,13 @@ pub struct Prompt {
     /// Max tokens to generate. See Anthropic [docs] for the maximum number of
     /// tokens for each model.
     ///
+    /// Zero is a cache pre-warm, not an error: the API answers with an empty
+    /// message ([`is_prewarm`]) and bills the input. Get such a request from
+    /// [`Self::prewarm`].
+    ///
+    /// [`is_prewarm`]: crate::response::Message::is_prewarm
     /// [docs]: <https://docs.anthropic.com/en/docs/about-claude/models>
-    pub max_tokens: NonZeroU32,
+    pub max_tokens: u32,
     /// Optional info about the request, for example, `user_id` to help
     /// Anthropic detect and prevent abuse. Do not use PII here (email, phone).
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -237,6 +243,12 @@ pub struct Prompt {
     /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallbacks: Option<Fallbacks>,
+    /// The token of the refusal this request retries on another model. See
+    /// [`FallbackCredit`]. Needs [`Beta::FallbackCredit`].
+    ///
+    /// [`Beta::FallbackCredit`]: crate::Beta::FallbackCredit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_credit_token: Option<FallbackCredit>,
     /// Whether a turn cut off by a limit can be resumed. See
     /// [`Self::resumable`]. Needs [`Beta::Resumption`].
     ///
@@ -308,6 +320,7 @@ impl std::fmt::Debug for Prompt {
             .field("speed", &self.speed)
             .field("diagnostics", &self.diagnostics)
             .field("fallbacks", &self.fallbacks)
+            .field("fallback_credit_token", &self.fallback_credit_token)
             .field("resumption", &self.resumption)
             .field("server_timeout_minutes", &self.server_timeout_minutes)
             .field("context_management", &self.context_management)
@@ -320,7 +333,7 @@ impl std::fmt::Debug for Prompt {
 impl Default for Prompt {
     fn default() -> Self {
         Self {
-            max_tokens: NonZeroU32::new(4096).unwrap(),
+            max_tokens: 4096,
             messages: Default::default(),
             metadata: Default::default(),
             model: Default::default(),
@@ -343,6 +356,7 @@ impl Default for Prompt {
             diagnostics: Default::default(),
             cache_control: Default::default(),
             fallbacks: Default::default(),
+            fallback_credit_token: Default::default(),
             resumption: Default::default(),
             server_timeout_minutes: Default::default(),
             context_management: Default::default(),
@@ -639,6 +653,40 @@ pub enum TurnOrderError {
         /// The call it answers.
         tool_use_id: String,
     },
+    /// A [`System`] turn that [offers or withdraws a tool][change] follows an
+    /// assistant turn ending in a server-tool result, which the API takes for
+    /// a paused one, directly or after other [`System`] turns. Resume the
+    /// turn, then change the tools. [`Prompt::seat`] waits by itself.
+    ///
+    /// [`System`]: crate::prompt::message::Role::System
+    /// [change]: SystemMessage::add_tool
+    #[error(
+        "a tool change may not directly follow a paused assistant turn; \
+         resume it, then change the tools"
+    )]
+    ToolChangeAfterPause {
+        /// The system message with the change.
+        message: Message,
+    },
+    /// A turn holds a block of a `type` this crate doesn't know that was
+    /// streamed in pieces it could not put together
+    /// ([`UnknownBlock::is_unassembled`]). It is not what the model wrote, so
+    /// it can be saved but not sent: take it out, or ask again without
+    /// streaming.
+    ///
+    /// [`UnknownBlock::is_unassembled`]: crate::response::UnknownBlock::is_unassembled
+    #[error(
+        "a {} turn holds an unknown `{kind}` block that arrived in pieces \
+         this crate could not assemble: remove it, or ask for the turn again \
+         without streaming",
+        .message.role
+    )]
+    Unassembled {
+        /// The message with the block.
+        message: Message,
+        /// The block's `type`.
+        kind: String,
+    },
 }
 static_assertions::assert_impl_all!(TurnOrderError: Send, Sync);
 
@@ -680,6 +728,7 @@ fn check_waiting_calls(
             next.content
                 .iter()
                 .any(|block| block.server_tool_result_id() == Some(id))
+                || message::answered_by_unknown(&next.content, id)
         }),
     };
     if runs {
@@ -772,6 +821,33 @@ pub enum ExamplesError {
     TurnOrder(#[from] TurnOrderError),
 }
 static_assertions::assert_impl_all!(ExamplesError: Send, Sync);
+
+/// Why [`Prompt::prewarm`] made no request: it would have been billed and
+/// warmed nothing, been refused, or cost the caller something.
+// Not `Serialize`, like `TurnOrderError`.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PrewarmError {
+    /// No cache breakpoint is set, or only an [automatic](Prompt::auto_cache)
+    /// one with no block to go on. Set one, as [`Prompt::cache`] does.
+    #[error("nothing would be cached: the prompt has no cache breakpoint")]
+    NothingToCache,
+    /// The prompt [continues a thread](Prompt::on_thread). A response can be
+    /// continued once, and the pre-warm would be that once. The API holds the
+    /// conversation anyway: warm the whole prompt instead.
+    #[error("a request that continues a thread can't be pre-warmed")]
+    ThreadContinue,
+    /// The last turn isn't over: a call of your tools has no result, or the API
+    /// has yet to run one of its own (a server tool's or an MCP server's),
+    /// which it would, zero output tokens or not. Warm the prompt once that is
+    /// settled.
+    #[error("the last turn isn't over: no result yet for {}", calls.join(", "))]
+    Unfinished {
+        /// The ids of the calls.
+        calls: Vec<String>,
+    },
+}
+static_assertions::assert_impl_all!(PrewarmError: Send, Sync);
 
 /// What [`Prompt::seat`] did with a message — the seating outcome a driver
 /// branches on instead of diffing [`messages`](Prompt::messages) lengths.
@@ -922,14 +998,12 @@ impl Prompt {
             });
         }
         for message in &self.messages {
+            message.check_assembled()?;
             Self::check_results(message)?;
         }
-        turns
-            .clone()
-            .zip(turns.skip(1))
-            .try_for_each(|(turn, next)| {
-                turn.may_precede_if(next, self.is_resumable())
-            })?;
+        turns.clone().zip(turns.clone().skip(1)).try_for_each(
+            |(turn, next)| turn.may_precede_if(next, self.is_resumable()),
+        )?;
         self.messages
             .iter()
             .enumerate()
@@ -940,7 +1014,29 @@ impl Prompt {
                     self.is_resumable(),
                 )
             })?;
-        check_async_results(&self.messages)
+        check_async_results(&self.messages)?;
+        // The API judges consecutive system turns together.
+        let mut paused = false;
+        for turn in turns {
+            if !turn.role.is_system() {
+                paused = turn.ends_in_server_tool_result();
+            } else if paused && turn.changes_tools() {
+                return Err(TurnOrderError::ToolChangeAfterPause {
+                    message: turn.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the last turn that isn't a system one ends in a server-tool
+    /// result, so that the API takes no tool change next.
+    fn holds_tool_changes(&self) -> bool {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| !m.role.is_system())
+            .is_some_and(|m| m.ends_in_server_tool_result())
     }
 
     /// The token of the paused turn the next request continues.
@@ -1020,12 +1116,18 @@ impl Prompt {
         M: Into<Message>,
     {
         let message: Message = message.into();
+        message.check_assembled()?;
         Self::check_results(&message)?;
         match self.last_turn() {
             Some(last) => {
                 last.may_precede_if(&message, self.is_resumable())?;
                 self.check_waiting_calls(&message)?;
                 self.check_late_results(&message)?;
+                if message.changes_tools() && self.holds_tool_changes() {
+                    return Err(TurnOrderError::ToolChangeAfterPause {
+                        message,
+                    });
+                }
             }
             None if message.is_directive() => {}
             None => {
@@ -1189,7 +1291,8 @@ impl Prompt {
     ///
     /// # Errors
     /// [`TurnOrderError`] if the append (or merge) would break turn order.
-    /// System content is buffered, not appended, so it never errors here.
+    /// System content is buffered, not appended, so it never errors here (but
+    /// for an [`Unassembled`](TurnOrderError::Unassembled) block).
     ///
     /// [`Chat`]: <https://docs.rs/misanthropic/latest/misanthropic/chat/struct.Chat.html>
     /// [`clear_at`]: SystemMessage::clear_at
@@ -1210,6 +1313,7 @@ impl Prompt {
         M: Into<Message>,
     {
         let message: Message = message.into();
+        message.check_assembled()?;
 
         // Operator content never seats onto the user channel: buffer it, and
         // seat it the instant the tail allows.
@@ -1326,6 +1430,13 @@ impl Prompt {
         if pending.is_empty() || !self.takes_a_note() {
             return None;
         }
+        // All wait for one that must, to stay in order.
+        let changes = |note: &SystemMessage| {
+            note.content.iter().any(message::Block::is_tool_change)
+        };
+        if pending.iter().any(changes) && self.holds_tool_changes() {
+            return None;
+        }
         let mut seated = None;
         for note in pending.drain(..) {
             seated = Some(match self.messages.last_mut() {
@@ -1384,6 +1495,56 @@ impl Prompt {
     /// [straight to the model that answered]: <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/responses#sticky-routing>
     pub fn fallbacks(mut self, fallbacks: impl Into<Fallbacks>) -> Self {
         self.fallbacks = Some(fallbacks.into());
+        self
+    }
+
+    /// Retry a refused request on another model without paying to cache the
+    /// conversation again: send the refusal's token, within 5 minutes, with
+    /// the same prompt and betas but for the [`model`] (and no
+    /// [`fallbacks`]). Needs [`Beta::FallbackCredit`] on both requests, or
+    /// [`Beta::ServerSideFallback`] on the first. See [fallback credit].
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "client")]
+    /// # async fn ask(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// use misanthropic::{Beta, Id, Prompt, prompt::FallbackCredit};
+    ///
+    /// let client = client.beta(Beta::FallbackCredit);
+    /// let prompt = Prompt::user("How do I prevent buffer overflows in C?")
+    ///     .model(Id::Opus56);
+    ///
+    /// let mut reply = client.message(&prompt).await?;
+    /// let details = reply.stop_details.take();
+    /// if let Some(token) = details.and_then(|d| d.fallback_credit_token) {
+    ///     // Served at the normal price if the credit doesn't apply.
+    ///     let credit = FallbackCredit::from(token).best_effort();
+    ///     let retry = prompt.model(Id::Opus5).fallback_credit_token(credit);
+    ///     reply = client.message(&retry).await?;
+    ///     println!("{:?}", reply.usage.fallback_credit);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Clear it once the retry is answered. If server tools ran before the
+    /// refusal, the retry has to [continue the refused response] instead.
+    /// Not redeemed in a batch or by a request that continues a
+    /// [thread](Self::on_thread), and [`Client::count_tokens`] leaves it out.
+    ///
+    /// [`model`]: Self::model
+    /// [`fallbacks`]: Self::fallbacks
+    /// [`Beta::FallbackCredit`]: crate::Beta::FallbackCredit
+    /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
+    /// [fallback credit]: <https://platform.claude.com/docs/en/build-with-claude/fallback-credit>
+    /// [continue the refused response]: <https://platform.claude.com/docs/en/build-with-claude/fallback-credit/redemption#retry-forms>
+    /// [`Client::count_tokens`]: crate::Client::count_tokens
+    pub fn fallback_credit_token(
+        mut self,
+        credit: impl Into<FallbackCredit>,
+    ) -> Self {
+        self.fallback_credit_token = Some(credit.into());
         self
     }
 
@@ -1516,11 +1677,16 @@ impl Prompt {
     /// Set the [`max_tokens`]. If this is reached, the [`StopReason`] will be
     /// [`MaxTokens`] in the [`response::Message::stop_reason`].
     ///
+    /// Zero asks for no answer: a cache pre-warm, whose reply is an empty
+    /// message ([`is_prewarm`]). Use [`prewarm`](Self::prewarm) for one, as it
+    /// sees to the breakpoints.
+    ///
+    /// [`is_prewarm`]: crate::response::Message::is_prewarm
     /// [`max_tokens`]: Prompt::max_tokens
     /// [`StopReason`]: crate::response::StopReason
     /// [`MaxTokens`]: crate::response::StopReason::MaxTokens
     /// [`response::Message::stop_reason`]: crate::response::Message::stop_reason
-    pub fn max_tokens(mut self, max_tokens: NonZeroU32) -> Self {
+    pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = max_tokens;
         self
     }
@@ -1984,7 +2150,8 @@ impl Prompt {
     /// tool](tool::ServerMethodDef::tool_search_regex). Server tools are left
     /// untouched: each config has its own `defer_loading`.
     ///
-    /// The Messages API requires at least one non-deferred tool, so pair this
+    /// The Messages API requires at least one non-deferred tool (but for a
+    /// conversation that [adds one](SystemMessage::add_tool)), so pair this
     /// with a tool-search server tool — which stays non-deferred and gives the
     /// model a way to find the deferred ones:
     ///
@@ -2296,8 +2463,7 @@ impl Prompt {
 
         let end = match &self.system {
             Some(system) => {
-                let i = system.len().checked_sub(1);
-                let i = i.filter(|&i| system[i].cache_slot().is_some());
+                let i = system.auto_cache_index();
                 let at = |i| Breakpoint::Block(BlockIndex::System(i));
                 i.map(|i| (at(i), system[i].is_cached()))
             }
@@ -2309,6 +2475,44 @@ impl Prompt {
         let free = self.cache_markers() < MAX_CACHE_CONTROLS_PER_REQUEST;
         let end = end.filter(|&(_, marked)| free || marked);
         self.plan(end.map(|(at, _)| at), cache_control, &[])
+    }
+
+    /// Plan a marker on the last block that takes one, for a
+    /// [pre-warm](Self::prewarm): the next request's lookback finds it there.
+    /// Unlike [`Self::plan_end`], it goes on past a block that doesn't.
+    fn plan_shared_end(&self, cache_control: CacheControl) -> Plan {
+        use message::Block;
+
+        // The API refuses a marker on empty text.
+        let takes = |block: &Block| {
+            block.takes_auto_cache()
+                && !matches!(block, Block::Text { text, .. } if text.is_empty())
+        };
+        let last = |content: &Content| content.iter().rposition(takes);
+        let in_messages = || {
+            let messages = self.messages.iter().enumerate().rev();
+            messages.filter(|(_, m)| !m.is_turn_scoped()).find_map(
+                |(m, message)| {
+                    let b = last(&message.content)?;
+                    Some(Breakpoint::Block(BlockIndex::Message((m, b))))
+                },
+            )
+        };
+        let in_system = || {
+            let i = last(self.system.as_ref()?)?;
+            Some(Breakpoint::Block(BlockIndex::System(i)))
+        };
+        let in_tools = || {
+            let tools = self.tools.as_ref()?;
+            let i = tools.iter().rposition(|t| !tool_change::is_deferred(t))?;
+            Some(Breakpoint::Tool(i))
+        };
+        let end = in_messages().or_else(in_system).or_else(in_tools);
+        let keep = match end {
+            Some(Breakpoint::Block(BlockIndex::Message((m, _)))) => vec![m],
+            _ => vec![],
+        };
+        self.plan(end, cache_control, &keep)
     }
 
     /// Enable [automatic prompt caching] with the default 5-minute TTL: the
@@ -2384,6 +2588,112 @@ impl Prompt {
         Ok(())
     }
 
+    /// This prompt as a cache [pre-warm]: a request for no output
+    /// ([`max_tokens`] 0), which only writes the cache at the prompt's
+    /// markers, so that the first real request reads it. The prompt itself is
+    /// left as it is, to send later.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "client")]
+    /// # async fn run(
+    /// #     client: misanthropic::Client,
+    /// # ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    /// use misanthropic::{CachedPrompt, Prompt};
+    ///
+    /// let mut chat = CachedPrompt::cached(
+    ///     Prompt::default().system("<a long manual>"),
+    /// );
+    /// // At startup, and then at least every 5 minutes (the cache's TTL):
+    /// let warm = client.message(chat.prewarm()?).await?;
+    /// println!("{:?} written", warm.usage.cache_creation_input_tokens);
+    ///
+    /// // When somebody asks:
+    /// chat.push_message(misanthropic::prompt::UserMessage::from("Hi!"))?;
+    /// let reply = client.message(&chat).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The request must end in a turn for the model to answer, so a prompt
+    /// that has none gets a placeholder. An [automatic](Self::auto_cache)
+    /// breakpoint would land on that, so it is placed on the last block before
+    /// it that takes one instead. No other marker is added. Tokens that are
+    /// good for one request ([`fallback_credit_token`], [`resumption`]) are
+    /// left out.
+    ///
+    /// While an [async call](crate::tool::Result#async-calls) runs, this keeps
+    /// the cache warm: a [`running`](crate::tool::Result::running) result is an
+    /// answer like any other. [Send it] for the prompt the model answered by
+    /// calling [`Wait`](crate::tool::Wait), without that call.
+    ///
+    /// [Send it]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools-with-other-features#prompt-caching>
+    ///
+    /// # Errors
+    /// [`PrewarmError`], for a prompt that would warm nothing, continues a
+    /// [thread](Self::on_thread), or ends in a turn that isn't over.
+    ///
+    /// The response has no content, and [`is_prewarm`] says so. It is billed
+    /// as input and a cache write, like any request.
+    ///
+    /// # What the API refuses
+    ///
+    /// Zero [`max_tokens`] is a 400 with [`stream`], [`Thinking::enabled`]
+    /// (adaptive thinking is fine), an [output format] or a [`tool_choice`]
+    /// that forces a call, and an error in a [batch]. This leaves them set:
+    /// most are rendered into the prompt, so changing them would warm a prefix
+    /// the real request doesn't have.
+    ///
+    /// [pre-warm]: <https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pre-warming-the-cache>
+    /// [`max_tokens`]: Self#structfield.max_tokens
+    /// [`fallback_credit_token`]: Self#structfield.fallback_credit_token
+    /// [`resumption`]: Self#structfield.resumption
+    /// [`is_prewarm`]: crate::response::Message::is_prewarm
+    /// [`stream`]: crate::Client::stream
+    /// [output format]: OutputConfig::format
+    /// [`tool_choice`]: Self#structfield.tool_choice
+    /// [batch]: crate::Client::batch
+    pub fn prewarm(&self) -> Result<Self, PrewarmError> {
+        if matches!(self.thread, Some(Thread::Continue { .. })) {
+            return Err(PrewarmError::ThreadContinue);
+        }
+        let unanswered = self
+            .last_turn()
+            .into_iter()
+            .filter(|turn| turn.role.is_assistant())
+            .flat_map(|turn| turn.client_tool_use_ids());
+        let calls: Vec<String> = unanswered
+            .chain(self.unfinished_server_tool_uses())
+            .map(String::from)
+            .collect();
+        if !calls.is_empty() {
+            return Err(PrewarmError::Unfinished { calls });
+        }
+        let mut prompt = Self {
+            max_tokens: 0,
+            stream: None,
+            fallback_credit_token: None,
+            ..self.clone()
+        };
+        prompt.forget_resumption_token();
+
+        let placeholder = Message::new(message::Role::User, "warmup");
+        match prompt.last_turn() {
+            // The user's, or a note after it: for the model to answer.
+            Some(turn) if !turn.role.is_assistant() => {}
+            _ => {
+                if let Some(auto) = prompt.cache_control.take() {
+                    let plan = prompt.plan_shared_end(auto);
+                    prompt.apply(plan);
+                }
+                prompt.messages.push(placeholder);
+            }
+        }
+        match prompt.cache_markers() {
+            0 => Err(PrewarmError::NothingToCache),
+            _ => Ok(prompt),
+        }
+    }
+
     /// Place `n` cache breakpoints in a rolling trailing window across
     /// `messages`, spaced 2 positions apart, then enforce the API's hard
     /// 4-marker budget by evicting older message-level breakpoints.
@@ -2412,9 +2722,11 @@ impl Prompt {
     /// evicted to fit. A prefix already holding all 4 leaves no room, so no
     /// message marker survives.
     ///
-    /// A position already carrying a `cache_control` marker is left alone
-    /// (its existing TTL is preserved); only freshly marked positions take
-    /// the requested `cache_control`. Like [`cache`](Prompt::cache), a
+    /// A position already carrying a `cache_control` marker at its end is left
+    /// alone (its existing TTL is preserved); only freshly marked positions
+    /// take the requested `cache_control`. A marker further into the message
+    /// doesn't cover its end, which is marked too, and goes first when the
+    /// budget is short. Like [`cache`](Prompt::cache), a
     /// 5-minute position under a 1-hour marker at or after it is left
     /// unmarked, so this never builds a request
     /// [`check_cache`](Prompt::check_cache) refuses.
@@ -2456,7 +2768,7 @@ impl Prompt {
     /// caller choose the [`CacheControl`] applied to freshly marked
     /// positions.
     ///
-    /// Positions already carrying a marker retain whatever `CacheControl`
+    /// Positions already carrying a marker at their end retain whatever `CacheControl`
     /// they were originally given. When the 4-marker budget forces
     /// eviction, the window slides: the marker at its newest position
     /// always stays — it is what the next request hits — then 5-minute
@@ -2487,7 +2799,7 @@ impl Prompt {
 
     /// Plan the window of [`Self::cache_windowed`]: up to `n` positions at
     /// the tail, spaced by 2 (`len-1, len-3, …`), newest first. A position
-    /// already marked keeps its TTL.
+    /// already marked at its end keeps its TTL.
     fn plan_window(&self, n: usize, cache_control: CacheControl) -> Plan {
         self.plan_window_over(self.messages.len(), n, cache_control)
     }
@@ -2530,9 +2842,15 @@ impl Prompt {
             .map(|m| self.settled(m))
             .collect();
         tail.dedup();
+        let hour = matches!(cache_control.ttl(), message::CacheTtl::OneHour);
         let fresh = tail.iter().filter_map(|&m| match self.messages.get(m) {
             None => Some(Breakpoint::Block(BlockIndex::Message((m, 0)))),
-            Some(message) if message.content.has_cache() => None,
+            // Marked at its end is marked. A marker further in is left from
+            // when that was the end (a paused turn its continuation merged
+            // into), and caches nothing after it.
+            Some(message) if message.content.is_cached_at_end() => None,
+            // But a 1-hour marker can't follow a 5-minute one.
+            Some(message) if hour && message.content.has_short_cache() => None,
             Some(_) => self.message_end(m),
         });
         self.plan(fresh, cache_control, &tail)
@@ -2556,6 +2874,19 @@ impl Prompt {
     ///   first blocks are already here, see below.
     /// - [`Delta`] when the delta doesn't fit the block, and
     ///   [`TurnOrderError`] when `message_start` can't follow the last message.
+    ///
+    /// # Unknown types
+    /// An unknown block is a [`Block::Other`], which keeps every delta for
+    /// it. An unknown delta for a text or a thought, which a prompt has no
+    /// place for, is dropped with a warning (`log` feature). One for any other
+    /// known block is an error, a tool call above all: from here as a
+    /// [`Delta`], and from [`FilterExt::with_tool_use`] before it gets here.
+    /// An unknown event is ignored: put [`FilterExt::deny_unknown`] before this to refuse them,
+    /// or use [`FilterExt::with_message`], which keeps the deltas.
+    ///
+    /// [`Block::Other`]: message::Block::Other
+    /// [`FilterExt::deny_unknown`]: stream::FilterExt::deny_unknown
+    /// [`FilterExt::with_tool_use`]: stream::FilterExt::with_tool_use
     ///
     /// # Resumable turns
     /// A [`resumable`](Self::resumable) turn is one assistant message over
@@ -2604,6 +2935,9 @@ impl Prompt {
             Event::Ping
             | Event::MessageStop
             | Event::MessageDelta { .. }
+            // Of a type this crate doesn't know, so not a block's as far as
+            // can be told.
+            | Event::Other(_)
             // Synthetic and derived from deltas already applied below; the
             // element is part of the block's text/input, not its own block.
             | Event::JsonObject { .. } => {
@@ -2643,6 +2977,19 @@ impl Prompt {
                 delta,
                 replayed,
             } => match open {
+                // An unknown delta for a block that is only shown: the turn
+                // goes on without it. Any other block is acted on, and
+                // refuses it below.
+                Some(open)
+                    if index == open
+                        && matches!(delta, stream::Delta::Other(_))
+                        && last.content[open].is_only_shown() =>
+                {
+                    #[cfg(feature = "log")]
+                    log::warn!(
+                        "ignored an unknown content block delta: {delta:?}"
+                    );
+                }
                 Some(open) if index == open => {
                     last.content.push_delta(delta)?
                 }
@@ -2737,6 +3084,7 @@ impl Prompt {
             | Event::Ping
             | Event::MessageStop
             | Event::MessageDelta { .. }
+            | Event::Other(_)
             | Event::JsonObject { .. } => {}
         }
 
@@ -2790,6 +3138,21 @@ impl Prompt {
                 None => break Ok(self),
             }
         }
+    }
+
+    /// Whether any block, in the system prompt or the messages, holds something
+    /// this crate kept without understanding: see [`Block::has_unknown`] for
+    /// what counts. A seated response keeps only its blocks, so its
+    /// [`Message::has_unknown`] can say more.
+    ///
+    /// [`Block::has_unknown`]: message::Block::has_unknown
+    /// [`Message::has_unknown`]: crate::response::Message::has_unknown
+    pub fn has_unknown(&self) -> bool {
+        let messages = self.messages.iter().map(|message| &message.content);
+        self.system
+            .iter()
+            .chain(messages)
+            .any(message::Content::has_unknown)
     }
 
     /// Initialize a [`Tool`](crate::tool::Tool) with this [`Prompt`] asynchronously.
@@ -3096,16 +3459,27 @@ impl crate::markdown::ToMarkdown for Prompt {
             .iter()
             .flat_map(move |m| m.markdown_events_custom(options));
 
-        // The settings: the request less what is rendered elsewhere
+        // The settings: the request less what is rendered elsewhere, and the
+        // tokens somebody could spend
         let settings: Box<dyn Iterator<Item = Event<'_>>> = if options.settings
         {
             let mut rest = serde_json::to_value(self).unwrap();
             if let Some(map) = rest.as_object_mut() {
                 map.retain(|key, _| {
-                    !matches!(key.as_str(), "system" | "tools" | "messages")
+                    !matches!(
+                        key.as_str(),
+                        "system"
+                            | "tools"
+                            | "messages"
+                            | "fallback_credit_token"
+                    )
                 });
+                if let Some(resumption) =
+                    map.get_mut("resumption").and_then(|r| r.as_object_mut())
+                {
+                    resumption.retain(|key, _| key != "token");
+                }
             }
-            tool::redact_mcp_servers(&mut rest);
             let heading_level = options.heading_level.unwrap_or(H3);
             Box::new(
                 [
@@ -3121,7 +3495,10 @@ impl crate::markdown::ToMarkdown for Prompt {
                         pulldown_cmark::CodeBlockKind::Fenced("json".into()),
                     )),
                     Event::Text(
-                        serde_json::to_string_pretty(&rest).unwrap().into(),
+                        crate::utils::redact(
+                            &serde_json::to_string_pretty(&rest).unwrap(),
+                        )
+                        .into(),
                     ),
                     Event::End(TagEnd::CodeBlock),
                 ]
@@ -3139,7 +3516,7 @@ impl crate::markdown::ToMarkdown for Prompt {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::num::{NonZeroU16, NonZeroU32};
+    use std::num::NonZeroU16;
 
     use crate::{Id, prompt::message::Role};
 
@@ -3258,7 +3635,7 @@ mod tests {
         let request = Prompt::default();
         assert_eq!(request.model, crate::model::Model::default());
         assert!(request.messages.is_empty());
-        assert_eq!(request.max_tokens, NonZeroU32::new(4096).unwrap());
+        assert_eq!(request.max_tokens, 4096);
         assert!(request.metadata.is_empty());
         assert!(request.stop_sequences.is_none());
         assert!(request.stream.is_none());
@@ -4474,11 +4851,256 @@ mod tests {
         assert_eq!(request.messages, create_test_messages());
     }
 
+    /// A pre-warm asks for nothing, ends in a turn the API can take and
+    /// marks what the real request shares with it.
+    #[test]
+    fn prewarm() {
+        let json = |p: &Prompt| serde_json::to_value(p).unwrap();
+        let shared = Prompt::default().system("A long manual.");
+
+        // The body the capture in `test/data/prewarm` answered, but for its
+        // longer manual.
+        let warm = shared.clone().cache().prewarm().unwrap();
+        let wire: serde_json::Value = serde_json::from_str(
+            r#"{"model":"claude-haiku-4-5","max_tokens":0,"system":[
+                {"type":"text","text":"A long manual.",
+                 "cache_control":{"type":"ephemeral"}}],
+                "messages":[{"role":"user","content":[
+                    {"type":"text","text":"warmup"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(json(&warm), wire);
+        assert_eq!(json(&serde_json::from_value(wire).unwrap()), json(&warm));
+
+        // The automatic slot would land on the placeholder.
+        let auto = shared.clone().auto_cache_1h().unwrap();
+        let warm = auto.prewarm().unwrap();
+        assert_eq!(warm.cache_control, None);
+        let marked = shared.clone().cache_1h().unwrap();
+        assert_eq!(warm.system, marked.system);
+        warm.check_turn_order().unwrap();
+        warm.check_cache().unwrap();
+        assert!(auto.cache_control.is_some(), "the prompt is left alone");
+
+        // With a turn to answer, it is the request itself, less the tokens.
+        let asked = auto.add_message((Role::User, "Hi!")).unwrap().stream();
+        let warm = asked
+            .clone()
+            .fallback_credit_token("spent")
+            .resumption(ResumptionToken::from("spent"))
+            .prewarm()
+            .unwrap();
+        assert_eq!(warm.messages, asked.messages);
+        assert_eq!(warm.cache_control, asked.cache_control);
+        assert_eq!((warm.max_tokens, warm.stream), (0, None));
+        assert_eq!(warm.fallback_credit_token, None);
+        assert!(warm.is_resumable() && warm.resumption_token().is_none());
+
+        // Between turns, the last reply is the end of what is shared.
+        let answered = asked.add_message((Role::Assistant, "Hello.")).unwrap();
+        let warm = answered.prewarm().unwrap();
+        assert_eq!(warm.messages.len(), 3);
+        assert!(warm.messages[1].has_cache());
+        warm.check_turn_order().unwrap();
+
+        // A frozen prompt warms its own prefix.
+        let cached = CachedPrompt::cached(shared);
+        assert_eq!(cached.prewarm().unwrap().system, cached.system);
+    }
+
+    /// The automatic slot goes on the last block that takes a marker, however
+    /// far back.
+    #[test]
+    fn prewarm_marks_the_nearest_block_that_can_be() {
+        use message::Block;
+
+        let base = || {
+            Prompt::default()
+                .add_tool(CustomMethodDef::simple("a", "a"))
+                .system("A long manual.")
+                .auto_cache()
+                .unwrap()
+        };
+        let searched: Message = serde_json::from_str(
+            r#"{"role":"assistant","content":[
+                {"type":"text","text":"Let me look."},
+                {"type":"server_tool_use","id":"srvtoolu_1",
+                 "name":"tool_search_tool_regex","input":{"pattern":"w"}},
+                {"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1",
+                 "content":{"type":"tool_search_tool_search_result",
+                            "tool_references":[]}}]}"#,
+        )
+        .unwrap();
+        let thought: Message = serde_json::from_str(
+            r#"{"role":"assistant","content":[
+                {"type":"text","text":"Yes."},
+                {"type":"thinking","thinking":"","signature":"c2ln"}]}"#,
+        )
+        .unwrap();
+        let block = |at| Breakpoint::Block(at);
+        let after = |turn| {
+            let prompt = base().add_message((Role::User, "Hi!")).unwrap();
+            prompt.add_message(turn).unwrap()
+        };
+        let effort = SystemMessage::effort(Effort::Low);
+        let mut deferred = CustomMethodDef::simple("b", "b");
+        deferred.defer_loading = Some(true);
+        let bare = Prompt {
+            system: Some(Content(vec![])),
+            ..base().add_tool(deferred)
+        };
+
+        for (name, prompt, at) in [
+            (
+                "a server tool's result",
+                after(searched),
+                block(BlockIndex::Message((1, 2))),
+            ),
+            (
+                "trailing thinking",
+                after(thought),
+                block(BlockIndex::Message((1, 0))),
+            ),
+            (
+                "only an effort",
+                base().add_message(effort).unwrap(),
+                block(BlockIndex::System(0)),
+            ),
+            // The last tool, but for a deferred one, which takes none.
+            ("an empty system prompt", bare, Breakpoint::Tool(0)),
+        ] {
+            let warm = prompt.prewarm().unwrap();
+            assert_eq!(warm.cache_control, None, "{name}");
+            assert_eq!(warm.cache_markers(), 1, "{name}");
+            let marked = match at {
+                Breakpoint::Tool(i) => {
+                    warm.tools.as_ref().unwrap()[i].is_cached()
+                }
+                Breakpoint::Block(BlockIndex::System(i)) => {
+                    warm.system.as_ref().unwrap()[i].is_cached()
+                }
+                Breakpoint::Block(BlockIndex::Message((m, b))) => {
+                    warm.messages[m].content[b].is_cached()
+                }
+                Breakpoint::Auto => unreachable!(),
+            };
+            assert!(marked, "{name}: {at}");
+            warm.check_cache().unwrap();
+            let last: &Block = &warm.messages.last().unwrap().content[0];
+            assert_eq!(last.to_string(), "warmup");
+        }
+    }
+
+    /// What is part of the prefix, or of who pays, is what the real request
+    /// has. A call that still runs is no hindrance: `max_tokens` 0 over a
+    /// `running` result is the documented way to keep the cache through a long
+    /// wait, and the API took it (Haiku 5.5, 2026-12-23).
+    #[test]
+    fn prewarm_keeps_what_the_request_has() {
+        let prompt = Prompt::user("Run the tests.")
+            .system("A long manual.")
+            .add_tool(CustomMethodDef::simple("test", "Run the tests."))
+            .add_tool(tool::Wait::default().max_wait_seconds(600))
+            .add_mcp_server(tool::McpServer::new("w", "https://w.example/"))
+            .add_tool(tool::McpToolset::new("w"))
+            .billing_policy(BillTo::UserProfile)
+            .auto_cache()
+            .unwrap();
+        let call = tool::Use::new("test", json!({})).with_id("a");
+        let running = prompt
+            .add_message(call)
+            .unwrap()
+            .add_message(tool::Result::running("a", "Started."))
+            .unwrap();
+        let warm = running.prewarm().unwrap();
+        let expected = Prompt {
+            max_tokens: 0,
+            ..running.clone()
+        };
+        assert!(warm == expected, "{warm:?}");
+
+        // As it does once the model has answered.
+        let answered =
+            running.add_message((Role::Assistant, "It runs.")).unwrap();
+        let warm = answered.prewarm().unwrap();
+        assert_eq!(warm.messages.len(), answered.messages.len() + 1);
+        warm.check_turn_order().unwrap();
+    }
+
+    #[test]
+    fn prewarm_refuses_what_it_cannot_warm() {
+        // No breakpoint, or an automatic one with nothing to go on.
+        for prompt in [
+            Prompt::default().system("A long manual."),
+            Prompt::user("Hi!"),
+            Prompt::default().auto_cache().unwrap(),
+        ] {
+            let error = prompt.prewarm().unwrap_err();
+            assert!(matches!(error, PrewarmError::NothingToCache), "{error}");
+        }
+
+        let prompt = Prompt::user("Hi!").system("A long manual.").cache();
+        let call = tool::Use::new("n", json!({})).with_id("a");
+        let calls = prompt.clone().add_message(call).unwrap();
+        let error = calls.prewarm().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the last turn isn't over: no result yet for a"
+        );
+
+        // Nor over a call the API has yet to run: it would, and answer
+        // (probed on Haiku 5.5, 2026-12-23).
+        let mcp: message::Block = serde_json::from_str(
+            r#"{"type":"mcp_tool_use","id":"m","name":"read","input":{},
+                "server_name":"wiki"}"#,
+        )
+        .unwrap();
+        let mine =
+            message::Block::from(tool::Use::new("n", json!({})).with_id("a"));
+        let paused = prompt
+            .clone()
+            .add_message((Role::Assistant, vec![mcp.clone()]))
+            .unwrap();
+        let waiting = prompt
+            .clone()
+            .add_messages([
+                Message::from((Role::Assistant, vec![mcp, mine])),
+                tool::Result::new("a", "x").into(),
+            ])
+            .unwrap();
+        for (prompt, ids) in [
+            (paused, vec!["m"]),
+            (
+                Prompt {
+                    messages: waiting.messages[..2].to_vec(),
+                    ..waiting.clone()
+                },
+                vec!["a", "m"],
+            ),
+            (waiting, vec!["m"]),
+        ] {
+            let Err(PrewarmError::Unfinished { calls }) = prompt.prewarm()
+            else {
+                panic!("{:?}", prompt.messages);
+            };
+            assert_eq!(calls, ids);
+        }
+
+        let next = prompt
+            .add_messages([(Role::Assistant, "Hello."), (Role::User, "And?")])
+            .unwrap();
+        let on_thread = next.on_thread(Some("msg_1".into()));
+        assert!(matches!(
+            on_thread.prewarm(),
+            Err(PrewarmError::ThreadContinue)
+        ));
+        assert!(next.prewarm().is_ok());
+    }
+
     #[test]
     fn test_set_max_tokens() {
-        let max_tokens = NonZeroU32::new(1024).unwrap();
-        let request = Prompt::default().max_tokens(max_tokens);
-        assert_eq!(request.max_tokens, max_tokens);
+        let request = Prompt::default().max_tokens(1024);
+        assert_eq!(request.max_tokens, 1024);
     }
 
     #[test]
@@ -4555,6 +5177,7 @@ mod tests {
             strict: None,
             defer_loading: None,
             eager_input_streaming: None,
+            input_examples: None,
             allowed_callers: None,
         });
 
@@ -4633,7 +5256,7 @@ mod tests {
     #[test]
     fn test_serde_minimal_roundtrips() {
         let prompt = crate::utils::roundtrip::<Prompt>(MINIMAL);
-        assert_eq!(prompt.max_tokens.get(), 32);
+        assert_eq!(prompt.max_tokens, 32);
         assert_eq!(prompt.messages.len(), 1);
         assert!(prompt.system.is_none());
         assert!(prompt.metadata.is_empty());
@@ -4908,6 +5531,7 @@ mod tests {
             strict: None,
             defer_loading: None,
             eager_input_streaming: None,
+            input_examples: None,
             allowed_callers: None,
         };
 
@@ -5031,6 +5655,7 @@ mod tests {
                 strict: None,
                 defer_loading: None,
                 eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             }])
             .system("You are a very succinct assistant.")
@@ -5474,6 +6099,7 @@ mod tests {
             )
             .unwrap(),
             caller: None,
+            cache_control: None,
         };
         let done = Block::ServerToolUse {
             call: call("srv_done"),

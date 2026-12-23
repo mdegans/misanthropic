@@ -9,17 +9,19 @@ use crate::{
         message::{Block, Content},
     },
     response::{
-        self, IncompleteBlock, Meta, StopReason, Usage, meta::Attached,
+        self, IncompleteBlock, Meta, StopReason, Unknown, UnknownError, Usage,
+        meta::Attached, unknown::tagged_or_other,
     },
 };
 use futures::{StreamExt, pin_mut};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, pin::Pin, task::Poll};
 
+tagged_or_other! {
 /// Sucessful Event from the API. See [`stream::Error`] for errors.
 ///
 /// [`stream::Error`]: Error
-#[derive(Debug, Serialize, Deserialize, derive_more::IsVariant)]
+#[derive(Debug, Serialize, derive_more::IsVariant)]
 #[cfg_attr(any(test, feature = "partial-eq"), derive(PartialEq))]
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -151,22 +153,71 @@ pub enum Event {
     },
 }
 
+/// An event of a `type` this crate doesn't know, kept as it came: the API
+/// [may add some]. It is no part of the assembled message. See
+/// [`FilterExt::deny_unknown`] to stop at one instead.
+///
+/// [may add some]: <https://platform.claude.com/docs/en/build-with-claude/streaming#other-events>
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(with = "UnknownEvent")
+)]
+Other(Unknown)
+
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+// That is an `ErrorEvent`, an `Err` item.
+as TaggedEvent, "Event", refusing "error"
+}
+
+/// The schema of [`Event::Other`].
+#[cfg(feature = "json-schema")]
+struct UnknownEvent;
+
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for UnknownEvent {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "UnknownEvent".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // An error event is an `Err` item, not one of these.
+        let known = Event::known_types().iter().chain(&["error"]);
+        crate::response::unknown::schema(&known.copied().collect::<Vec<_>>())
+    }
+}
+
 /// Internal enum for the API result so we don't have to add an error variant to
 /// the `Event` enum.
 // Transient: parsed and immediately destructured into `Result<Event, Error>`,
 // which is sized by `Event` regardless (see `Stream::new`). Boxing here would
 // shrink nothing downstream. Permanent allow, not a deferral.
 #[allow(clippy::large_enum_variant)]
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
 enum ApiResult {
     /// Successful Event.
-    Event {
-        #[serde(flatten)]
-        event: Event,
-    },
+    Event(Event),
     /// Error Event.
     Error(ErrorEvent),
+}
+
+/// By the `type`, so that the error is about the event at hand.
+impl<'de> Deserialize<'de> for ApiResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value["type"].as_str() {
+            Some("error") => ErrorEvent::deserialize(value).map(Self::Error),
+            _ => Event::deserialize(value).map(Self::Event),
+        }
+        .map_err(D::Error::custom)
+    }
 }
 
 /// A wire `error` event — the `data:` payload `{"type":"error","error":{…}}`.
@@ -214,12 +265,13 @@ enum ErrorTag {
     Error,
 }
 
+tagged_or_other! {
 /// [`Text`] or [`Json`] to be applied to a [`Block::Text`] or
 /// [`Block::ToolUse`] [`Content`] [`Block`].
 ///
 /// [`Text`]: Delta::Text
 /// [`Json`]: Delta::Json
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Hash)]
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "StreamDelta"))]
@@ -252,12 +304,17 @@ pub enum Delta {
     ///
     /// [`Prompt::thinking`]: crate::prompt::Prompt::thinking
     #[serde(rename = "thinking_delta")]
+    #[non_exhaustive]
     Thought {
         /// The thinking delta.
         thinking: Cow<'static, str>,
         /// Signature, when the thinking is complete.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<Cow<'static, str>>,
+        /// About how many tokens the model has thought since the last
+        /// estimate, to show progress by: see [`Self::estimated_tokens`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_tokens: Option<u64>,
     },
     /// Redacted thinking delta. Availalble with Sonnet 3.7 and newer when
     /// [`Prompt::thinking`] is set.
@@ -307,6 +364,40 @@ pub enum Delta {
     },
 }
 
+/// A delta of a `type` this crate doesn't know, kept as it came. An
+/// assembled message keeps it too: in the block, if that is a
+/// [`Block::Other`], else in [`unknown_deltas`].
+///
+/// [`unknown_deltas`]: response::Message::unknown_deltas
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(with = "UnknownDelta")
+)]
+Other(Unknown)
+
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+as TaggedDelta, "Delta"
+}
+
+/// The schema of [`Delta::Other`].
+#[cfg(feature = "json-schema")]
+struct UnknownDelta;
+
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for UnknownDelta {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "UnknownDelta".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        crate::response::unknown::schema(Delta::known_types())
+    }
+}
+
 /// For providers (see [`response::Message::builder`]) and tests: the variants
 /// the API adds fields to.
 impl Event {
@@ -351,9 +442,80 @@ impl Event {
             input_transformations: None,
         }
     }
+
+    /// The first thing in the event this crate doesn't know, the event
+    /// itself included.
+    pub(crate) fn unknown(&self) -> Option<UnknownError> {
+        match self {
+            Self::Other(event) => Some(UnknownError::Event {
+                kind: event.kind().to_owned(),
+            }),
+            Self::ContentBlockDelta { delta, .. } => delta.unknown(),
+            Self::ContentBlockStart { content_block, .. } => {
+                content_block.unknown()
+            }
+            Self::MessageStart { message } | Self::Message { message } => {
+                message.unknown()
+            }
+            Self::MessageDelta { delta, .. } => {
+                delta.stop_reason.as_ref()?.unknown()
+            }
+            Self::ToolUse { tool_use }
+            | Self::ServerToolUse { tool_use }
+            | Self::McpToolUse { tool_use, .. } => {
+                tool_use.caller.as_ref()?.unknown()
+            }
+            Self::Ping
+            | Self::ContentBlockStop { .. }
+            | Self::MessageStop
+            | Self::JsonObject { .. } => None,
+        }
+    }
 }
 
 impl Delta {
+    /// A piece of a [`Thought`](Self::Thought).
+    ///
+    /// ```
+    /// use misanthropic::stream::Delta;
+    ///
+    /// let progress = Delta::thought("").with_estimated_tokens(150);
+    /// assert_eq!(progress.estimated_tokens(), Some(150));
+    /// let whole = Delta::thought("Hm.").with_signature("c2ln");
+    /// assert!(whole.thought_complete());
+    /// ```
+    pub fn thought(thinking: impl Into<Cow<'static, str>>) -> Self {
+        Self::Thought {
+            thinking: thinking.into(),
+            signature: None,
+            estimated_tokens: None,
+        }
+    }
+
+    /// Set the signature that completes a [`thought`](Self::thought). No other
+    /// delta has one to set.
+    pub fn with_signature(
+        mut self,
+        complete: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        if let Self::Thought { signature, .. } = &mut self {
+            *signature = Some(complete.into());
+        }
+        self
+    }
+
+    /// Set the [estimate](Self::estimated_tokens) of a
+    /// [`thought`](Self::thought). No other delta has one to set.
+    pub fn with_estimated_tokens(mut self, tokens: u64) -> Self {
+        if let Self::Thought {
+            estimated_tokens, ..
+        } = &mut self
+        {
+            *estimated_tokens = Some(tokens);
+        }
+        self
+    }
+
     /// The whole summary of a [`Compaction`](Self::Compaction).
     pub fn compaction(summary: impl Into<Cow<'static, str>>) -> Self {
         Self::Compaction {
@@ -409,6 +571,62 @@ pub enum DeltaError {
 impl DeltaError {}
 
 impl Delta {
+    /// About how many tokens the model has thought since the last estimate.
+    /// Add them up to show how far it has got while there is no text to show:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "client")]
+    /// # async fn run(
+    /// #     client: misanthropic::Client,
+    /// # ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    /// use futures::TryStreamExt;
+    /// use misanthropic::{Beta, Prompt, prompt::Thinking, stream::FilterExt};
+    ///
+    /// let prompt = Prompt::user("How many primes are there below 60?")
+    ///     .thinking(Thinking::adaptive());
+    /// let client = client.beta(Beta::ThinkingTokenCount);
+    ///
+    /// let mut deltas = std::pin::pin!(client.stream(prompt).await?.deltas());
+    /// let mut thought = 0;
+    /// while let Some(delta) = deltas.try_next().await? {
+    ///     if let Some(tokens) = delta.estimated_tokens() {
+    ///         thought += tokens;
+    ///         eprintln!("thinking: {thought} tokens");
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Needs [`Beta::ThinkingTokenCount`], and on most models a
+    /// [display](crate::prompt::ThinkingDisplay) other than `Summarized`. The
+    /// assembled message doesn't keep them: its usage has the real count, in
+    /// [`OutputTokensDetails`]. See [showing progress].
+    ///
+    /// [`Beta::ThinkingTokenCount`]: crate::Beta::ThinkingTokenCount
+    /// [`OutputTokensDetails`]: crate::response::OutputTokensDetails
+    /// [showing progress]: <https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks#showing-progress>
+    pub fn estimated_tokens(&self) -> Option<u64> {
+        match self {
+            Self::Thought {
+                estimated_tokens, ..
+            } => *estimated_tokens,
+            _ => None,
+        }
+    }
+
+    /// The error that names this delta, if it is an [`Other`](Self::Other),
+    /// or its citation, if that is one.
+    pub(crate) fn unknown(&self) -> Option<UnknownError> {
+        match self {
+            Self::Other(delta) => Some(UnknownError::Delta {
+                kind: delta.kind().to_owned(),
+            }),
+            Self::CitationsDelta { citation } => citation.unknown(),
+            _ => None,
+        }
+    }
+
     /// Return true if `self` is a [`Thought`] delta and `signature` is `Some`.
     ///
     /// [`Thought`]: Delta::Thought
@@ -444,14 +662,20 @@ impl Delta {
                 Delta::Thought {
                     thinking,
                     signature: None,
+                    estimated_tokens,
                 },
                 Delta::Thought {
                     thinking: delta,
                     // It is not valid to merge a complete thought with anything
                     signature: None,
+                    estimated_tokens: more,
                 },
             ) => {
                 thinking.to_mut().push_str(&delta);
+                *estimated_tokens = match (*estimated_tokens, more) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
             }
             // Case where an incomplete thought is merged with a signature to
             // create a complete thought.
@@ -486,6 +710,8 @@ impl Delta {
                         }
                         Delta::CitationsDelta { .. } => "Delta::CitationsDelta",
                         Delta::Compaction { .. } => "Delta::Compaction",
+                        // Nothing says how two of them combine.
+                        Delta::Other(_) => "Delta::Other",
                     },
                 });
             }
@@ -626,6 +852,14 @@ pub enum Error {
         /// Index of the [`Content`] [`Block`] that failed.
         index: usize,
     },
+    /// Something this crate doesn't know, from [`FilterExt::deny_unknown`].
+    /// The stream ends here.
+    #[error(transparent)]
+    Unknown {
+        /// What it was.
+        #[from]
+        error: UnknownError,
+    },
 }
 
 /// The serialized shape of an [`Error`], tagged by `type`. Some of the wrapped
@@ -656,6 +890,10 @@ enum ErrorRepr<'a> {
     JsonAssembly {
         message: String,
         index: usize,
+    },
+    Unknown {
+        message: String,
+        error: &'a UnknownError,
     },
 }
 
@@ -704,6 +942,7 @@ impl Serialize for Error {
                 message,
                 index: *index,
             },
+            Error::Unknown { error } => ErrorRepr::Unknown { message, error },
         }
         .serialize(serializer)
     }
@@ -859,7 +1098,11 @@ impl Stream {
             inner: Box::pin(stream.map(|event| match event {
                 Ok(event) => {
                     #[cfg(feature = "log")]
-                    log::trace!("Event: {:?}", event);
+                    log::trace!(
+                        "Event: {}: {}",
+                        event.event,
+                        crate::utils::redact(&event.data)
+                    );
 
                     // The raw `data:` bytes ride alongside the parsed item
                     // for the recorder. The success arm *moves* them (the
@@ -867,7 +1110,7 @@ impl Stream {
                     // cost is zero); the error arms clone because the wire
                     // event is preserved inside the `Error`.
                     match serde_json::from_str::<ApiResult>(&event.data) {
-                        Ok(ApiResult::Event { event: parsed }) => {
+                        Ok(ApiResult::Event(parsed)) => {
                             (Ok(parsed), Some(Ok(event.data)))
                         }
                         Ok(ApiResult::Error(error)) => {
@@ -1317,6 +1560,9 @@ enum Assembled {
     /// A call a [resumable](crate::Prompt::resumable) response stopped
     /// inside. Never shown as a completed call.
     Incomplete(IncompleteBlock),
+    /// An unknown delta for a call, which is dropped, as its input can't be
+    /// known. The error comes after the first of them, as an event.
+    Unplaced(Delta),
 }
 
 /// Who runs the call [`assemble_tool_uses`] is assembling.
@@ -1357,6 +1603,12 @@ where
         // variant at the block's end.
         let mut kind = CallKind::Client;
         let mut input = String::new();
+        // Whether the open block is one we don't know, which keeps its own
+        // input deltas.
+        let mut is_unknown = false;
+        // Whether the open block is a call dropped for a delta that is no
+        // input: the rest of it goes too.
+        let mut is_dropped = false;
 
         // A clipped call: flushed with whatever completed. No deltas means
         // the start's input stands.
@@ -1391,6 +1643,12 @@ where
                 yield open(call, &input, &kind);
             }
 
+            if let Ok(Event::ContentBlockStart { content_block, .. }) = &result
+            {
+                is_unknown = content_block.is_other();
+                is_dropped = false;
+            }
+
             match result {
                 Ok(Event::ContentBlockStart {
                     content_block: Block::ToolUse { call: empty }, .. }) => {
@@ -1412,8 +1670,34 @@ where
                     call = Some(empty);
                     kind = CallKind::Mcp(server_name);
                 }
-                Ok(Event::ContentBlockDelta { delta: Delta::Json { partial_json }, .. }) => {
+                Ok(Event::ContentBlockDelta { delta: Delta::Json { partial_json }, .. })
+                    if !is_unknown =>
+                {
                     input.push_str(&partial_json);
+                }
+                // Not input, but for a call, which is acted on: what it adds
+                // could be the argument that matters, so the call is no more.
+                // Never let it pass for complete.
+                Ok(Event::ContentBlockDelta { delta, .. })
+                    if call.is_some() || is_dropped =>
+                {
+                    let unknown = matches!(delta, Delta::Other(_));
+                    if unknown {
+                        yield Assembled::Unplaced(delta.clone());
+                    }
+                    if let Some(call) = call.take() {
+                        is_dropped = true;
+                        yield Assembled::Event(Err(Error::MessageAssembly {
+                            message: format!(
+                                "a delta that is no input for the call `{}` \
+                                 of `{}`: the call is incomplete, and \
+                                 dropped",
+                                call.id, call.name,
+                            )
+                            .into(),
+                            delta: Some(delta),
+                        }));
+                    }
                 }
                 Ok(Event::ContentBlockStop { index, incomplete }) => {
                     if let Some(mut call) = call.take() {
@@ -1459,7 +1743,7 @@ where
                                 }
                             }
                         }));
-                    } else if incomplete == Some(true) {
+                    } else if incomplete == Some(true) && !is_dropped {
                         yield Assembled::Event(Ok(
                             Event::ContentBlockStop { index, incomplete }
                         ));
@@ -1482,25 +1766,45 @@ pub trait FilterExt:
     futures::stream::Stream<Item = Result<Event, Error>> + Sized + Send
 {
     /// Filter out everything but [`Event::ContentBlockDelta`]. This can include
-    /// text, JSON, and tool use.
+    /// text, JSON, and tool use. Errors pass through.
     fn deltas(
         self,
     ) -> impl futures::Stream<Item = Result<Delta, Error>> + Send {
         self.filter_map(|result| async move {
             match result {
                 Ok(Event::ContentBlockDelta { delta, .. }) => Some(Ok(delta)),
-                _ => None,
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
             }
         })
     }
 
-    /// Filter out everything but text pieces.
+    /// Filter out everything but the pieces of the text. Errors pass through,
+    /// so collecting fails where the stream does. Text that belongs to a block
+    /// this crate doesn't know (a [`Block::Other`]) is left out, as nothing
+    /// says that it is the model's answer: to notice one, use
+    /// [`deny_unknown`](Self::deny_unknown) first.
     fn text(self) -> impl futures::Stream<Item = Result<String, Error>> + Send {
-        self.deltas().filter_map(|result| async move {
-            match result {
-                Ok(Delta::Text { text }) => Some(Ok(text.into_owned())),
-                _ => None,
-            }
+        // Index of the open block, if it is one we don't know.
+        let mut unknown: Option<usize> = None;
+        self.filter_map(move |result| {
+            let piece = match result {
+                Ok(Event::ContentBlockStart {
+                    index,
+                    content_block,
+                }) => {
+                    unknown = content_block.is_other().then_some(index);
+                    None
+                }
+                Ok(Event::ContentBlockDelta {
+                    index,
+                    delta: Delta::Text { text },
+                    ..
+                }) if unknown != Some(index) => Some(Ok(text.into_owned())),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            };
+            std::future::ready(piece)
         })
     }
 
@@ -1513,7 +1817,16 @@ pub trait FilterExt:
     /// - Message is set to `None` at the beginning of the stream.
     /// - Implies [`with_tool_use`], and seats a call a clip leaves open
     ///   (see [`Event::Message`]).
+    /// - What this crate doesn't know is kept: a block as a [`Block::Other`]
+    ///   with the deltas for it, a delta for a text or a thought in
+    ///   [`unknown_deltas`]. One for a tool call is an
+    ///   [`Error::MessageAssembly`] too, and the call, whose input can't be
+    ///   known, is not in the message; one for any other block is the error,
+    ///   and the block stays. All of it makes [`Message::has_unknown`] true. An
+    ///   unknown event is not part of the message.
     ///
+    /// [`unknown_deltas`]: response::Message::unknown_deltas
+    /// [`Message::has_unknown`]: response::Message::has_unknown
     /// [`with_tool_use`]: FilterExt::with_tool_use
     /// [`with_message`]: FilterExt::with_message
     fn with_message_ip(
@@ -1527,6 +1840,9 @@ pub trait FilterExt:
 
             // reset the message if it's not already None.
             *message = None;
+            // Index of the open block, if it is one we don't know: then every
+            // delta for it is kept in it.
+            let mut unknown: Option<usize> = None;
 
             while let Some(assembled) = stream.next().await {
                 let result = match assembled {
@@ -1540,6 +1856,13 @@ pub trait FilterExt:
                                 message: "Tool use received before message start.".into(),
                                 delta: None,
                             });
+                        }
+                        continue;
+                    }
+                    // Its error follows, or came with the first.
+                    Assembled::Unplaced(delta) => {
+                        if let Some(message) = message.as_mut() {
+                            message.unknown_deltas.push(delta);
                         }
                         continue;
                     }
@@ -1561,9 +1884,42 @@ pub trait FilterExt:
 
                 match &result {
                     // The most common case is content block delta.
-                    Ok(Event::ContentBlockDelta { delta, ..}) => {
+                    Ok(Event::ContentBlockDelta { index, delta, ..}) => {
                         if let Some(message) = message.as_mut() {
-                            if let Err(e) = message.inner.content.push_delta(delta.clone()) {
+                            if let Delta::Other(delta) = delta
+                                && unknown != Some(*index)
+                            {
+                                // The block is known, but not what this adds
+                                // to it: kept beside it, and said once.
+                                #[cfg(feature = "log")]
+                                if message.unknown_deltas.is_empty() {
+                                    log::warn!(
+                                        "unknown content block delta `{}` \
+                                         for block {index}: the assembled \
+                                         message is missing what it adds",
+                                        delta.kind(),
+                                    );
+                                }
+                                message.unknown_deltas.push(
+                                    Delta::Other(delta.clone())
+                                );
+                                let shown = message
+                                    .inner
+                                    .content
+                                    .last()
+                                    .is_none_or(Block::is_only_shown);
+                                if !shown {
+                                    yield Err(Error::MessageAssembly {
+                                        message: "a delta this crate doesn't \
+                                            know, for a block that is not \
+                                            text or thinking: the block is \
+                                            incomplete".into(),
+                                        delta: Some(
+                                            Delta::Other(delta.clone())
+                                        ),
+                                    });
+                                }
+                            } else if let Err(e) = message.inner.content.push_delta(delta.clone()) {
                                 yield Err(e.into());
                             }
                         } else {
@@ -1577,8 +1933,9 @@ pub trait FilterExt:
                         *message = Some(start.clone());
                     }
                     Ok(Event::ContentBlockStart {
-                        content_block, ..
+                        index, content_block,
                     }) => {
+                        unknown = content_block.is_other().then_some(*index);
                         if let Some(message) = message.as_mut() {
                             // As without streaming: the message is the
                             // last model's, and the block another one was
@@ -1695,6 +2052,8 @@ pub trait FilterExt:
                     }
                     Ok(Event::ContentBlockStop { .. })
                     | Ok(Event::Ping)
+                    // Not a part of the message, as far as can be told.
+                    | Ok(Event::Other(_))
                     | Ok(Event::JsonObject { .. })
                     | Ok(Event::Message { .. })=> {
                         // This is a no-op. We don't need to do anything with
@@ -1733,7 +2092,7 @@ pub trait FilterExt:
     /// Yields tool_use events when complete, instead of an empty tool use at
     /// the beginning and then having to handle the deltas yourself when a tool
     /// call is 99% of the time only useful when complete. This will also skip
-    /// `input_json_delta` events.
+    /// `input_json_delta` events, but for those of a [`Block::Other`].
     ///
     /// # Note
     /// A call is yielded when its block closes, *before* the
@@ -1744,6 +2103,8 @@ pub trait FilterExt:
     /// clip at `max_tokens` streams a call's input only through its last
     /// completed argument and never closes the block: such a call is never
     /// yielded here, and never errors ([`with_message`] seats it, closed).
+    /// Nor is one yielded that got a delta this crate doesn't know: that is
+    /// an [`Error::MessageAssembly`] in its place.
     /// To dispatch, use [`with_message`] and take
     /// [`response::Message::tool_uses`] from the final [`Event::Message`].
     ///
@@ -1757,9 +2118,62 @@ pub trait FilterExt:
         assemble_tool_uses(self).filter_map(|assembled| async move {
             match assembled {
                 Assembled::Event(result) => Some(result),
-                Assembled::Open(_) | Assembled::Incomplete(_) => None,
+                Assembled::Open(_)
+                | Assembled::Incomplete(_)
+                | Assembled::Unplaced(_) => None,
             }
         })
+    }
+
+    /// Stop at the first thing in the stream this crate would keep without
+    /// understanding: it becomes an [`Error::Unknown`] that names its `type`,
+    /// and nothing follows it. Without this, they are ordinary items. That is
+    ///
+    /// - an [`Event::Other`] or a [`Delta::Other`];
+    /// - a citation this crate doesn't model, in its delta;
+    /// - the start of a block that [`has_unknown`] things: a [`Block::Other`],
+    ///   a server tool's result with unmodeled content, a call by an unknown
+    ///   caller;
+    /// - a `message_delta` with a [`StopReason::Other`];
+    /// - a message, at the start of the stream or assembled, that
+    ///   [`has_unknown`](response::Message::has_unknown) things. What isn't
+    ///   covered there isn't here.
+    ///
+    /// Put it *before* [`with_message`], which then never yields a message
+    /// with something missing.
+    ///
+    /// ```rust
+    /// # use misanthropic::stream::{Error, FilterExt, Stream};
+    /// use futures::TryStreamExt;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let stream = Stream::replay(r#"{"type":"made_up_event"}"#);
+    /// let items: Result<Vec<_>, _> =
+    ///     stream.deny_unknown().with_message().try_collect().await;
+    /// let Err(Error::Unknown { error }) = items else { panic!() };
+    /// assert_eq!(error.kind(), "made_up_event");
+    /// # })
+    /// ```
+    ///
+    /// [`has_unknown`]: Block::has_unknown
+    /// [`with_message`]: FilterExt::with_message
+    fn deny_unknown(
+        self,
+    ) -> impl futures::Stream<Item = Result<Event, Error>> + Send {
+        async_stream::stream! {
+            let stream = self;
+            pin_mut!(stream);
+
+            while let Some(result) = stream.next().await {
+                if let Some(error) = result.as_ref().ok().and_then(Event::unknown) {
+                    yield Err(error.into());
+                    // Not to go on: a block's deltas would follow without the
+                    // block, and end up in the one before it.
+                    return;
+                }
+                yield result;
+            }
+        }
     }
 
     /// Adds [`Event::JsonObject`] to the stream by incrementally scanning
@@ -2240,6 +2654,52 @@ pub(crate) mod tests {
         let thoughts: Vec<_> = twin.inner.content.thoughts().collect();
         assert_eq!(thoughts.len(), 1);
         assert_eq!(thoughts[0].text(), Some(""));
+    }
+
+    /// With `thinking-token-count-2026-05-13` (Haiku 4.5, `omitted`): each
+    /// `thinking_delta` has an estimate or `null`, on top of the last.
+    #[test]
+    fn thinking_token_estimates_add_up() {
+        const FIXTURE: &str = include_str!(
+            "../test/data/controls/thinking_tokens.sse.stream.jsonl"
+        );
+        let turn = controls_turn(FIXTURE);
+        let real = turn.usage.output_tokens_details.unwrap().thinking_tokens;
+        assert_eq!(real, 719);
+
+        let deltas: Vec<Delta> = futures::executor::block_on(
+            mock_stream_jsonl(FIXTURE).deltas().try_collect(),
+        )
+        .unwrap();
+        let estimates: Vec<_> =
+            deltas.iter().filter_map(Delta::estimated_tokens).collect();
+        assert_eq!(estimates, [50, 200, 200, 150]);
+        // Merged, they are one estimate, which the signature leaves alone.
+        let thought = deltas
+            .into_iter()
+            .take_while(|delta| !matches!(delta, Delta::Text { .. }))
+            .reduce(|a, b| a.merge(b).unwrap())
+            .unwrap();
+        assert_eq!(thought.estimated_tokens(), Some(600));
+        assert!(thought.thought_complete());
+    }
+
+    /// The docs: an estimate can come for a redacted block, which has no text
+    /// for it to be added to.
+    #[test]
+    fn an_estimate_leaves_a_redacted_thought_alone() {
+        let redacted = Block::RedactedThought {
+            signature: "abc".into(),
+        };
+        let delta: Delta = serde_json::from_str(
+            r#"{"type":"thinking_delta","thinking":"","estimated_tokens":50}"#,
+        )
+        .unwrap();
+        let mut block = redacted.clone();
+        block.merge_deltas([delta]).unwrap();
+        assert_eq!(block, redacted);
+        // Text would be lost, so that is still refused.
+        assert!(block.merge_deltas([Delta::thought("Hm.")]).is_err());
     }
 
     /// `display: "updates"` (Opus 5.6): the reasoning block is empty, and the
@@ -3119,6 +3579,7 @@ pub(crate) mod tests {
                 web_search_requests: searches,
                 web_fetch_requests: fetches,
                 tool_search_requests: None,
+                code_execution_requests: None,
             }),
             ..counts(input, output)
         };
@@ -3295,10 +3756,20 @@ pub(crate) mod tests {
         // path in the `Stream` struct and every event type.
         let stream = mock_stream(include_str!("../test/data/sse.stream.txt"));
 
-        let text: String = stream.text().try_collect().await.unwrap();
+        let items: Vec<_> = stream.text().collect().await;
 
+        // The API's errors come through: a text cut short by one must not
+        // look complete.
+        let (text, errors): (Vec<_>, Vec<_>) =
+            items.into_iter().partition(Result::is_ok);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|e| matches!(e, Err(Error::Anthropic { .. })))
+        );
         assert_eq!(
-            text,
+            text.into_iter().flatten().collect::<String>(),
             "Okay, let's check the weather for San Francisco, CA:"
         );
     }

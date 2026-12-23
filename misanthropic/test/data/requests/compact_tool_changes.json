@@ -1,0 +1,86 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 600,
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Get the weather.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "location": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "celsius",
+              "fahrenheit"
+            ]
+          }
+        },
+        "required": [
+          "location"
+        ]
+      }
+    }
+  ],
+  "compaction": {
+    "type": "summarize"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Say OK."
+    },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "tool_addition",
+          "tool": {
+            "type": "tool_definition",
+            "definition": {
+              "name": "db_query",
+              "description": "Run a read-only SQL query.",
+              "input_schema": {
+                "type": "object",
+                "properties": {
+                  "sql": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "sql"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "type": "tool_removal",
+          "tool": {
+            "type": "tool_reference",
+            "name": "get_weather"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "OK."
+    },
+    {
+      "role": "user",
+      "content": "Thanks. My word is plum."
+    },
+    {
+      "role": "assistant",
+      "content": "Noted."
+    },
+    {
+      "role": "user",
+      "content": "Good."
+    }
+  ]
+}

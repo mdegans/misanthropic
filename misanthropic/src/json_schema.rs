@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
 /// A string with a JSON Schema `format`: the shape a timestamp
-/// (`date-time`), `uuid::Uuid` (`uuid`) and `url::Url` (`uri`) serialize to.
+/// (`date-time`) and `url::Url` (`uri`) serialize to.
 macro_rules! formatted_string {
     ($(#[$meta:meta])* $name:ident => $format:literal) => {
         $(#[$meta])*
@@ -41,11 +41,6 @@ formatted_string!(
     /// An RFC 3339 timestamp, as `crate::timestamp` serializes a
     /// `SystemTime`.
     DateTime => "date-time"
-);
-#[cfg(feature = "batch")]
-formatted_string!(
-    /// A hyphenated UUID, as `uuid::Uuid` serializes.
-    Uuid => "uuid"
 );
 #[cfg(feature = "batch")]
 formatted_string!(
@@ -280,6 +275,16 @@ mod tests {
                     };
                     if text.chars().count() < bound(value) {
                         fail(errors, format!("shorter than {value}"));
+                    }
+                }
+                // One pattern, by the type that owns it: not a regex engine.
+                #[cfg(feature = "batch")]
+                "pattern" if value == "^[a-zA-Z0-9_-]{1,64}$" => {
+                    let Some(text) = instance.as_str() else {
+                        continue;
+                    };
+                    if text.parse::<crate::batch::Id>().is_err() {
+                        fail(errors, format!("{text:?} is not a batch id"));
                     }
                 }
                 "minProperties" => {
@@ -882,7 +887,6 @@ mod tests {
         let loose = deserialize_schema::<tool::MethodBuilder>();
         for (field, bad) in [
             ("name", json!("")),
-            ("description", json!("")),
             ("input_schema", json!({})),
             ("input_schema", json!("object")),
             ("input_schema", json!({"type": "object", "required": "q"})),
@@ -1174,7 +1178,8 @@ mod tests {
         let schema = deserialize_schema::<Block>();
         for (bad, why) in [
             (json!({"type": "thinking", "signature": "x"}), "no thinking"),
-            (json!({"type": "nonsense", "text": "x"}), "unknown type"),
+            (json!({"text": "x"}), "no type"),
+            (json!({"type": 1}), "non-string type"),
             (json!({"type": "text"}), "no text"),
             (json!({"type": "text", "text": 1}), "non-string text"),
             (
@@ -1197,6 +1202,23 @@ mod tests {
         }
     }
 
+    /// A new type of block, event or delta validates, as it deserializes.
+    #[test]
+    fn unknown_types_validate() {
+        use crate::stream::{Delta, Event};
+
+        let raw = json!({"type": "nonsense", "text": "x"});
+        assert_wire_valid::<Block>(&raw, "block");
+        assert_wire_valid::<Event>(&raw, "event");
+        assert_wire_valid::<Delta>(&raw, "delta");
+        let Block::Other(mut block) = serde_json::from_value(raw).unwrap()
+        else {
+            panic!("not an `Other`");
+        };
+        block.extend([Delta::Text { text: "y".into() }]);
+        assert_serialized_valid(&Block::Other(block), "unassembled block");
+    }
+
     #[test]
     fn prompt_schema_rejects_malformed_prompts() {
         let schema = deserialize_schema::<Prompt>();
@@ -1216,7 +1238,9 @@ mod tests {
         assert_invalid(&schema, &bad, "unknown role");
         let mut bad = ok;
         bad["max_tokens"] = 0.into();
-        assert_invalid(&schema, &bad, "zero max_tokens");
+        assert_valid(&schema, &bad, "a cache pre-warm");
+        bad["max_tokens"] = (-1).into();
+        assert_invalid(&schema, &bad, "negative max_tokens");
     }
 
     /// The validator itself: it must reject, or the tests above prove nothing.

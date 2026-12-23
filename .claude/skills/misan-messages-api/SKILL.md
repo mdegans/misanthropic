@@ -105,7 +105,6 @@ Haiku 4.5) with `max_tokens = 4096`. All fields are public; the builder
 methods are convenience helpers that return `Self`.
 
 ```rust
-use std::num::NonZeroU32;
 use misanthropic::{Id, Prompt, prompt::message::Role};
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -117,7 +116,7 @@ let prompt = Prompt::default()
     // Append to the system prompt.
     .add_system("Respond concisely.")
     // Set max tokens.
-    .max_tokens(NonZeroU32::new(1024).unwrap())
+    .max_tokens(1024)
     // Add a user message — returns Result because turn order is validated
     // (must alternate User/Assistant; first message must be User).
     .add_message((Role::User, "Hello!"))?;
@@ -296,6 +295,13 @@ assert!(matches!(refused, Err(CacheError::TtlOrder { .. })));
 # }
 ```
 
+To have the cache warm before the first person asks, send
+`client.message(prompt.prewarm()?)` at startup, and again within the cache's
+TTL: it asks for no output (`max_tokens` 0), and `reply.is_prewarm()`. The
+prompt is left as it was. A `PrewarmError` means that it has no marker, so
+nothing would be cached, or that it can't be warmed as it stands (its last turn
+waits for a tool result, or it continues a message thread).
+
 ### Long conversations — context editing and compaction
 
 All beta: turn the flag on with `Client::beta`, for every request that
@@ -470,6 +476,25 @@ let prompt = Prompt::user("Fix the failing test.")
 # }
 ```
 
+Tools can change partway too, without losing the cache that editing
+`Prompt::tools` would (`Beta::InlineTools`). Not right after a paused turn:
+
+```rust
+use misanthropic::{Prompt, prompt::SystemMessage, tool::CustomMethodDef};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let prompt = Prompt::user("How many orders shipped yesterday?")
+    .add_tool(CustomMethodDef::simple("get_time", "Get the time."))
+    .add_message(
+        // Defined on the spot; a name offers a deferred or removed tool.
+        SystemMessage::add_tool(CustomMethodDef::simple("count", "Count them."))
+            .without_tool("get_time"),
+    )?;
+# let _ = prompt;
+# Ok(())
+# }
+```
+
 ### Agent loops — `response.disposition()`
 
 `response.disposition()` classifies a turn by what the loop must do next — the
@@ -567,7 +592,9 @@ can't use is never seated and its calls never run: `run` returns a
 `chat::Error { kind, prompt, pending, state, .. }` — `Stop::Clipped`
 (`max_tokens`) or `Stop::Unusable` (a finished turn, e.g. a refusal, that
 still calls tools or cuts a server tool short; dropped whole), or
-`Stop::Compaction` (a summary, not a turn: swap it in yourself) — alongside
+`Stop::Compaction` (a summary, not a turn: swap it in yourself), or
+`Stop::UnknownContent` (a tool turn with a block newer than this crate, which
+may be one more call; with `Chat::deny_unknown()`, any turn) — alongside
 transport, beat, tool and turn-order failures. It hands back everything a
 resume needs: the prompt (legal to resend), buffered system notes, the state,
 and the torn-down toolbox and configuration (hook, budget, caching, usage
@@ -578,8 +605,6 @@ carries on from them. Pass the beat closure as `&mut` to keep it across
 resumes. `chat::Error` converts into a `BoxError` with `?`.
 
 ```no_run
-use std::num::NonZeroU32;
-
 use misanthropic::{
     Prompt, Transport,
     chat::{BoxError, Chat, Stop},
@@ -606,9 +631,8 @@ loop {
     match &error.kind {
         // Nothing seated or run: raise the limit, resume.
         Stop::Clipped(_) => {
-            let two = NonZeroU32::new(2).unwrap();
-            error.prompt.max_tokens =
-                error.prompt.max_tokens.saturating_mul(two);
+            let doubled = error.prompt.max_tokens.saturating_mul(2);
+            error.prompt.max_tokens = doubled;
         }
         // A refusal (or other finished turn) that called tools: nothing ran.
         Stop::Unusable(response) => {
@@ -787,6 +811,7 @@ let mut chat = Prompt::default()
             //   .strict(true)              grammar-constrained decoding
             //   .defer_loading(true)       defer schema (tool-search)
             //   .eager_input_streaming(true)  stream input unbuffered
+            //   .input_examples([…])?      sample inputs, any `Serialize`
             //   .programmatic()            allow code-execution callers
             //   .cache()                   prompt-caching breakpoint
             .build()?,
@@ -1273,6 +1298,10 @@ if reply.used_fallback() {
 - In a stream the handover can come midway. `Prompt::seat` then drops what the
   API won't take back (`Content::drop_declined` does it by hand), and
   `tool_uses()` leaves out the calls of the model that declined.
+- To retry a refusal yourself without paying to cache the prompt again, send
+  its `stop_details.fallback_credit_token` with
+  `Prompt::fallback_credit_token` on another model (`Beta::FallbackCredit`);
+  `usage.fallback_credit` says whether it applied.
 
 ## Resuming a turn a limit cut off
 
@@ -1375,12 +1404,14 @@ match err {
 
 Whatever the variant, `AnthropicError::request_id()` is the id to quote to
 Anthropic's support, `AnthropicError::meta()` has the rate limits left as
-`Message::meta()` does, `AnthropicError::should_retry()` is what the API says
-of retrying, if it does, and `AnthropicError::error_code()` names one cause of the
-error: a typed `ErrorCode` for a lost message thread and the like
-(`ErrorCode::ThreadNotFound`), or `ErrorCode::Other` by its id (e.g.
-`enforced_spend_limit_reached`, a 429 that waiting won't lift). To build an
-error by hand, use `AnthropicError::new("not_found_error", "…")`.
+`Message::meta()` does, and `AnthropicError::error_code()` names one cause of
+the error: a typed `ErrorCode` (`ErrorCode::ThreadNotFound`,
+`ErrorCode::MediaProcessingFailed`), or `ErrorCode::Other` by its id.
+`AnthropicError::is_retryable()` says whether to send the request again. It goes
+by `AnthropicError::should_retry()`, what the API itself says, if it does; then
+by the code: a 429 is, but not one with `ErrorCode::EnforcedSpendLimitReached`,
+which waiting won't lift; then by the status. To build an error by hand, use
+`AnthropicError::new("not_found_error", "…")`.
 
 `RateLimit` and `Overloaded` carry a `retry_after: Option<u32>` field
 populated from the `retry-after` response header. Prefer the
@@ -1401,8 +1432,9 @@ if let Error::Anthropic(api_err) = e {
 
 ## Message Batches — half price, within 24 hours
 
-`Client::batch` submits any number of prompts at once (`tagged_batch` if you
-want to choose their ids); `batch_poll` turns the `Pending` batch into a
+`Client::batch` submits any number of prompts at once, under generated ids
+(`tagged_batch([("order_42", prompt), …])` to choose them: 1 to 64 letters,
+digits, `-` or `_`, each once); `batch_poll` turns the `Pending` batch into a
 `Ready` one with a result per prompt. The other methods take a batch by its
 id or by anything that has one (`&Pending`, `&Ready`, `&Meta`, `&str`):
 
@@ -1427,7 +1459,8 @@ let ready = loop {
 for (_id, prompt, result) in &ready {
     match result {
         // Check `message.disposition()` as for any other response: a refusal
-        // or a clipped reply is an `Ok` too.
+        // or a clipped reply is an `Ok` too, and so is one with a block newer
+        // than this crate (`message.has_unknown()`).
         BatchResult::Ok(message) => {
             println!("{} -> {message}", prompt.messages[0]);
         }
@@ -1474,6 +1507,7 @@ response::Message
 ├── diagnostics: Option<Box<Diagnostics>> — see `cache_miss_reason()`
 ├── context_management: Option<Box<ContextManagement>> — what context edits cleared
 ├── input_transformations: Option<Vec<InputTransformation>> — thinking dropped (beta)
+├── unknown_deltas: Vec<Delta>         — streamed, and newer than this crate
 └── usage: Usage                       — NOT Copy (carries the strings below)
     ├── counts: TokenCounts            — Copy; flattened on the wire, Deref'd
     │   ├── input_tokens: u64          —   from Usage (so usage.input_tokens reads through)
@@ -1488,6 +1522,14 @@ response::Message
     ├── speed: Option<Speed>               — speed it ran at (Standard | Fast)
     └── iterations: Option<Vec<Iteration>> — per attempt or step; `billed()` sums them
 ```
+
+A content block of a type newer than this crate is a `Block::Other`, never an
+error. It holds the JSON as it came, goes back so when the turn is seated, and
+is never run as a tool call. `message.has_unknown()` says whether there is
+one, or anything else kept without being understood: a citation, a caller, a
+server tool's result, a stop reason (`Content` and `Prompt` have it too, for
+their blocks). Don't run the tools of such a turn: you may not see every call.
+`message.deny_unknown()?` refuses the response, naming the type.
 
 The numeric counters live on `usage.counts` (a [`TokenCounts`](crate::response::TokenCounts)), not directly
 on `Usage`. Reads still work via `Usage`'s `Deref`, so `usage.input_tokens`

@@ -213,6 +213,10 @@ impl Prompt {
             speed: self.speed.clone(),
             diagnostics: self.diagnostics.clone(),
             fallbacks: self.fallbacks.clone(),
+            // Good for a retry of the same request, a `Continue` too: the docs
+            // on threads don't name it, so it can change from turn to turn.
+            fallback_credit_token: self.fallback_credit_token.clone(),
+            // Refused on a `Continue`: likewise.
             resumption: self.resumption.clone(),
             server_timeout_minutes: self.server_timeout_minutes,
         }
@@ -242,7 +246,7 @@ mod tests {
         Prompt::user("My word is plum. Say OK.")
             .system("Reply in five words or fewer.")
             .model(crate::Id::Haiku45)
-            .max_tokens(64.try_into().unwrap())
+            .max_tokens(64)
     }
 
     fn response(json: &str) -> response::Message {

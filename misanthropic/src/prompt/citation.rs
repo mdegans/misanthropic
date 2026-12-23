@@ -135,6 +135,19 @@ pub enum Citation {
 }
 
 impl Citation {
+    /// The error that names this citation, if it is an
+    /// [`Other`](Self::Other).
+    pub(crate) fn unknown(&self) -> Option<crate::response::UnknownError> {
+        match self {
+            Self::Other(raw) => Some(crate::response::UnknownError::Citation {
+                kind: crate::response::unknown::kind_of(raw),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Citation {
     /// A [`CharLocation`](Self::CharLocation): `chars` of a plain text
     /// document.
     pub fn char_location(
