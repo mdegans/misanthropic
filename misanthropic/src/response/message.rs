@@ -314,11 +314,9 @@ impl Message {
     pub fn tool_uses(&self) -> impl Iterator<Item = &crate::tool::Use> {
         let dispatchable =
             matches!(self.stop_reason, Some(StopReason::ToolUse));
-        self.inner
-            .content
-            .iter()
-            .filter(move |_| dispatchable)
-            .filter_map(prompt::message::Block::tool_use)
+        // Through `Content::tool_uses`, which leaves out the calls of a
+        // model that declined (before a `Block::Fallback`): never to be run.
+        self.inner.content.tool_uses().filter(move |_| dispatchable)
     }
 
     /// Why the prompt cache could not reuse the previous request's prefix, if
@@ -2473,6 +2471,34 @@ mod tests {
 
         let sum = message.usage.clone() + message.usage;
         assert_eq!(sum.iterations.unwrap().len(), 2);
+    }
+
+    /// A model that called a tool and then declined is not to have that call
+    /// run: only the fallback model's calls are offered for dispatch.
+    #[test]
+    fn a_declined_models_call_is_not_offered() {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test/data/fallback/answered.docs.json"
+        ))
+        .unwrap();
+        let call = |id: &str| {
+            serde_json::json!({
+                "type": "tool_use",
+                "id": id,
+                "name": "delete",
+                "input": {}
+            })
+        };
+        let content = value["content"].as_array_mut().unwrap();
+        content.insert(0, call("toolu_declined"));
+        content.push(call("toolu_answered"));
+        value["stop_reason"] = "tool_use".into();
+        let message: Message = serde_json::from_value(value).unwrap();
+
+        assert!(message.used_fallback());
+        let ids: Vec<&str> =
+            message.tool_uses().map(|call| call.id.as_ref()).collect();
+        assert_eq!(ids, ["toolu_answered"]);
     }
 
     /// The docs' example of an answered fallback: not a capture.
