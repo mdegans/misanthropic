@@ -123,10 +123,12 @@ mod tests {
     use crate::{
         Prompt,
         prompt::{
-            CachedPrompt, Citation, Effort, OutputConfig, Thinking,
+            CachedPrompt, Citation, Container, Diagnostics, Effort,
+            OutputConfig, Skill, Speed, Thinking,
             message::{
-                Block, CacheControl, CitationsConfig, Content, ContentText,
-                DocumentSource, Image, MediaType, Message, Role, UserMessage,
+                Block, CacheControl, CitationsConfig, Content, DocumentChunk,
+                DocumentSource, Image, MediaType, Message, OversizedImage,
+                Role, SearchResult, UserMessage,
             },
         },
         response, tool,
@@ -454,38 +456,45 @@ mod tests {
 
     /// The `Ok` events of every wrapped SSE fixture (`*.sse.stream.jsonl`).
     fn stream_events() -> Vec<(String, Value)> {
-        ["", "server_tools", "incremental"]
-            .into_iter()
-            .flat_map(|dir| {
-                let dir_path = Path::new(DATA).join(dir);
-                let mut files: Vec<_> = fs::read_dir(&dir_path)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|p| {
-                        p.to_str()
-                            .is_some_and(|s| s.ends_with(".sse.stream.jsonl"))
-                    })
-                    .collect();
-                files.sort();
-                files
-            })
-            .flat_map(|path| {
-                let name =
-                    path.file_name().unwrap().to_str().unwrap().to_owned();
-                fs::read_to_string(&path)
-                    .unwrap()
-                    .lines()
-                    .enumerate()
-                    .filter_map(|(i, line)| {
-                        let wrapped: Value = serde_json::from_str(line).ok()?;
-                        Some((
-                            format!("{name}:{}", i + 1),
-                            wrapped.get("Ok")?.clone(),
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        [
+            "",
+            "server_tools",
+            "incremental",
+            "fields",
+            "resumption",
+            "fallback",
+            "context",
+            "controls",
+        ]
+        .into_iter()
+        .flat_map(|dir| {
+            let dir_path = Path::new(DATA).join(dir);
+            let mut files: Vec<_> = fs::read_dir(&dir_path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| {
+                    p.to_str().is_some_and(|s| s.ends_with(".sse.stream.jsonl"))
+                })
+                .collect();
+            files.sort();
+            files
+        })
+        .flat_map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    let wrapped: Value = serde_json::from_str(line).ok()?;
+                    Some((
+                        format!("{name}:{}", i + 1),
+                        wrapped.get("Ok")?.clone(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
     }
 
     #[test]
@@ -504,7 +513,9 @@ mod tests {
     #[test]
     fn captured_responses_match_message_schema() {
         let mut responses = fixtures("stop", |n| n.ends_with(".response.json"));
-        responses.extend(fixtures("", |n| n.ends_with(".response.json")));
+        for dir in ["", "files", "citations", "controls"] {
+            responses.extend(fixtures(dir, |n| n.ends_with(".response.json")));
+        }
         assert!(responses.len() >= 4);
         for (name, raw) in responses {
             assert_wire_valid::<response::Message>(&raw, &name);
@@ -572,6 +583,7 @@ mod tests {
                         cited_text: "The grass is green.".into(),
                         document_index: 0,
                         document_title: Some("Facts".into()),
+                        file_id: Some("file_123".into()),
                         start_char_index: 0,
                         end_char_index: 19,
                     },
@@ -579,9 +591,19 @@ mod tests {
                         cited_text: "Water.".into(),
                         document_index: 1,
                         document_title: None,
+                        file_id: None,
                         start_page_number: 2,
                         end_page_number: 3,
                     },
+                    Citation::SearchResultLocation {
+                        cited_text: "A chunk.".into(),
+                        source: "kb://1".into(),
+                        title: None,
+                        search_result_index: 0,
+                        start_block_index: 0,
+                        end_block_index: 1,
+                    },
+                    Citation::Other(json!({"type": "future_location"})),
                 ]),
                 cache_control: Some(CacheControl::one_hour()),
             },
@@ -592,31 +614,54 @@ mod tests {
             Block::RedactedThought {
                 signature: "ZW5jcnlwdGVk".into(),
             },
+            Block::Compaction {
+                content: Some("They talked about lamps.".into()),
+                encrypted_content: None,
+                signature: Some("c2lnbmF0dXJl".into()),
+                tool_changes: None,
+                cache_control: Some(CacheControl::ephemeral()),
+            },
+            Block::Compaction {
+                content: None,
+                encrypted_content: None,
+                signature: None,
+                tool_changes: None,
+                cache_control: None,
+            },
             Block::Image {
                 image: Image::from_compressed(MediaType::Png, b"\x89PNG"),
+                transformations: None,
                 cache_control: None,
             },
             Block::Image {
                 image: Image::from_url("https://example.com/cat.webp"),
+                transformations: Some(OversizedImage::Error.into()),
                 cache_control: Some(CacheControl::ephemeral()),
             },
             Block::document_with_citations(DocumentSource::from_base64(
                 "JVBERi0=",
             )),
             Block::Document {
-                source: DocumentSource::from_content(vec![ContentText {
-                    text: "A chunk.".into(),
-                }]),
+                source: DocumentSource::from_content([
+                    DocumentChunk::from("A chunk."),
+                    Image::from_url("https://example.com/cat.webp").into(),
+                ]),
                 title: Some("Chunks".into()),
                 context: Some("Context.".into()),
                 citations: Some(CitationsConfig { enabled: false }),
                 cache_control: None,
             },
+            Block::document(DocumentSource::from_content("One string.")),
             Block::document(DocumentSource::from_text("Plain text.")),
             Block::document(DocumentSource::from_url(
                 "https://example.com/a.pdf",
             )),
             Block::document(DocumentSource::from_file_id("file_123")),
+            Image::from_file_id("file_123").into(),
+            Block::container_upload("file_123"),
+            SearchResult::new("kb://1", "Facts", ["A chunk."])
+                .with_citations()
+                .into(),
             Block::ToolUse {
                 call: tool::Use::new("lookup", json!({"q": "rust"}))
                     .with_id("toolu_1")
@@ -680,27 +725,27 @@ mod tests {
         let mut prompt = Prompt::default()
             .system("Be brief.")
             .add_tool(lookup)
-            .add_tool(tool::ServerMethodDef::web_search(tool::WebSearch {
-                max_uses: Some(2),
-                user_location: Some(tool::UserLocation {
-                    city: Some("Lisbon".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }))
-            .add_tool(tool::ServerMethodDef::web_fetch(Default::default()))
-            .add_tool(tool::ServerMethodDef::web_fetch(tool::WebFetch {
-                url_sources: Some(tool::UrlSources {
-                    user_input: Some(tool::UserInputSource::None),
-                    client_tool_results: Some(tool::ToolResultSource::except(
-                        ["lookup"],
-                    )),
-                    server_tool_results: Some(tool::ToolResultSource::only([
-                        tool::ServerToolName::WebSearch,
-                    ])),
-                }),
-                ..Default::default()
-            }))
+            .add_tool(
+                tool::WebSearch::latest()
+                    .max_uses(2)
+                    .user_location(tool::UserLocation::default().city("Lisbon"))
+                    .response_inclusion(tool::ResponseInclusion::Excluded)
+                    .allowed_callers([tool::AllowedCaller::direct()])
+                    .cache(),
+            )
+            .add_tool(tool::WebFetch::default())
+            .add_tool(
+                tool::WebFetch::latest().use_cache(false).url_sources(
+                    tool::UrlSources::default()
+                        .user_input(tool::UserInputSource::None)
+                        .client_tool_results(tool::ToolResultSource::except([
+                            "lookup",
+                        ]))
+                        .server_tool_results(tool::ToolResultSource::only([
+                            tool::ServerToolName::WebSearch,
+                        ])),
+                ),
+            )
             .add_tool(tool::ServerMethodDef::tool_search_regex())
             .add_tool(tool::ServerMethodDef::tool_search_bm25())
             .add_tool(tool::ServerMethodDef::code_execution())
@@ -710,11 +755,17 @@ mod tests {
             .thinking(Thinking::enabled(1024.try_into().unwrap()))
             .structured_output::<Answer>();
         prompt.output_config.as_mut().unwrap().effort = Some(Effort::XHigh);
+        prompt = prompt.task_budget(20_000);
         // Every block in one turn: not a valid conversation, so set directly
         // rather than through `add_message`'s turn-order checks.
         prompt.messages = vec![(Role::User, Content(sample_blocks())).into()];
         prompt.stop_sequences = Some(vec!["STOP".into()]);
         prompt.temperature = Some(0.5);
+        prompt.container = Some(
+            Container::new("container_1").add_skill(Skill::anthropic("xlsx")),
+        );
+        prompt.speed = Some(Speed::Fast);
+        prompt.diagnostics = Some(Diagnostics::default());
         prompt.top_k = Some(5.try_into().unwrap());
         prompt.metadata.insert("user_id".into(), "u1".into());
 
@@ -788,9 +839,66 @@ mod tests {
         let models = json!({"data": [info], "has_more": false});
         assert_wire_valid::<Models>(&models, "models");
 
+        // As captured, and with the nulls the docs allow for a capability.
+        let mut captured: Value = serde_json::from_str(include_str!(
+            "../test/data/models/list.response.json"
+        ))
+        .unwrap();
+        assert_wire_valid::<Models>(&captured, "captured models");
+        captured["data"][0]["line"] = "a_future_line".into();
+        captured["data"][0]["capabilities"]["effort"]["max"] = Value::Null;
+        assert_wire_valid::<Models>(&captured, "future and null");
+
         let mut bad = models;
         bad["data"][0]["capabilities"]["effort"]["high"] = true.into();
         assert_invalid(&deserialize_schema::<Models>(), &bad, "bare bool");
+    }
+
+    /// Context edits, the compaction parameter and the responses they get.
+    #[test]
+    fn context_management_matches_schema() {
+        use crate::prompt::{
+            ClearThinking, ClearToolUses, Compact, Compaction,
+            ContextManagement, context::Trigger,
+        };
+
+        let everything = ContextManagement::from(
+            ClearToolUses::default()
+                .trigger(Trigger::tool_uses(5))
+                .keep(3)
+                .clear_at_least(5_000)
+                .exclude_tools(["memory"])
+                .clear_tool_inputs(["fetch"]),
+        )
+        .edit(ClearThinking::default().keep(2))
+        .edit(
+            Compact::default()
+                .trigger(50_000)
+                .pause()
+                .instructions("Be brief."),
+        );
+        let wire = serde_json::to_value(everything).unwrap();
+        assert_wire_valid::<ContextManagement>(&wire, "every option");
+        for edit in [
+            ContextManagement::from(ClearThinking::default().keep_all()),
+            ClearToolUses::default().clear_tool_inputs(true).into(),
+            Compact::default().into(),
+        ] {
+            let wire = serde_json::to_value(edit).unwrap();
+            assert_wire_valid::<ContextManagement>(&wire, "one edit");
+        }
+        let wire =
+            serde_json::to_value(Compaction::summarize().instructions("Hi."))
+                .unwrap();
+        assert_wire_valid::<Compaction>(&wire, "compaction");
+
+        for (name, response) in fixtures("context", |name| {
+            name.ends_with(".response.json")
+                // Its `tool_changes` are checked as a block.
+                && !name.starts_with("compact_tool")
+        }) {
+            assert_wire_valid::<response::Message>(&response, &name);
+        }
     }
 
     #[test]
@@ -807,7 +915,7 @@ mod tests {
     #[cfg(feature = "batch")]
     #[test]
     fn batch_request_and_meta_match_schemas() {
-        use crate::batch::{Meta, Prompts};
+        use crate::batch::{Batches, Deleted, Meta, Prompts};
 
         let prompts: Prompts<Prompt> =
             [Prompt::default().add_message((Role::User, "Hi.")).unwrap()]
@@ -837,6 +945,29 @@ mod tests {
             "results_url": "https://api.anthropic.com/v1/messages/batches/msgbatch_01/results",
         });
         assert_wire_valid::<Meta>(&meta, "batch meta");
+
+        let mut future = meta;
+        future["processing_status"] = "a_future_status".into();
+        let batches = json!({"data": [future], "has_more": false});
+        assert_wire_valid::<Batches>(&batches, "batches");
+        let deleted: Value = serde_json::from_str(include_str!(
+            "../test/data/batches/delete.response.json"
+        ))
+        .unwrap();
+        assert_wire_valid::<Deleted>(&deleted, "batch deleted");
+    }
+
+    #[test]
+    fn files_match_schemas() {
+        use crate::files::{Deleted, File, Page};
+
+        let wire = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+        let file = wire(include_str!("../test/data/files/uploaded.json"));
+        assert_wire_valid::<File>(&file, "file");
+        let list = wire(include_str!("../test/data/files/list.json"));
+        assert_wire_valid::<Page>(&list, "file list");
+        let deleted = wire(include_str!("../test/data/files/deleted.json"));
+        assert_wire_valid::<Deleted>(&deleted, "file deleted");
     }
 
     #[test]
@@ -847,14 +978,52 @@ mod tests {
             json!({"type": "invalid_request_error", "message": "bad"}),
             json!({"type": "rate_limit_error", "message": "slow down"}),
             json!({"type": "a_future_error", "message": "new"}),
+            json!({"type": "invalid_request_error", "message": "bad",
+                   "details": {"error_code": "x", "paths": ["messages.0"]}}),
+            json!({"type": "not_found_error", "message": "gone",
+                   "details": {"error_code": "thread_not_found"}}),
+            json!({"type": "invalid_request_error", "message": "no",
+                   "details": {"error_code": "a_future_code", "paths": []}}),
         ] {
             assert_wire_valid::<AnthropicError>(&raw, "anthropic error");
         }
         let error = AnthropicError::RateLimit {
             message: "slow down".into(),
             retry_after: Some(3),
+            info: Default::default(),
         };
         assert_serialized_valid(&error, "rate limit with retry_after");
+    }
+
+    #[test]
+    fn fallbacks_and_resumption_match_schema() {
+        use crate::{
+            Id,
+            prompt::{Fallback, Fallbacks, Speed},
+            response,
+        };
+
+        for fallbacks in [
+            Fallbacks::Default,
+            [Id::Opus5, Id::Opus48].into(),
+            [Fallback::new(Id::Opus5).thinking(None).speed(Speed::Fast)].into(),
+        ] {
+            let prompt = Prompt::user("Hi.")
+                .fallbacks(fallbacks)
+                .resumption(crate::prompt::ResumptionToken::from("TOKEN"))
+                .server_timeout_minutes(15);
+            assert_serialized_valid(&prompt, "fallbacks and resumption");
+        }
+        for raw in [
+            include_str!("../test/data/fallback/answered.docs.json"),
+            include_str!("../test/data/fallback/unused.response.json"),
+            include_str!("../test/data/resumption/clip_text.response.json"),
+            include_str!("../test/data/resumption/clip_tool.response.json"),
+            include_str!("../test/data/resumption/pause_turn.response.json"),
+        ] {
+            let raw = serde_json::from_str(raw).unwrap();
+            assert_wire_valid::<response::Message>(&raw, "response");
+        }
     }
 
     // --- The schemas aren't vacuous ----------------------------------------------

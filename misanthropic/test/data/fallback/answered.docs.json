@@ -1,0 +1,43 @@
+{
+  "id": "msg_01XFDUDYJgAACzvnptvVoYEL",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-opus-4-8",
+  "content": [
+    {
+      "type": "fallback",
+      "from": { "model": "claude-fable-5" },
+      "to": { "model": "claude-opus-4-8" },
+      "trigger": { "type": "refusal", "category": "cyber" }
+    },
+    {
+      "type": "text",
+      "text": "Start with bounds checks on every copy into a buffer."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "stop_details": null,
+  "usage": {
+    "input_tokens": 412,
+    "output_tokens": 264,
+    "iterations": [
+      {
+        "type": "message",
+        "model": "claude-fable-5",
+        "input_tokens": 535,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0
+      },
+      {
+        "type": "fallback_message",
+        "model": "claude-opus-4-8",
+        "input_tokens": 412,
+        "output_tokens": 264,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0
+      }
+    ]
+  }
+}

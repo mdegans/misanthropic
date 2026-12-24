@@ -8,6 +8,7 @@ pub const DEFAULT_OPTIONS: Options = Options {
     inner: pulldown_cmark::Options::empty(),
     tool_use: false,
     thinking: false,
+    compaction: false,
     tool_results: false,
     system: false,
     attrs: false,
@@ -25,6 +26,7 @@ pub const VERBOSE_OPTIONS: Options = Options {
     inner: pulldown_cmark::Options::empty(),
     tool_use: true,
     thinking: true,
+    compaction: true,
     tool_results: true,
     system: true,
     attrs: true,
@@ -81,6 +83,12 @@ pub struct Options {
     /// [`Block::Thought`]: crate::prompt::message::Block::Thought
     /// [`label_thoughts`]: Options::label_thoughts
     pub thinking: bool,
+    /// Whether to include the summaries of [`Block::Compaction`]. Off by
+    /// default, as they can repeat what the system prompt says to keep from
+    /// the user.
+    ///
+    /// [`Block::Compaction`]: crate::prompt::message::Block::Compaction
+    pub compaction: bool,
     /// Whether to include tool results.
     pub tool_results: bool,
     /// Whether to include attributes. Useful when converting to HTML.
@@ -157,6 +165,14 @@ impl Options {
         self
     }
 
+    /// Set [`compaction`] to true
+    ///
+    /// [`compaction`]: Options::compaction
+    pub fn with_compaction(mut self) -> Self {
+        self.compaction = true;
+        self
+    }
+
     /// Set [`tool_results`] to true
     ///
     /// [`tool_results`]: Options::tool_results
@@ -223,8 +239,16 @@ impl Options {
 
     /// Everything a reader needs to see exactly what a model was sent: the
     /// system prompt, the settings, tool definitions, calls and results
-    /// (readable), and labelled thinking, with text verbatim and each
-    /// message set off by a rule. No attributes.
+    /// (readable), labelled thinking and compaction summaries, with text
+    /// verbatim and each message set off by a rule. No attributes.
+    ///
+    /// Left out, as they have no text: how long a system message lasts
+    /// ([`clear_at`]), a message that only sets the [`effort`], and where a
+    /// fallback model took over ([`Block::Fallback`]).
+    ///
+    /// [`clear_at`]: crate::prompt::SystemMessage::clear_at
+    /// [`effort`]: crate::prompt::SystemMessage::effort
+    /// [`Block::Fallback`]: crate::prompt::message::Block::Fallback
     pub fn transcript() -> Self {
         Self {
             attrs: false,
@@ -511,10 +535,7 @@ mod tests {
 
     #[test]
     fn test_message_markdown() {
-        let message = Message {
-            role: Role::User,
-            content: "Hello, **world**!".into(),
-        };
+        let message = Message::new(Role::User, "Hello, **world**!");
 
         assert_eq!(
             message.markdown().unwrap().as_ref(),
@@ -540,13 +561,11 @@ mod tests {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
                 allowed_callers: None,
             })]),
             messages: vec![
-                Message {
-                    role: Role::User,
-                    content: "Read [this] - please".into(),
-                },
+                Message::new(Role::User, "Read [this] - please"),
                 tool::Use::new("get_content", json!({"id": "4d1f3047"}))
                     .with_id("toolu_1")
                     .into(),
@@ -625,12 +644,10 @@ mod tests {
                 cache_control: None,
                 strict: Some(true),
                 defer_loading: None,
+                eager_input_streaming: None,
                 allowed_callers: None,
             })]),
-            messages: vec![Message {
-                role: Role::User,
-                content: results,
-            }],
+            messages: vec![Message::new(Role::User, results)],
             ..Default::default()
         };
         let md = prompt
@@ -688,6 +705,35 @@ mod tests {
         assert!(labelled.contains("**Thinking**"), "{labelled}");
         assert!(labelled.contains("First, the *facts*."), "{labelled}");
         assert!(labelled.contains("**Thinking** (redacted)"), "{labelled}");
+    }
+
+    /// A summary is hidden by default, and labelled when shown.
+    #[test]
+    fn compaction_is_hidden_by_default() {
+        use crate::prompt::message::{Block, Content};
+
+        let block = |content: Option<&'static str>| Block::Compaction {
+            content: content.map(Into::into),
+            encrypted_content: None,
+            signature: None,
+            tool_changes: None,
+            cache_control: None,
+        };
+        let content: Content =
+            vec![block(Some("They *like* lamps.")), block(None)].into();
+        assert!(content.to_string().is_empty(), "{content}");
+        for options in [
+            Options::default().with_compaction(),
+            Options::verbose(),
+            Options::transcript(),
+        ] {
+            let md = content.markdown_custom(options).unwrap().to_string();
+            assert!(
+                md.contains("**Compaction**\n\nThey *like* lamps."),
+                "{md}"
+            );
+            assert!(md.contains("**Compaction** (no summary)"), "{md}");
+        }
     }
 
     /// #171: thinking is hidden by default, labelled or not, and the

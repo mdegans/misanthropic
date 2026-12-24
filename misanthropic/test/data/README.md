@@ -54,11 +54,40 @@ need — what we re-submit to the API is assembled blocks, which the `*.json`
 round-trip already guards — so if a future wire shape can't round-trip without
 contorting the types, prefer exempting it and asserting assembly instead.
 
+## What is not as captured
+
+A capture is saved byte for byte, but for values that identify an account and
+that the crate never reads:
+
+- `request_id` in the error bodies (`files/not_downloadable.error.json`,
+  `batches/cancel_ended.error.json`, `batches/delete_in_progress.error.json`,
+  `batches/results_early.error.json`, `stop/whitespace_stop.error.json`,
+  `images/oversized.error.json`, and all of `errors/` and `threads/`) is
+  `req_011CSYNTHETICSYNTHETIC00`.
+- The encrypted blobs of web search carry the account's organization id in a
+  readable header. Each that did is `c3ludGhldGlj` (base64 of `synthetic`):
+  `encrypted_content` in `server_tools/web_search_result.json`,
+  `web_search_dynamic_result.json`, `web_search.sse.stream.jsonl` and
+  `web_search_dynamic.sse.stream.jsonl`, `encrypted_index` in
+  `web_search.sse.stream.jsonl`, and `encrypted_stdout` in
+  `encrypted_code_execution_result.json` and
+  `web_search_dynamic.sse.stream.jsonl`. So those turns can no longer be sent
+  back to the API; the blobs are opaque to the crate.
+- So does the `signature` of a thinking block from Haiku 4.5, which is
+  replaced the same way in `context/clear_thinking.*`,
+  `controls/thinking_titles.*` and `requests/clear_thinking.json`.
+- `resumption/` holds what httpbin.org echoed to Anthropic's fetcher: every
+  `origin` address is `192.0.2.1` and every AWS trace id is zeros. Its
+  resumption tokens are `TOKEN`.
+
+Do the same to a new capture before committing it (decode its base64 blobs to
+look for a UUID).
+
 ## The coverage gate
 
 `src/tests/wire_coverage.rs` is the forcing function that keeps this from
-lapsing. It auto-discovers every fixture in `server_tools/` (no hand-maintained
-list) and:
+lapsing. It auto-discovers every fixture in `server_tools/` and `context/` (no
+hand-maintained list) and:
 
 - round-trips each `*.json` as a `Block`, asserting exactness **and** that it is
   a wire-sourced block (a misfiled one fails);
@@ -117,6 +146,44 @@ the win; fix the types, then commit the real bytes.
 | `stop/clip_long_tool.response.json` | live (Haiku 4.5, `curl`, 2026-09-30) | captured (forced call writing a 200-word story, `max_tokens: 140` — clipped deep inside the `contents` string, yet the input is `{"path":"story.txt"}`: **a clip keeps only completed members**, dropping the one being generated whole, not cutting it off; request in `requests/clip_long_tool.json`; replayed by `response::message::tests::captured_clip_keeps_completed_members` and the `clip_captured_long` chat scenario) |
 | `stop/clip_long_tool.sse.stream.txt` | live (Haiku 4.5, raw `curl` SSE bytes, 2026-09-30) | captured (its streaming twin: the `input_json_delta`s stop at the last completed member, `{"path": "story.txt"`, though 140 tokens were generated — the member in progress is never streamed — then no `content_block_stop`, `message_delta` `max_tokens`; closing its brackets gives the non-streaming twin's input; replayed by `stream::tests::clip_closes_the_open_call`) |
 | `stop/whitespace_stop.error.json` | live (Haiku 4.5, `curl`, 2026-09-30) | captured (HTTP 400 `invalid_request_error` "stop_sequences: each stop sequence must contain non-whitespace" for `stop_sequences: ["\n"]` — the same plain JSON body with or without `stream: true`, no SSE; request in `requests/whitespace_stop.json`, reconstructed: `stop_sequence_tool.json` with `["\n"]` as the stop — the `auto` variant got the same 400; replayed by `client::tests::test_error_response_whitespace_stop`) |
+| `models/list.response.json` | live (`GET /v1/models?limit=1000`, `curl`, 2026-12-23) | captured (`line`, `lifecycle`, `deprecated_at` and `retires_at`, `capabilities.async_tools` and `server_tools`, four thinking types; the page's `has_more`/`first_id`/`last_id`. The same bytes under both API versions. `web_search` under `server_tools`, `lifecycle` and the two dates are in the reference but not in the release notes) |
+| `models/retrieve.response.json` | live (`GET /v1/models/claude-haiku-4-5`, `curl`, 2026-12-23) | captured (an alias answers with the dated id) |
+| `batches/create.response.json`, `retrieve_ended.response.json`, `results.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (batch A: one request that succeeded at `max_tokens: 1`, one that errored, for having no messages. An invalid request does not fail the submission. Times are written `+00:00`, not the docs' `Z`; an errored result's envelope adds `request_id` and the error `details`, both `null`) |
+| `batches/cancel.response.json`, `retrieve_canceled.response.json`, `results_canceled.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (batch B, canceled a second after submission: `canceling`, then `ended` with a `results_url` and both requests `canceled`. A second cancel while canceling answered the same) |
+| `batches/list_after.response.json`, `list_before.response.json`, `list_empty.response.json` | live (`GET /v1/messages/batches?limit=1`, `curl`, 2026-12-23) | captured (`after_id` = B gives A; `before_id` = A gives B; `before_id` = B, the newest, gives an empty page with `null` ids) |
+| `batches/delete.response.json` | live (`DELETE`, `curl`, 2026-12-23) | captured (the id under `message_batch_id` and, deprecated, `id`) |
+| `batches/cancel_ended.error.json`, `delete_in_progress.error.json`, `results_early.error.json` | live (`curl`, 2026-12-23) | captured (400, 400 and 404: canceling an ended batch, deleting one in progress, and asking for results before the end) |
+| `files/uploaded.json` | live (`POST /v1/files`, `curl`, 2026-12-23) | captured (a text upload with `expires_in_seconds: 3600`; API version 2026-10-21 and no beta header, like the rest of this group. Every file id in this group is of a tiny synthetic upload, since deleted) |
+| `files/generated.json` | live (`GET /v1/files/{id}`, `curl`, 2026-12-23) | captured (a file the code execution tool made: `downloadable: true`, `expires_at: null`) |
+| `files/list.json` | live (`GET /v1/files?limit=1`, `curl`, 2026-12-23) | captured (`{data, next_page}` with a `page_…` cursor) |
+| `files/deleted.json` | live (`DELETE /v1/files/{id}`, `curl`, 2026-12-23) | captured (`file_deleted`, with an undocumented `file_id` that repeats `id`) |
+| `files/not_downloadable.error.json` | live (`GET /v1/files/{id}/content` of an upload, `curl`, 2026-12-23) | captured (HTTP 400; also `error.details.error_code`) |
+| `files/document.response.json`, `.sse.stream.txt` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (a file-backed document with citations: `char_location` carries `file_id`; request in `requests/file_document.json`, the streaming twin's plus `stream: true`) |
+| `files/image.response.json`, `.sse.stream.txt` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (a file-backed image; request in `requests/file_image.json`) |
+| `files/container_upload.response.json`, `.sse.stream.txt` | live (`code_execution`, Haiku 4.5, `curl`, 2026-12-23) | captured (a CSV given to the container, and the output file a command made of it; the upload block is not echoed; request in `requests/container_upload.json`) |
+| `citations/pdf_file.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (`zorblax.pdf` by file id: `page_location` with `file_id`; request in `requests/file_pdf.json`) |
+| `citations/search_result.response.json`, `.sse.stream.txt` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (`search_result_location`; request in `requests/search_result.json`) |
+| `citations/content_with_image.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (custom content with an image between two texts: the image counts in the block indices, and an inline document's citation has **no** `file_id`, where the docs say `null`; request in `requests/content_with_image.json`) |
+| `controls/thinking_titles.sse.stream.jsonl` | live (Haiku 4.5, `capture.sh`, `thinking-display-titles-2026-12-01`, 2026-12-23) | captured (`display: "titles"`: no new block or delta type — each title is one `thinking_delta` ending in a newline, among empty ones; request in `requests/thinking_titles.json`; replayed by `stream::tests::thinking_titles_assemble`) |
+| `controls/thinking_titles.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (the same request not streamed: an empty, signed thinking block, as with `"omitted"`) |
+| `controls/thinking_updates.sse.stream.jsonl` | live (Opus 5.6, `capture.sh`, `thinking-display-updates-2026-08-18`, 2026-12-23) | captured (`display: "updates"`: an empty reasoning block, then the note as a signed thinking block of its own before the `tool_use`. The model decides: on the same request it, Opus 5.5 and Sonnet 5.5 also wrote the note as `text`; request in `requests/thinking_updates.json`; replayed by `stream::tests::thinking_updates_assemble`) |
+| `controls/binding_dropped.response.json` | live (Haiku 5.5, `curl`, `thinking-binding-controls-2026-08-01`, 2026-12-23) | captured (`prefix_mismatch_behavior: "drop_block"` after a `system` prompt was added: `input_transformations` with a `thinking_dropped`; request in `requests/binding_dropped.json`; replayed by `response::input_transformation::tests`) |
+| `controls/binding_dropped.sse.stream.jsonl` | live (Haiku 5.5, `capture.sh`, 2026-12-23) | captured (the streaming twin: `input_transformations` in `message_start`'s message; replayed by `stream::tests::input_transformations_assemble`) |
+| `controls/binding_allowed.response.json` | live (Haiku 5.5, `curl`, 2026-12-23) | captured (the same history with the behavior unset: `thinking_mismatch_allowed`; request in `requests/binding_allowed.json`) |
+| `controls/binding_other_model.response.json` | live (Sonnet 5, `curl`, 2026-12-23) | captured (`requests/binding_allowed.json` with `model: claude-sonnet-5`: `thinking_dropped`, `model_binding_mismatch`) |
+| `requests/system_clear_at.json`, `requests/system_effort.json`, `requests/task_budget.json` | live (Haiku 5.5, `curl`, 2026-12-23) | request bodies the API took, with the betas `mid-conversation-system-clear-at-2026-08-21`, `mid-conversation-output-config-2026-07-01` and `task-budgets-2026-03-13`; the crate's own output is compared to them in `prompt::tests` and `prompt::output::tests` |
+| `threads/create.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (`thread: create`, API version 2026-10-21: the ordinary response shape; its `id` is all that names the thread. request in `requests/create.json`) |
+| `threads/continue.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (`thread: continue` with one new message, no `system`: the reply knows the first turn, and `usage.input_tokens` counts the stored conversation; replayed by `prompt::thread::tests`) |
+| `threads/continue.sse.stream.txt` | live (Haiku 4.5, raw `curl` SSE bytes, 2026-12-23) | captured (its streaming twin, from another thread with the same turns; the id arrives in `message_start`) |
+| `threads/not_found.error.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (HTTP 404, `details.error_code: thread_not_found`; the same plain body with `stream: true`; also what a continue request that starts with an assistant turn gets) |
+| `threads/already_continued.error.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (HTTP 400, the same continue request sent twice) |
+| `threads/fingerprint_mismatch.error.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (HTTP 400, the top-level `cache_control` changed from 5 minutes to 1 hour; adding or dropping a 5-minute one was accepted, against the docs) |
+| `threads/unsupported_request.error.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (HTTP 400, `details.unsupported` beside the code; sent with the `context-management-2025-06-27` flag too) |
+| `threads/requests/pause_resume.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured request (a `pause_turn` response is resumed with `messages: []`; answered with the rest of the turn. The response isn't kept: it is long and has no new shape) |
+| `images/requests/oversized_error.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured request (a blank 2000x2000 PNG with `transformations.oversized_image: error`; `downsize`, `{}` and `null` were accepted, an unknown key or value refused) |
+| `images/oversized.error.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (its HTTP 400, naming the size that fits; no `details`) |
+| `documents/requests/content_string.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured request (a custom-content source whose `content` is a bare string) |
+| `documents/content_string.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (its response: the string is cited as one block, `content_block_location` 0..1) |
 | `interleaved_tool.prompt.json` | hand-built (request shape of the 9be105f generation-order probe: `zulu` required, `alpha` optional, `mike` required) | **not a capture** — a `Prompt` (request, not response) written to pin that a received interleaved tool schema deserializes and round-trips in `properties` order; Anthropic accepted this shape in the probe, but these bytes never crossed the wire |
 | `thinking.sse.stream.txt` | docs (Anthropic's extended-thinking streaming example: the `msg_01...` id and the signature cut off with `...` are its placeholders) | **not a capture** — it ended without the blank line that ends the last event, so a strict SSE parser (the client's) never delivered `message_stop`; restored 2026-12-08, as every captured raw SSE fixture ends. `stream::tests::sse_fixtures_terminate_every_event` checks each raw SSE fixture |
 | `sse.stream.txt` | live | captured |
@@ -124,15 +191,31 @@ the win; fix the types, then commit the real bytes.
 | `server_tools/web_fetch_pdf.json` | docs | **pending live capture** |
 | `server_tools/web_fetch_error.json` | live (`web_fetch`, curl) | captured (tag verified vs #72) |
 | `server_tools/web_search_result.json` | live (`web_search`, Haiku 4.5) | captured (`caller`, `page_age: null` verified; trimmed to 2 results) |
+| `server_tools/web_search_dynamic_result.json` | live (`web_search_20260318`, Haiku 5.5, `curl`, 2026-12-23) | captured (dynamic filtering: `caller` is `code_execution_20260120` though the request declared no code execution tool; trimmed to 2 results) |
+| `server_tools/web_fetch_dynamic_result.json` | live (`web_fetch_20260318`, Haiku 5.5, `curl`, 2026-12-23) | captured (dynamic filtering; same `caller`) |
+| `server_tools/encrypted_code_execution_result.json` | live (`web_search_20260318`, Haiku 5.5, `curl`, 2026-12-23) | captured (code that called `web_search`: `encrypted_stdout`, a **clear-text `stderr`** traceback, and no `abort_reason`, unlike the plain result. Code that only calls `web_fetch` gets the plain one) |
+| `server_tools/code_execution_file_output.json` | live (`web_fetch_20260318`, Haiku 5.5, `curl`, 2026-12-23) | captured (Python that wrote to `$OUTPUT_DIR`: `code_execution_output` + `file_id`) |
+| `server_tools/text_editor_code_execution_view_image_result.json` | live (`code_execution_20260521`, Haiku 4.5, `curl`, 2026-12-23) | captured (`view` of a PNG: base64 `content`, and `num_lines`/`start_line`/`total_lines` are explicit `null`) |
+| `server_tools/web_search_dynamic.sse.stream.jsonl` | live (`web_search_20260318`, Haiku 5.5, `capture.sh`, 2026-12-23) | captured (`encrypted_code_execution_result` streamed whole in a `content_block_start`; nested calls arrive with complete input and no deltas; also caught `usage.speed`; request in `requests/web_search_dynamic.json`) |
+| `server_tools/web_fetch_dynamic.sse.stream.jsonl` | live (`web_fetch_20260318`, Haiku 5.5, `capture.sh`, 2026-12-23) | captured (request in `requests/web_fetch_dynamic.json`) |
+| `server_tools/web_fetch_excluded.sse.stream.jsonl` | live (`web_fetch_20260318`, `response_inclusion: "excluded"`, Haiku 5.5, `capture.sh`, 2026-12-23) | captured (the nested `web_fetch` pair is absent, though `usage.server_tool_use` still counts it; request in `requests/web_fetch_excluded.json`) |
 | `server_tools/web_search_error.json` | docs | **pending live capture** |
 | `server_tools/tool_search_result.json` | docs | **pending live capture** |
-| `server_tools/tool_search_error.json` | docs | **pending live capture** |
+| `server_tools/tool_search_error.json` | live (`tool_search_regex` with the pattern `(`, Haiku 4.5, `curl`, 2026-12-23) | captured (`invalid_tool_input` with an `error_message`, not the `invalid_pattern` once documented) |
 | `server_tools/tool_reference.json` | docs | **pending live capture** |
 | `server_tools/server_tool_use.json` | live (`web_search`, Haiku 4.5) | captured |
 | `server_tools/ptc_tool_use.json` | live (programmatic tool calling, Sonnet 4.6) | captured (`caller` of `code_execution_20260120` verified; PTC is unavailable on Haiku) |
 | `server_tools/code_execution_result.json` | live (programmatic tool calling, Sonnet 4.6) | captured (undocumented `abort_reason: null` verified; PTC completion block) |
 | `server_tools/bash_code_execution_result.json` | live (`code_execution`, Haiku 4.5) | captured (`bash_code_execution` stdout/exit; in-band failure via `return_code`) |
 | `server_tools/bash_code_execution_file_output.json` | live (`code_execution`, Sonnet 4.6) | captured (`bash_code_execution_output` + `file_id`; only surfaces for files written to `$OUTPUT_DIR`, not `/tmp`/cwd — see #32) |
+| `fields/diagnostics_{model,system,tools,messages}_changed.response.json` | live (Haiku 4.5; `model` on Sonnet 4.6; `curl`, 2026-12-23) | captured (cache diagnostics: the `*_changed` reasons with `cache_missed_input_tokens`. Without a cache breakpoint a changed `system` came back as `diagnostics: null`, so the last three mark the user block; request in `requests/diagnostics_system_changed.json`, whose `previous_message_id` has expired; replayed by `response::diagnostics::tests`) |
+| `fields/diagnostics_{previous_message_not_found,unavailable}.response.json` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (the two reasons without a token count: a made-up previous id, and an added `output_config.format`) |
+| `fields/diagnostics_system_changed.sse.stream.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (streaming twin: `diagnostics` arrives in `message_start`) |
+| `fields/speed_fast.response.json` | live (Opus 5.5, no beta header, `curl`, 2026-12-23) | captured (`usage.speed: "fast"`; every response now reports `usage.speed`; request in `requests/speed_fast.json`) |
+| `fields/container_skills.response.json` | live (`code_execution`, Haiku 4.5, `curl`, 2026-12-23) | captured (object `container` request loading the `xlsx` skill: the response's `container.skills` resolves the version; request in `requests/container_skills.json`; replayed by `response::message::tests::captured_container_skills`) |
+| `fields/container_skills.sse.stream.jsonl` | live (`code_execution`, Haiku 4.5, `curl`, 2026-12-23) | captured (streaming twin, reusing that container by id and skills: `container` arrives in `message_delta`) |
+| `fields/eager_tool.sse.stream.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (`eager_input_streaming: true` on the tool; `input_json_delta`s arrive mid-argument) |
+| `fields/eager_tool_clip.sse.stream.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23) | captured (the same call under `max_tokens: 45`: unlike a buffered call's, the input stops **inside a string**; request in `requests/eager_tool_clip.json`; replayed by `stream::tests::eager_tool_input_assembles`) |
 | `server_tools/text_editor_code_execution_create_result.json` | live (`code_execution`, Haiku 4.5) | captured (`create` → `is_file_update`) |
 | `server_tools/text_editor_code_execution_view_result.json` | live (`code_execution`, Haiku 4.5) | captured (snake_case `num_lines`/`start_line`/`total_lines`, **not** the docs' camelCase) |
 | `server_tools/text_editor_code_execution_str_replace_result.json` | live (`code_execution`, Haiku 4.5) | captured (snake_case `old_start`… diff hunk, **not** the docs' camelCase) |
@@ -149,6 +232,25 @@ the win; fix the types, then commit the real bytes.
 | `server_tools/pause_turn_resume.sse.stream.jsonl` | live (`web_fetch`, Haiku 4.5, `capture.sh`, 2026-06-10) | captured (the continuation: echo the assembled paused turn back, same tools, no new user message. `message_start` is **empty** — a fresh adjacent assistant turn, unlike the pre-populated PTC resume — it delivers the in-flight 11th result, runs the 12th fetch, ends `end_turn`) |
 | `incremental/tool_items.sse.stream.jsonl` | live (Haiku 4.5, `capture.sh`, 2026-06-10) | captured (a tool call whose input is a **list of objects**, arriving as 21 `input_json_delta` frames split mid-token — the #58 incremental-parsing substrate; request in `requests/incremental_tool.json`) |
 | `incremental/structured_items.sse.stream.jsonl` | live (Haiku 4.5, `capture.sh`, 2026-06-10) | captured (a structured-output (`output_config`) generation of the **same list-of-items schema**, arriving as JSON in plain `text_delta`s — #58's other flavor of incremental JSON; request in `requests/incremental_structured.json`) |
+| `context/clear_tools.response.json` | live (Haiku 4.5, `context-management-2025-06-27`, `curl`, 2026-12-23) | captured (`clear_tool_uses_20250919` with every option: `context_management.applied_edits`; `usage.speed`; request in `requests/clear_tools.json`) |
+| `context/clear_tools.sse.stream.jsonl` | live (its streaming twin; raw SSE wrapped line by line, as `capture.sh` does) | captured (`context_management` is `null` in `message_start` and arrives in `message_delta`, beside `delta` and `usage`) |
+| `context/clear_thinking.response.json`, `.sse.stream.jsonl` | live (Haiku 4.5, 2026-12-23) | captured (`clear_thinking_20251015` applied, `clear_tool_uses_20250919` beside it not; the thinking blocks in `requests/clear_thinking.json` are the API's own) |
+| `context/compact_on_demand.response.json` | live (Haiku 5.5, `compact-2026-09-04`, `curl`, 2026-12-23) | captured (a lone signed `compaction` block with `encrypted_content: null`, `stop_reason: compaction`, `usage.iterations`, no `context_management` key; request in `requests/compact_on_demand.json`) |
+| `context/compact_on_demand.sse.stream.jsonl` | live (its streaming twin) | captured (the block arrives whole in `content_block_start`, no deltas) |
+| `context/compact_replay.response.json` | live (Haiku 5.5, 2026-12-23) | captured (the reply to a conversation opening with that block; `usage.iterations` holds one `message`; request in `requests/compact_replay.json`) |
+| `context/compact_tool_changes.response.json` | live (Haiku 5.5, plus `inline-tools-2026-09-15`, 2026-12-23) | captured (the block's `tool_changes`; the request declared a `get_weather` tool and removed it in a `system` message with a `tool_removal` block, which the crate doesn't model yet, so it isn't kept under `requests/`) |
+| `context/compact_clipped.response.json` | live (Haiku 5.5, `max_tokens: 10`, 2026-12-23) | captured (no summary: empty `content`, `stop_reason: max_tokens`, still billed in `usage.iterations`; request in `requests/compact_clipped.json`) |
+| `context/compact_threshold.response.json`, `.sse.stream.jsonl` | live (Haiku 5.5, `compact-2026-01-12`, 2026-12-23) | captured (an unsigned block, then the reply. Streamed: a start with `content: null`, then one `compaction_delta`; `message_start` reports the input *before* compaction, `message_delta` after). `requests/compact_threshold.json` holds one row of the log; the capture's had `Row 0` to `Row 6199`, space-separated, to pass the 50,000-token minimum |
+| `context/compact_threshold_pause.response.json`, `.sse.stream.jsonl` | live (as above, with `pause_after_compaction` and `instructions`) | captured (the block alone, `stop_reason: compaction`; top-level usage 0, also in the stream's `message_delta`; `requests/compact_threshold_pause.json` is shortened the same way) |
+| `context/compaction.json`, `compaction_unsigned.json`, `compaction_tool_changes.json` | the blocks of `compact_on_demand`, `compact_threshold_pause` and `compact_tool_changes`, byte for byte | captured (gated by wire coverage) |
+
+| `resumption/clip_text.response.json`, `.sse.stream.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23, beta `resumption-2026-10-08`) | captured (`max_tokens` inside a text block: `content` is empty and the text is in `incomplete_content`; streamed, `incomplete_content` stays `[]` and the block closes with `incomplete: true`, every delta has `replayed`, and `stop_details` has a `type`; request in `requests/resumption_clip_text.json`) |
+| `resumption/clip_tool.response.json`, `.sse.stream.jsonl` | live (Haiku 5.5, `curl`, 2026-12-23, same beta) | captured (`max_tokens` inside a forced call: `incomplete_tool_use` with `tool_use_id` and `partial_json`, and **unlike without the beta the streamed block closes**; request in `requests/resumption_clip_tool.json`) |
+| `resumption/pause_turn.response.json`, `.sse.stream.jsonl` | live (Haiku 4.5, `curl`, 2026-12-23, same beta) | captured, but for **the resumption token** (it was 2 kB) and what httpbin echoed, see above (`stop_details.resumption` of type `available`; request in `requests/resumption_pause_turn.json`) |
+| `resumption/resumed.response.json` | live (Haiku 4.5, `curl`, 2026-12-23, same beta) | captured (the continuation of `pause_turn.response.json`, by its blocks in an assistant turn and its real token: `stop_details` is `{"type":"end_turn"}`) |
+| `fallback/unused.response.json`, `.sse.stream.jsonl` | live (Sonnet 5.5, `curl`, 2026-12-23, beta `server-side-fallback-2026-07-01`) | captured (`fallbacks` set, the requested model answered: `usage.iterations` has one `message` step whose `model` is `null`; requests in `requests/fallback_default.json` and `requests/fallback_list.json`) |
+| `fallback/answered.docs.json` | docs ("Server-side fallback responses", 2026-12-23) | **not a capture**: we don't provoke refusals to get one. The `fallback` block itself was accepted live in a request |
+| `errors/not_found.error.json`, `media_processing_failed.error.json`, `resumption_token_invalid.error.json` | live (`curl`, 2026-12-23) | captured (whole error bodies: `request_id` beside `error`, `details.error_code` in it, and for `media_processing_failed` the `paths` at fault) |
 
 "pending live capture" fixtures are our best current guess from the docs and
 round-trip cleanly against today's types; they should be replaced with real

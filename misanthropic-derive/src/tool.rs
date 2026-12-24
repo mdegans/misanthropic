@@ -109,6 +109,12 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
         let defer = m
             .defer_loading
             .map(|v| quote! { const DEFER_LOADING: bool = #v; });
+        let eager = m.eager_input_streaming.map(|v| {
+            quote! {
+                const EAGER_INPUT_STREAMING: ::core::option::Option<bool> =
+                    ::core::option::Option::Some(#v);
+            }
+        });
         // Method-level `strict` overrides the tool-level default.
         let strict = m
             .strict
@@ -139,6 +145,7 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
                 const NAME: &'static str = #name;
                 const DESCRIPTION: &'static str = #desc;
                 #defer
+                #eager
                 #strict
                 #allowed
             }
@@ -338,13 +345,14 @@ fn snake_case(ident: &str) -> String {
 }
 
 /// One `#[method]` fn: its name, doc, `Args` type, and optional
-/// `defer_loading` / `strict` / `allowed_callers` overrides (from
-/// `#[method(…)]`).
+/// `defer_loading` / `eager_input_streaming` / `strict` / `allowed_callers`
+/// overrides (from `#[method(…)]`).
 struct MethodInfo {
     ident: Ident,
     doc: String,
     args_ty: Type,
     defer_loading: Option<bool>,
+    eager_input_streaming: Option<bool>,
     strict: Option<bool>,
     allowed_callers: Vec<Ident>,
 }
@@ -353,6 +361,7 @@ impl MethodInfo {
     fn parse(f: &ImplItemFn) -> syn::Result<Self> {
         let MethodArgs {
             defer_loading,
+            eager_input_streaming,
             strict,
             allowed_callers,
         } = parse_method_args(&f.attrs)?;
@@ -361,6 +370,7 @@ impl MethodInfo {
             doc: doc_string(&f.attrs),
             args_ty: method_arg_type(&f.sig)?,
             defer_loading,
+            eager_input_streaming,
             strict,
             allowed_callers,
         })
@@ -371,13 +381,14 @@ impl MethodInfo {
 #[derive(Default)]
 struct MethodArgs {
     defer_loading: Option<bool>,
+    eager_input_streaming: Option<bool>,
     strict: Option<bool>,
     allowed_callers: Vec<Ident>,
 }
 
-/// Parse the `#[method(…)]` attribute's keys: `defer_loading` and `strict`
-/// (bare or `= true|false`) and `allowed_callers(…)`. A bare `#[method]` has
-/// no keys.
+/// Parse the `#[method(…)]` attribute's keys: `defer_loading`,
+/// `eager_input_streaming` and `strict` (bare or `= true|false`) and
+/// `allowed_callers(…)`. A bare `#[method]` has no keys.
 fn parse_method_args(attrs: &[Attribute]) -> syn::Result<MethodArgs> {
     let mut args = MethodArgs::default();
     for attr in attrs.iter().filter(|a| a.path().is_ident("method")) {
@@ -389,6 +400,9 @@ fn parse_method_args(attrs: &[Attribute]) -> syn::Result<MethodArgs> {
             if meta.path.is_ident("defer_loading") {
                 args.defer_loading = Some(parse_bool_flag(&meta)?);
                 Ok(())
+            } else if meta.path.is_ident("eager_input_streaming") {
+                args.eager_input_streaming = Some(parse_bool_flag(&meta)?);
+                Ok(())
             } else if meta.path.is_ident("strict") {
                 args.strict = Some(parse_bool_flag(&meta)?);
                 Ok(())
@@ -398,7 +412,7 @@ fn parse_method_args(attrs: &[Attribute]) -> syn::Result<MethodArgs> {
             } else {
                 Err(meta.error(
                     "unknown `method` key; expected `defer_loading`, \
-                     `strict`, or `allowed_callers`",
+                     `eager_input_streaming`, `strict`, or `allowed_callers`",
                 ))
             }
         })?;

@@ -52,6 +52,8 @@ reqwest = { version = "0.12", features = [
     "json",
     "stream",
     "http2",
+    # Files API uploads. Brings in `mime_guess` (reqwest's own dependency).
+    "multipart",
 ], default-features = false }
 # Because of a strange issue wiht reqwest::Url missing Deserialize
 url = { version = "2", features = ["serde"] }
@@ -477,6 +479,11 @@ required-features = ["client"]
 doc-scrape-examples = true
 
 [[example]]
+name = "message_threads"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
 name = "triage_stream"
 required-features = ["client"]
 doc-scrape-examples = true
@@ -542,12 +549,22 @@ required-features = ["client", "bash-container", "derive", "chat"]
 doc-scrape-examples = true
 
 [[example]]
+name = "files"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
 name = "batch_haiku"
 required-features = ["batch"]
 doc-scrape-examples = true
 
 [[example]]
 name = "prompt_caching"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "compaction"
 required-features = ["client"]
 doc-scrape-examples = true
 

@@ -1,0 +1,7 @@
+{"Ok":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011CiK5tedfVDhrDZRTjPswh","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":79703,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":4,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null,"context_management":null}         }}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null,"encrypted_content":null}           }}
+{"Ok":{"type": "ping"}}
+{"Ok":{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"The log shows the lamp is off in every row, from Row 0 through Row 6199.","encrypted_content":null}   }}
+{"Ok":{"type":"content_block_stop","index":0              }}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"compaction","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":0,"output_tokens":0,"iterations":[{"input_tokens":79703,"output_tokens":67,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"compaction"}]},"context_management":{"applied_edits":[]}              }}
+{"Ok":{"type":"message_stop"              }}

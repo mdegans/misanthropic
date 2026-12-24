@@ -28,8 +28,11 @@ use crate::{
     Id, Prompt, Quirks, Transport,
     mock::{self, MockTransport, Reply},
     model::Model,
-    prompt::message::{
-        AssistantMessage, Block, Content, Message, Role, SystemMessage,
+    prompt::{
+        Compaction, ResumptionToken, Skill,
+        message::{
+            AssistantMessage, Block, Content, Message, Role, SystemMessage,
+        },
     },
     response::{self, StopReason, TokenCounts},
     stream::tests::{assembled, assembled_sse},
@@ -185,6 +188,56 @@ fn ptc_done() -> Reply {
     mock::message(assembled(include_str!(
         "../../test/data/server_tools/code_execution_result.sse.stream.jsonl"
     )))
+}
+
+/// A live `pause_turn` of a resumable prompt, with its token.
+fn resumable_pause() -> Reply {
+    captured(include_str!(
+        "../../test/data/resumption/pause_turn.response.json"
+    ))
+}
+
+/// The live rest of [`resumable_pause`]'s turn.
+fn resumable_rest() -> Reply {
+    captured(include_str!(
+        "../../test/data/resumption/resumed.response.json"
+    ))
+}
+
+/// `reply`, paused with [`resumable_pause`]'s token, in this container.
+fn with_token(reply: Reply, reason: StopReason) -> Reply {
+    let mut message = reply.stop_reason(reason).build();
+    message.stop_details = resumable_pause().build().stop_details;
+    message.container = Some(Box::new(response::Container::new(
+        "container_1",
+        "2026-12-23T00:00:00Z",
+    )));
+    mock::message(message)
+}
+
+/// The token the `n`th request carried.
+fn token(run: &Run, n: usize) -> Option<ResumptionToken> {
+    run.log.sent[n].resumption.as_ref()?.token().cloned()
+}
+
+/// A live (Haiku 5.5) pause after a threshold compaction.
+fn compaction_pause() -> Reply {
+    captured(include_str!(
+        "../../test/data/context/compact_threshold_pause.response.json"
+    ))
+}
+
+/// [`compaction_pause`], had the API written no summary, as documented.
+fn failed_compaction(reason: StopReason) -> Reply {
+    let block = serde_json::from_str::<Block>(
+        r#"{"type":"compaction","content":null,"encrypted_content":null}"#,
+    );
+    let turn = AssistantMessage::from(Content(vec![block.unwrap()]));
+    mock::message(
+        response::Message::builder(Model::default(), turn)
+            .stop_reason(reason)
+            .build(),
+    )
 }
 
 /// The ids of the client calls in the final prompt's `n`th turn, and of the
@@ -454,6 +507,9 @@ impl Hook {
 enum Kind {
     Clipped,
     Discarded,
+    Unknown,
+    Compaction,
+    NoToken,
     Unusable,
     Transport,
     Beat,
@@ -467,6 +523,9 @@ impl Kind {
         match stop {
             Stop::Clipped(_) => Kind::Clipped,
             Stop::SchemaEnforcementFailed(_) => Kind::Discarded,
+            Stop::UnknownStopReason(_) => Kind::Unknown,
+            Stop::Compaction(_) => Kind::Compaction,
+            Stop::NoResumptionToken(_) => Kind::NoToken,
             Stop::Unusable(_) => Kind::Unusable,
             Stop::Transport(_) => Kind::Transport,
             Stop::Beat(_) => Kind::Beat,
@@ -498,9 +557,10 @@ impl Leeway {
             self.requests
         );
         for (n, reply) in run.log.received.iter().enumerate() {
-            let stop = reply.stop_reason;
+            let stop = &reply.stop_reason;
             assert!(
-                stop.is_some_and(|stop| self.stop_reasons.contains(&stop)),
+                stop.as_ref()
+                    .is_some_and(|stop| self.stop_reasons.contains(stop)),
                 "response {n} stopped {stop:?}, leeway {:?}",
                 self.stop_reasons
             );
@@ -674,7 +734,7 @@ impl Row {
 struct Run {
     prompt: Prompt,
     /// The system notes handed back still buffered.
-    pending: Option<SystemMessage>,
+    pending: Vec<SystemMessage>,
     log: Log,
     calls: Vec<Use>,
     tally: Tally,
@@ -773,7 +833,7 @@ where
         checks::assert_in_flight_paused(&error.prompt, received);
         stops.push(Kind::of(&error.kind));
         if let Stop::Clipped(turn) | Stop::Unusable(turn) = &error.kind {
-            stop_reasons.push(turn.stop_reason);
+            stop_reasons.push(turn.stop_reason.clone());
         }
         if !row.resume || stops.len() > 2 {
             break (error.prompt, error.pending, error.state);
@@ -1051,6 +1111,22 @@ fn rows() -> Vec<Row> {
             .stops([Kind::Discarded])
             .requests(1)
             .roles("U"),
+        // A stop reason newer than this crate: nothing says the turn is
+        // whole, so none of it is kept.
+        row("unknown_stop_reason_drops_the_turn")
+            .reply(calls(&["r"]).stop_reason(StopReason::Other("new".into())))
+            .stops([Kind::Unknown])
+            .requests(1)
+            .roles("U"),
+        row("unknown_stop_reason_drops_the_paused_turn_too")
+            .reply(paused())
+            .reply(
+                mock::text("so far")
+                    .stop_reason(StopReason::Other("new".into())),
+            )
+            .stops([Kind::Unknown])
+            .requests(2)
+            .roles("U"),
         // The context window clips like `max_tokens`: nothing is seated.
         row("context_window_clips_the_turn")
             .reply(cut_short(StopReason::ModelContextWindowExceeded))
@@ -1166,8 +1242,8 @@ fn rows() -> Vec<Row> {
             .requests(1)
             .roles("U")
             .extra(|run| {
-                let stop = run.log.received[0].stop_reason;
-                assert_eq!(stop, Some(StopReason::MaxTokens));
+                let stop = &run.log.received[0].stop_reason;
+                assert_eq!(*stop, Some(StopReason::MaxTokens));
             }),
         row("clip_captured")
             .reply(clipped_live())
@@ -1581,6 +1657,141 @@ fn rows() -> Vec<Row> {
             .roles("UA")
             .extra(|run| assert_settled(run.turn(1))),
         // A resumed paused turn is still dropped whole.
+        // Resumable turns: the next request carries the token, and it goes
+        // with the turn it was for.
+        row("resumable_pause")
+            .tool_free()
+            .prompt(Prompt::resumable)
+            .beats(["go", "on"])
+            .reply(resumable_pause())
+            .reply(resumable_rest())
+            .reply(mock::text("ok"))
+            .requests(3)
+            .roles("UAUA")
+            .extra(|run| {
+                assert_settled(run.turn(1));
+                let tokens = [0, 1, 2].map(|n| token(run, n));
+                assert_eq!(tokens, [None, Some("TOKEN".into()), None]);
+                assert!(run.log.sent.iter().all(|p| p.is_resumable()));
+                assert_eq!(run.sent_roles(1), "UA");
+            }),
+        row("resumable_pause_survives_a_transport_error")
+            .prompt(Prompt::resumable)
+            .reply(resumable_pause())
+            .status(529)
+            .reply(resumable_rest())
+            .resume()
+            .stops([Kind::Transport])
+            .requests(3)
+            .roles("UA")
+            .extra(|run| assert_eq!(token(run, 2), token(run, 1))),
+        // Its container goes along, and the skills asked for stay.
+        row("resumable_pause_keeps_its_container")
+            .prompt(|p| p.container(Skill::anthropic("xlsx")).resumable())
+            .reply(with_token(paused_on_result(), StopReason::PauseTurn))
+            .reply(mock::text("done"))
+            .requests(2)
+            .roles("UA")
+            .extra(|run| {
+                let container = run.log.sent[1].container.as_ref().unwrap();
+                assert_eq!(container.id.as_deref(), Some("container_1"));
+                assert_eq!(container.skills, [Skill::anthropic("xlsx")]);
+            }),
+        // Calls made before the turn is over are answered with the rest.
+        row("resumable_pause_carrying_a_call")
+            .prompt(Prompt::resumable)
+            .reply(with_token(calls(&["a"]), StopReason::PauseTurn))
+            .reply(calls(&["b"]))
+            .reply(mock::text("done"))
+            .requests(3)
+            .roles("UAUA")
+            .dispatched(["a", "b"])
+            .last("done")
+            .extra(|run| {
+                assert_eq!(token(run, 2), None);
+                let ids = ["a", "b"].map(String::from).to_vec();
+                assert_eq!(answered(run, 1), (ids.clone(), ids));
+            }),
+        row("resumable_pause_with_an_unanswered_call")
+            .prompt(Prompt::resumable)
+            .reply(with_token(calls(&["a"]), StopReason::PauseTurn))
+            .reply(mock::text("done"))
+            .stops([Kind::Unusable])
+            .requests(2)
+            .roles("U")
+            .extra(|run| assert_eq!(token(run, 1), Some("TOKEN".into()))),
+        row("resumable_pause_out_of_budget")
+            .prompt(Prompt::resumable)
+            .budget(0, HandBack)
+            .beats(["go", "on"])
+            .reply(resumable_pause())
+            .reply(mock::text("ok"))
+            .requests(2)
+            .roles("UA")
+            .extra(|run| assert_eq!(token(run, 1), None)),
+        // Resent without a token, it would be a 400.
+        row("resumable_pause_without_a_token")
+            .prompt(Prompt::resumable)
+            .reply(paused())
+            .stops([Kind::NoToken])
+            .requests(1)
+            .roles("U"),
+        // Compaction at a threshold (`Compact::pause`): the summary is seated
+        // and the model answers from it.
+        row("compaction_pause")
+            .reply(compaction_pause())
+            .reply(mock::text("answer"))
+            .requests(2)
+            .roles("UA")
+            .extra(|run| {
+                let turn = &run.turn(1).content;
+                assert!(turn[0].is_compaction() && turn[1].is_text());
+            }),
+        row("transport_error_after_a_compaction_pause")
+            .reply(compaction_pause())
+            .status(529)
+            .reply(mock::text("answer"))
+            .resume()
+            .stops([Kind::Transport])
+            .requests(3)
+            .roles("UA"),
+        row("budget_exhausted_on_a_compaction_pause")
+            .budget(0, HandBack)
+            .beats(["go", "on"])
+            .reply(compaction_pause())
+            .reply(mock::text("answer"))
+            .requests(2)
+            .roles("UAUA"),
+        row("compaction_pause_then_a_discard")
+            .reply(compaction_pause())
+            .reply(
+                mock::text("{")
+                    .stop_reason(StopReason::SchemaEnforcementFailed),
+            )
+            .stops([Kind::Discarded])
+            .requests(2)
+            .roles("UA"),
+        // The summary a prompt asks for is the whole answer: asked for once,
+        // paid for once, and handed back.
+        row("compaction_on_demand")
+            .prompt(|p| p.compaction(Compaction::summarize()))
+            .reply(captured(include_str!(
+                "../../test/data/context/compact_on_demand.response.json"
+            )))
+            .stops([Kind::Compaction])
+            .requests(1)
+            .roles("U"),
+        // A pause that compacted nothing would only pause again.
+        row("compaction_pause_without_a_summary")
+            .reply(failed_compaction(StopReason::Compaction))
+            .stops([Kind::Compaction])
+            .requests(1)
+            .roles("U"),
+        row("compaction_refused")
+            .reply(failed_compaction(StopReason::Refusal))
+            .stops([Kind::Compaction])
+            .requests(1)
+            .roles("U"),
         row("refusal_after_a_resumed_pause")
             .resume()
             .reply(paused())
@@ -1611,7 +1822,9 @@ fn text(turn: &Message) -> String {
 
 /// The handed-back pending notes' text.
 fn pending(run: &Run) -> String {
-    let pending = run.pending.as_ref().expect("a pending note");
+    let [pending] = &run.pending[..] else {
+        panic!("one pending note: {:?}", run.pending);
+    };
     pending.content.to_string()
 }
 

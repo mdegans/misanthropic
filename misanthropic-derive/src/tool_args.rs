@@ -12,7 +12,8 @@ use crate::util::{doc_string, parse_allowed_callers, parse_bool_flag};
 /// are overridable via `#[tool(name = "…", description = "…")]`. A bare
 /// `#[tool(defer_loading)]` (or `defer_loading = true`) sets
 /// [`ToolArgs::DEFER_LOADING`]; a bare `#[tool(strict)]` (or `strict = true`)
-/// sets [`ToolArgs::STRICT`].
+/// sets [`ToolArgs::STRICT`]; a bare `#[tool(eager_input_streaming)]` sets
+/// [`ToolArgs::EAGER_INPUT_STREAMING`].
 pub fn derive(input: TokenStream) -> syn::Result<TokenStream> {
     let input: DeriveInput = syn::parse2(input)?;
     let ident = &input.ident;
@@ -20,6 +21,7 @@ pub fn derive(input: TokenStream) -> syn::Result<TokenStream> {
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
     let mut defer_loading: Option<bool> = None;
+    let mut eager_input_streaming: Option<bool> = None;
     let mut strict: Option<bool> = None;
     let mut allowed_callers: Vec<Ident> = Vec::new();
     for attr in &input.attrs {
@@ -35,6 +37,9 @@ pub fn derive(input: TokenStream) -> syn::Result<TokenStream> {
                 } else if meta.path.is_ident("defer_loading") {
                     defer_loading = Some(parse_bool_flag(&meta)?);
                     Ok(())
+                } else if meta.path.is_ident("eager_input_streaming") {
+                    eager_input_streaming = Some(parse_bool_flag(&meta)?);
+                    Ok(())
                 } else if meta.path.is_ident("strict") {
                     strict = Some(parse_bool_flag(&meta)?);
                     Ok(())
@@ -44,7 +49,8 @@ pub fn derive(input: TokenStream) -> syn::Result<TokenStream> {
                 } else {
                     Err(meta.error(
                         "unknown `tool` key; expected `name`, `description`, \
-                         `defer_loading`, `strict`, or `allowed_callers`",
+                         `defer_loading`, `eager_input_streaming`, `strict`, \
+                         or `allowed_callers`",
                     ))
                 }
             })?;
@@ -56,6 +62,12 @@ pub fn derive(input: TokenStream) -> syn::Result<TokenStream> {
     // Only emit the consts when set, so the trait defaults stand.
     let defer =
         defer_loading.map(|v| quote! { const DEFER_LOADING: bool = #v; });
+    let eager = eager_input_streaming.map(|v| {
+        quote! {
+            const EAGER_INPUT_STREAMING: ::core::option::Option<bool> =
+                ::core::option::Option::Some(#v);
+        }
+    });
     let strict = strict.map(|v| quote! { const STRICT: bool = #v; });
     let allowed = (!allowed_callers.is_empty()).then(|| {
         quote! {
@@ -87,6 +99,7 @@ pub fn derive(input: TokenStream) -> syn::Result<TokenStream> {
             const NAME: &'static str = #name;
             const DESCRIPTION: &'static str = #description;
             #defer
+            #eager
             #strict
             #allowed
         }

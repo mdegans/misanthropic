@@ -37,14 +37,37 @@ const DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test/data");
 const INCREMENTAL_DIR: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/incremental");
 
+/// Captures for single request fields and what they change in the response:
+/// `diagnostics`, `speed`, `container`, `eager_input_streaming`.
+const FIELDS_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/fields");
+
+/// Resumable Messages (`incomplete`, `replayed`, `stop_details`).
+const RESUMPTION_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/resumption");
+
+/// Server-side fallback (`usage.iterations`).
+const FALLBACK_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/fallback");
+
+/// Thinking displays and binding controls.
+const CONTROLS_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/controls");
+
+/// Context editing and compaction: whole responses (`*.response.json`),
+/// streams, and the [`Block::Compaction`]s as block fixtures.
+const CONTEXT_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/context");
+
 /// Whether a [`Block`] variant is a wire-sourced server-tool / caller-bearing
-/// block that must have a captured fixture under `test/data/server_tools/`.
+/// block (or a compaction) that must have a captured fixture under
+/// `test/data/server_tools/` (or `test/data/context/`).
 ///
 /// Exhaustive on purpose: adding a `Block` variant fails to compile until it's
 /// classified — the compile-time half of the forcing function. Blocks we *send*
-/// (`Text`/`Image`/`Document`/`ToolResult`) and model thinking output
-/// (`Thought`/`RedactedThought`, covered by the top-level stream fixtures) are
-/// not server-tool wire shapes.
+/// (`Text`/`Image`/`Document`/`SearchResult`/`ContainerUpload`/`ToolResult`)
+/// and model thinking output (`Thought`/`RedactedThought`, covered by the
+/// top-level stream fixtures) are not server-tool wire shapes.
 fn needs_fixture(kind: BlockKind) -> bool {
     match kind {
         BlockKind::ServerToolUse
@@ -55,13 +78,20 @@ fn needs_fixture(kind: BlockKind) -> bool {
         | BlockKind::ToolReference
         | BlockKind::CodeExecutionToolResult
         | BlockKind::BashCodeExecutionToolResult
-        | BlockKind::TextEditorCodeExecutionToolResult => true,
+        | BlockKind::TextEditorCodeExecutionToolResult
+        | BlockKind::Compaction => true,
         BlockKind::Text
         | BlockKind::Thought
         | BlockKind::RedactedThought
         | BlockKind::Image
         | BlockKind::Document
-        | BlockKind::ToolResult => false,
+        | BlockKind::SearchResult
+        | BlockKind::ContainerUpload
+        | BlockKind::ToolResult
+        // Only a refusal makes one, and we don't provoke those: its shape is
+        // the docs' (`fallback/answered.docs.json`), accepted live in a
+        // request (2026-12-23).
+        | BlockKind::Fallback => false,
     }
 }
 
@@ -82,21 +112,32 @@ fn caller_needs_fixture(kind: KnownCallerKind) -> bool {
 /// `(file_name, contents)` for every non-streaming block fixture (`*.json`,
 /// excluding the streaming `*.sse.stream.jsonl`), sorted for stable reports.
 fn block_fixtures() -> Vec<(String, String)> {
-    read_fixtures(DIR, |name| {
+    let mut out = read_fixtures(DIR, |name| {
         name.ends_with(".json") && !name.ends_with(".sse.stream.jsonl")
-    })
+    });
+    out.extend(read_fixtures(CONTEXT_DIR, |name| {
+        name.ends_with(".json") && !name.ends_with(".response.json")
+    }));
+    out
 }
 
 /// `(file_name, contents)` for every streaming fixture (`*.sse.stream.jsonl`),
-/// from `server_tools/`, `incremental/`, and the data root (legacy captures).
+/// from every directory of them and the data root (legacy captures).
 fn stream_fixtures() -> Vec<(String, String)> {
     let mut out = read_fixtures(DIR, |n| n.ends_with(".sse.stream.jsonl"));
     out.extend(read_fixtures(DATA_DIR, |n| {
         n.ends_with(".sse.stream.jsonl")
     }));
-    out.extend(read_fixtures(INCREMENTAL_DIR, |n| {
-        n.ends_with(".sse.stream.jsonl")
-    }));
+    for dir in [
+        INCREMENTAL_DIR,
+        FIELDS_DIR,
+        RESUMPTION_DIR,
+        FALLBACK_DIR,
+        CONTEXT_DIR,
+        CONTROLS_DIR,
+    ] {
+        out.extend(read_fixtures(dir, |n| n.ends_with(".sse.stream.jsonl")));
+    }
     out.sort();
     out
 }
@@ -133,6 +174,12 @@ fn block_fixtures_round_trip_and_are_wire() {
                     problems.push(format!(
                         "  {name}: round-trips as Block::{kind:?}, not a \
                          wire-sourced server-tool block — misfiled?"
+                    ));
+                }
+                if !block.is_modeled() {
+                    problems.push(format!(
+                        "  {name}: its content is an `Other`, which round-trips \
+                         anything — model the shape"
                     ));
                 }
             }
@@ -259,7 +306,10 @@ fn streaming_block_coverage() {
         .filter_map(|event| match event {
             crate::stream::Event::ContentBlockStart {
                 content_block, ..
-            } => Some(BlockKind::from(&content_block)),
+            } => {
+                assert!(content_block.is_modeled(), "{content_block:?}");
+                Some(BlockKind::from(&content_block))
+            }
             _ => None,
         })
         .collect();

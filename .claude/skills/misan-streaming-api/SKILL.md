@@ -231,9 +231,9 @@ match event {
     Event::Ping => {}                                  // periodic keep-alive
     Event::MessageStart { message } => {}              // response::Message, empty content
     Event::ContentBlockStart { index, content_block } => {}
-    Event::ContentBlockDelta { index, delta } => {}    // delta: stream::Delta
-    Event::ContentBlockStop { index } => {}
-    Event::MessageDelta { delta, usage } => {}         // usage: Option<Usage>
+    Event::ContentBlockDelta { index, delta, .. } => {}    // delta: stream::Delta
+    Event::ContentBlockStop { index, .. } => {}
+    Event::MessageDelta { delta, usage, .. } => {}         // usage: Option<Usage>
     Event::MessageStop => {}
     // Synthetic — assembled by FilterExt, never sent by the API:
     Event::Message { message } => {}                   // via with_message()
@@ -263,6 +263,7 @@ match delta {
     Delta::RedactedThought { signature } => {}
     Delta::Signature { signature } => {}          // signature of a complete thought
     Delta::CitationsDelta { citation } => {}      // when document citations are enabled
+    Delta::Compaction { content, .. } => {}       // a whole summary (threshold compaction)
     _ => {}                                       // #[non_exhaustive]
 }
 # }

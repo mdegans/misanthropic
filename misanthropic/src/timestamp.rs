@@ -81,7 +81,6 @@ where
 
 /// `#[serde(with = "crate::timestamp::option")]`: an optional
 /// [`SystemTime`] as an RFC 3339 string or `null`.
-#[cfg(feature = "batch")]
 pub(crate) mod option {
     use std::time::SystemTime;
 

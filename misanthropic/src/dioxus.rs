@@ -347,10 +347,20 @@ impl IntoElement for &Block {
                     })
                 }
             },
+            // Never shown: a summary can repeat what the system prompt says to
+            // keep from the user.
+            Block::Compaction { .. } => rsx!(),
             Block::Image {
-                image,
-                cache_control,
-            } => match &opts.image {
+                image: image @ message::Image::File { .. },
+                ..
+            } if matches!(opts.image, opts::Image::Show { .. }) => {
+                // A Files API reference: there is no data or URL to show.
+                rsx!(div {
+                    class: "image",
+                    {image.to_string()}
+                })
+            }
+            Block::Image { image, .. } => match &opts.image {
                 opts::Image::Hidden => rsx!(),
                 opts::Image::Placeholder { class } => {
                     rsx!(div {
@@ -369,6 +379,8 @@ impl IntoElement for &Block {
                                     )
                                 }
                                 message::Image::Url { url } => url.to_string(),
+                                // Shown as text, above.
+                                message::Image::File { .. } => String::new(),
                             }
                         }
                     })
@@ -423,6 +435,18 @@ impl IntoElement for &Block {
                 rsx!(div {
                     class: "document",
                     {source.to_string()}
+                })
+            }
+            Block::SearchResult { result } => {
+                rsx!(div {
+                    class: "search-result",
+                    {result.to_string()}
+                })
+            }
+            Block::ContainerUpload { file_id, .. } => {
+                rsx!(div {
+                    class: "container-upload",
+                    {format!("[Container upload (file:{file_id})]")}
                 })
             }
             Block::WebSearchToolResult { content, .. } => {
@@ -519,9 +543,21 @@ impl IntoElement for &Block {
                 }
             }
             Block::CodeExecutionToolResult { content, .. } => {
-                // Failure is in-band: a non-zero exit code or an abort reason.
-                let is_error =
-                    content.return_code != 0 || content.abort_reason.is_some();
+                // Failure is in-band (a non-zero exit code or an abort reason)
+                // or a tool-level error.
+                let is_error = match content {
+                    message::CodeExecutionResultContent::Result {
+                        return_code,
+                        abort_reason,
+                        ..
+                    } => *return_code != 0 || abort_reason.is_some(),
+                    message::CodeExecutionResultContent::Encrypted {
+                        return_code,
+                        ..
+                    } => *return_code != 0,
+                    message::CodeExecutionResultContent::Error { .. } => true,
+                    message::CodeExecutionResultContent::Other(_) => false,
+                };
                 match &opts.tool_result {
                     opts::ToolResult::Hidden => rsx!(),
                     opts::ToolResult::Placeholder { error, ok } => {
@@ -558,6 +594,7 @@ impl IntoElement for &Block {
                     message::BashCodeExecutionResultContent::Error {
                         ..
                     } => true,
+                    message::BashCodeExecutionResultContent::Other(_) => false,
                 };
                 match &opts.tool_result {
                     opts::ToolResult::Hidden => rsx!(),
@@ -617,7 +654,7 @@ impl IntoElement for &Block {
                 }
             }
             // A `tool_reference` is tool-search plumbing, not user content.
-            Block::ToolReference { .. } => rsx!(),
+            Block::ToolReference { .. } | Block::Fallback { .. } => rsx!(),
         }
     }
 }
@@ -737,28 +774,15 @@ mod tests {
         prompt::Prompt {
             system: Some("Be brief.".into()),
             messages: vec![
-                Message {
-                    role: Role::User,
-                    content: "What's 1?".into(),
-                },
-                Message {
-                    role: Role::Assistant,
-                    content: blocks.clone().into(),
-                },
-                Message {
-                    role: Role::User,
-                    content: blocks.into(),
-                },
-                Message {
-                    role: Role::User,
-                    content: block(json!({ "type": "tool_result",
-                        "tool_use_id": "toolu_1", "content": "1" }))
-                    .into(),
-                },
-                Message {
-                    role: Role::System,
-                    content: "Wrap up.".into(),
-                },
+                Message::new(Role::User, "What's 1?"),
+                Message::new(Role::Assistant, blocks.clone()),
+                Message::new(Role::User, blocks),
+                Message::new(
+                    Role::User,
+                    block(json!({ "type": "tool_result",
+                        "tool_use_id": "toolu_1", "content": "1" })),
+                ),
+                Message::new(Role::System, "Wrap up."),
             ],
             ..Default::default()
         }
@@ -784,6 +808,7 @@ mod tests {
         assert!(html.contains("data:image/png;base64,AAAA"));
         assert!(html.contains("https://example.com/a.png"));
         assert!(html.contains("[Document (text/plain)]"));
+        assert!(!html.contains("recipe app"), "summary is hidden: {html}");
     }
 
     #[test]

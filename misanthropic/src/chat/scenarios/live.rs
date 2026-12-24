@@ -73,6 +73,7 @@ fn assert_anthropic_shaped(run: &Run) {
     for (n, reply) in run.log.received.iter().enumerate() {
         let stop = reply
             .stop_reason
+            .as_ref()
             .unwrap_or_else(|| panic!("response {n} has no stop_reason"));
         assert!(!reply.id.is_empty(), "response {n} has no id");
         let calls = reply.inner.content.tool_uses().count();
@@ -88,12 +89,12 @@ fn assert_anthropic_shaped(run: &Run) {
         }
         assert_eq!(
             reply.stop_sequence.is_some(),
-            stop == StopReason::StopSequence,
+            *stop == StopReason::StopSequence,
             "response {n}: stop_sequence {:?} with {stop:?}",
             reply.stop_sequence
         );
         assert!(
-            stop == StopReason::MaxTokens || !reply.inner.content.is_empty(),
+            *stop == StopReason::MaxTokens || !reply.inner.content.is_empty(),
             "response {n}: an empty {stop:?} turn"
         );
         let counts = reply.usage.counts;

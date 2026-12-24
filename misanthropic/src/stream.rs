@@ -8,7 +8,7 @@ use crate::{
         self,
         message::{Block, Content},
     },
-    response::{self, StopReason, Usage},
+    response::{self, IncompleteBlock, StopReason, Usage},
 };
 use futures::{StreamExt, pin_mut};
 use serde::{Deserialize, Serialize};
@@ -41,20 +41,33 @@ pub enum Event {
         /// Empty content block.
         content_block: Block,
     },
-    /// Content block delta.
+    /// Content block delta. See [`Event::content_block_delta`].
+    #[non_exhaustive]
     ContentBlockDelta {
         /// Index of the [`Content`] [`Block`] in [`prompt::message::Content`].
         index: usize,
         /// Delta to apply to the content block.
         delta: Delta,
+        /// Whether the paused response already returned this output, on a
+        /// [resumed](crate::Prompt::resume) turn: the incomplete block
+        /// arrives again from its start. Assemble it, but don't show it
+        /// twice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replayed: Option<bool>,
     },
-    /// Content block end.
+    /// Content block end. See [`Event::content_block_stop`].
+    #[non_exhaustive]
     ContentBlockStop {
         /// Index of the [`Content`] [`Block`] in [`prompt::message::Content`].
         index: usize,
+        /// Whether a [resumable](crate::Prompt::resumable) response stopped
+        /// inside the block, which then is not part of its content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incomplete: Option<bool>,
     },
     /// [`MessageDelta`]. Contains metadata, not [`Content`] [`Delta`]s. Apply
-    /// to the [`response::Message`].
+    /// to the [`response::Message`]. See [`Event::message_delta`].
+    #[non_exhaustive]
     MessageDelta {
         /// Delta to apply to the [`response::Message`].
         delta: MessageDelta,
@@ -62,6 +75,17 @@ pub enum Event {
         /// [`MessageStart`](Self::MessageStart)'s rather than adding to it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        /// What the request's context edits did — see
+        /// [`Message::context_management`](response::Message::context_management).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_management: Option<Box<response::ContextManagement>>,
+        /// Replaces [`MessageStart`](Self::MessageStart)'s
+        /// [`input_transformations`]; sent only when another model took over
+        /// mid-stream.
+        ///
+        /// [`input_transformations`]: response::Message::input_transformations
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_transformations: Option<Vec<response::InputTransformation>>,
     },
     /// Message end.
     MessageStop,
@@ -144,14 +168,24 @@ pub(crate) struct ErrorEvent {
     tag: ErrorTag,
     /// The API error.
     pub(crate) error: AnthropicError,
+    /// The request's id, which the wire puts beside the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<Cow<'static, str>>,
 }
 
 impl From<AnthropicError> for ErrorEvent {
-    fn from(error: AnthropicError) -> Self {
+    fn from(mut error: AnthropicError) -> Self {
         Self {
             tag: ErrorTag::Error,
+            request_id: error.info_mut().request_id.take(),
             error,
         }
+    }
+}
+
+impl From<ErrorEvent> for AnthropicError {
+    fn from(event: ErrorEvent) -> Self {
+        event.error.or_request_id(event.request_id)
     }
 }
 
@@ -242,9 +276,68 @@ pub enum Delta {
         /// The citation to append.
         citation: crate::prompt::Citation,
     },
+    /// The whole summary of a [`Compaction`] block written at a [`Compact`]
+    /// edit's threshold. There is one per block; a block from an on-demand
+    /// request arrives complete, with none.
+    ///
+    /// [`Compaction`]: crate::prompt::message::Block::Compaction
+    /// [`Compact`]: crate::prompt::Compact
+    #[serde(rename = "compaction_delta")]
+    #[non_exhaustive]
+    Compaction {
+        /// The summary; `None` when the API could not write one.
+        #[serde(default)]
+        content: Option<Cow<'static, str>>,
+        /// Opaque metadata, kept on the block to be sent back.
+        #[serde(default)]
+        encrypted_content: Option<Cow<'static, str>>,
+    },
 }
 
-impl Delta {}
+/// For providers (see [`response::Message::builder`]) and tests: the variants
+/// the API adds fields to.
+impl Event {
+    /// A [`ContentBlockDelta`](Self::ContentBlockDelta), not
+    /// [`replayed`](Self::ContentBlockDelta::replayed).
+    pub fn content_block_delta(index: usize, delta: Delta) -> Self {
+        Self::ContentBlockDelta {
+            index,
+            delta,
+            replayed: None,
+        }
+    }
+
+    /// The [`ContentBlockStop`](Self::ContentBlockStop) of a whole block.
+    pub fn content_block_stop(index: usize) -> Self {
+        Self::ContentBlockStop {
+            index,
+            incomplete: None,
+        }
+    }
+
+    /// A [`MessageDelta`](Self::MessageDelta) with the turn's usage so far.
+    pub fn message_delta(
+        delta: MessageDelta,
+        usage: impl Into<Option<Usage>>,
+    ) -> Self {
+        Self::MessageDelta {
+            delta,
+            usage: usage.into(),
+            context_management: None,
+            input_transformations: None,
+        }
+    }
+}
+
+impl Delta {
+    /// The whole summary of a [`Compaction`](Self::Compaction).
+    pub fn compaction(summary: impl Into<Cow<'static, str>>) -> Self {
+        Self::Compaction {
+            content: Some(summary.into()),
+            encrypted_content: None,
+        }
+    }
+}
 
 /// Error when applying a [`Delta`] to a [`Content`] [`Block`] and the types do
 /// not match. Also from [`Delta::merge`].
@@ -368,6 +461,7 @@ impl Delta {
                             "Delta::RedactedThought"
                         }
                         Delta::CitationsDelta { .. } => "Delta::CitationsDelta",
+                        Delta::Compaction { .. } => "Delta::Compaction",
                     },
                 });
             }
@@ -379,10 +473,16 @@ impl Delta {
 
 /// Metadata about a message in progress. This does not contain actual text
 /// deltas. That's the [`Delta`] in [`Event::ContentBlockDelta`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// ```rust
+/// # use misanthropic::{response::StopReason, stream::MessageDelta};
+/// let delta = MessageDelta::default().stop_reason(StopReason::EndTurn);
+/// ```
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "partial-eq"), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "MessageDelta"))]
+#[non_exhaustive]
 pub struct MessageDelta {
     /// Stop reason.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -406,6 +506,44 @@ pub struct MessageDelta {
     /// [programmatic tool call]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<Box<crate::response::Container>>,
+}
+
+impl MessageDelta {
+    /// Set the [`stop_reason`](Self::stop_reason).
+    pub fn stop_reason(
+        mut self,
+        stop_reason: impl Into<Option<StopReason>>,
+    ) -> Self {
+        self.stop_reason = stop_reason.into();
+        self
+    }
+
+    /// Set the [`stop_sequence`](Self::stop_sequence).
+    pub fn stop_sequence(
+        mut self,
+        stop_sequence: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.stop_sequence = Some(stop_sequence.into());
+        self
+    }
+
+    /// Set the [`stop_details`](Self::stop_details).
+    pub fn stop_details(
+        mut self,
+        stop_details: impl Into<Box<crate::response::StopDetails>>,
+    ) -> Self {
+        self.stop_details = Some(stop_details.into());
+        self
+    }
+
+    /// Set the [`container`](Self::container).
+    pub fn container(
+        mut self,
+        container: impl Into<Box<crate::response::Container>>,
+    ) -> Self {
+        self.container = Some(container.into());
+        self
+    }
 }
 
 /// Stream error. This can be JSON parsing errors or errors from the API.
@@ -707,7 +845,8 @@ impl Stream {
                         Ok(ApiResult::Event { event: parsed }) => {
                             (Ok(parsed), Some(Ok(event.data)))
                         }
-                        Ok(ApiResult::Error(ErrorEvent { error, .. })) => {
+                        Ok(ApiResult::Error(error)) => {
+                            let error = error.into();
                             let raw = event.data.clone();
                             (
                                 Err(Error::Anthropic { error, event }),
@@ -1108,12 +1247,18 @@ fn close_partial(json: &str) -> Option<serde_json::Value> {
 }
 
 /// What [`assemble_tool_uses`] yields.
+// One at a time, on the stack: boxing `Event` would cost every event an
+// allocation.
+#[allow(clippy::large_enum_variant)]
 enum Assembled {
     /// An event to pass on, a completed call included.
     Event(Result<Event, Error>),
     /// A call a [`MaxTokens`](StopReason::MaxTokens) clip left open, its
     /// input closed by [`close_partial`]. Never shown as a completed call.
     Open(Block),
+    /// A call a [resumable](crate::Prompt::resumable) response stopped
+    /// inside. Never shown as a completed call.
+    Incomplete(IncompleteBlock),
 }
 
 /// Assemble tool calls from their deltas: [`FilterExt::with_tool_use`]'s
@@ -1183,8 +1328,23 @@ where
                 Ok(Event::ContentBlockDelta { delta: Delta::Json { partial_json }, .. }) => {
                     input.push_str(&partial_json);
                 }
-                Ok(Event::ContentBlockStop { .. }) => {
+                Ok(Event::ContentBlockStop { index, incomplete }) => {
                     if let Some(mut call) = call.take() {
+                        if incomplete == Some(true) {
+                            let block = if is_server {
+                                Block::ServerToolUse { call }
+                            } else {
+                                Block::ToolUse { call }
+                            };
+                            let input = std::mem::take(&mut input);
+                            if let Some(block) =
+                                IncompleteBlock::new(block, input)
+                            {
+                                yield Assembled::Incomplete(block);
+                            }
+                            continue;
+                        }
+
                         // No deltas means the call arrived complete in
                         // `content_block_start` — a PTC / resumed-turn
                         // `tool_use`, or a zero-argument call. Keep its
@@ -1208,6 +1368,10 @@ where
                         } else {
                             Event::ToolUse { tool_use: call }
                         }));
+                    } else if incomplete == Some(true) {
+                        yield Assembled::Event(Ok(
+                            Event::ContentBlockStop { index, incomplete }
+                        ));
                     }
                 }
                 event => yield Assembled::Event(event),
@@ -1288,6 +1452,20 @@ pub trait FilterExt:
                         }
                         continue;
                     }
+                    Assembled::Incomplete(block) => {
+                        if let Some(message) = message.as_mut() {
+                            message
+                                .incomplete_content
+                                .get_or_insert_default()
+                                .push(block);
+                        } else {
+                            yield Err(Error::MessageAssembly {
+                                message: "Tool use received before message start.".into(),
+                                delta: None,
+                            });
+                        }
+                        continue;
+                    }
                 };
 
                 match &result {
@@ -1311,6 +1489,17 @@ pub trait FilterExt:
                         content_block, ..
                     }) => {
                         if let Some(message) = message.as_mut() {
+                            // As without streaming: the message is the
+                            // last model's, and the block another one was
+                            // cut off in is gone.
+                            if let Block::Fallback { to, .. } = content_block {
+                                message.model = to.model.clone();
+                                if let Some(incomplete) =
+                                    &mut message.incomplete_content
+                                {
+                                    incomplete.clear();
+                                }
+                            }
                             message.inner.content.push(
                                 content_block.clone()
                             );
@@ -1348,11 +1537,24 @@ pub trait FilterExt:
                             });
                         }
                     }
-                    Ok(Event::MessageDelta { delta, usage }) => {
+                    Ok(Event::MessageDelta {
+                        delta,
+                        usage,
+                        context_management,
+                        input_transformations,
+                    }) => {
                         if let Some(message) = message.as_mut() {
                             message.apply_delta(delta.clone());
+                            if let Some(entries) = input_transformations {
+                                message.input_transformations =
+                                    Some(entries.clone());
+                            }
                             if let Some(usage) = usage {
                                 message.usage.apply_delta(usage.clone());
+                            }
+                            if context_management.is_some() {
+                                message.context_management =
+                                    context_management.clone();
                             }
                         } else {
                             yield Err(Error::MessageAssembly {
@@ -1369,6 +1571,22 @@ pub trait FilterExt:
                                 message: "Message stop received before message start.".into(),
                                 delta: None,
                             });
+                        }
+                    }
+                    Ok(Event::ContentBlockStop { incomplete: Some(true), .. }) => {
+                        if let Some(message) = message.as_mut() {
+                            let block = message
+                                .inner
+                                .content
+                                .pop()
+                                .and_then(|block| IncompleteBlock::new(
+                                    block,
+                                    String::new(),
+                                ));
+                            message
+                                .incomplete_content
+                                .get_or_insert_default()
+                                .extend(block);
                         }
                     }
                     Ok(Event::ContentBlockStop { .. })
@@ -1435,7 +1653,7 @@ pub trait FilterExt:
         assemble_tool_uses(self).filter_map(|assembled| async move {
             match assembled {
                 Assembled::Event(result) => Some(result),
-                Assembled::Open(_) => None,
+                Assembled::Open(_) | Assembled::Incomplete(_) => None,
             }
         })
     }
@@ -1482,7 +1700,7 @@ pub trait FilterExt:
                             _ => None,
                         };
                     }
-                    Ok(Event::ContentBlockDelta { index, delta }) => {
+                    Ok(Event::ContentBlockDelta { index, delta, .. }) => {
                         let chunk = match delta {
                             Delta::Text { text } => Some(text.as_ref()),
                             Delta::Json { partial_json } => {
@@ -1513,7 +1731,7 @@ pub trait FilterExt:
                             }
                         }
                     }
-                    Ok(Event::ContentBlockStop { index }) => {
+                    Ok(Event::ContentBlockStop { index, .. }) => {
                         if let Some((block, scanner)) =
                             scan.take_if(|(block, _)| block == index)
                             && scanner.is_truncated()
@@ -1608,6 +1826,7 @@ pub(crate) mod tests {
                 error: AnthropicError::Overloaded {
                     message: "busy".into(),
                     retry_after: None,
+                    info: Default::default()
                 },
                 event: event(),
             }),
@@ -1726,7 +1945,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         match event {
-            Event::ContentBlockDelta { index, delta } => {
+            Event::ContentBlockDelta { index, delta, .. } => {
                 assert_eq!(index, 0);
                 assert_eq!(
                     delta,
@@ -1743,7 +1962,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         match event {
-            Event::ContentBlockDelta { index, delta } => {
+            Event::ContentBlockDelta { index, delta, .. } => {
                 assert_eq!(index, 1);
                 assert_eq!(
                     delta,
@@ -1762,7 +1981,7 @@ pub(crate) mod tests {
             serde_json::from_str(r#"{"type":"content_block_stop","index":0}"#)
                 .unwrap();
         match event {
-            Event::ContentBlockStop { index } => {
+            Event::ContentBlockStop { index, .. } => {
                 assert_eq!(index, 0);
             }
             _ => panic!("Unexpected event: {:?}", event),
@@ -1776,7 +1995,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         match event {
-            Event::MessageDelta { delta, usage } => {
+            Event::MessageDelta { delta, usage, .. } => {
                 assert!(
                     delta
                         .stop_reason
@@ -1866,7 +2085,7 @@ pub(crate) mod tests {
                 Err(error_event) => {
                     let data = serde_json::to_string(&error_event).unwrap();
                     Err(Error::Anthropic {
-                        error: error_event.error,
+                        error: error_event.into(),
                         event: eventsource_stream::Event {
                             event: "error".into(),
                             data,
@@ -1877,6 +2096,96 @@ pub(crate) mod tests {
                 }
             }
         }))
+    }
+
+    /// A capture of 2026-12-23: every event round-trips and the turn
+    /// assembles.
+    fn controls_turn(fixture: &'static str) -> response::Message {
+        crate::utils::roundtrip_sse(fixture).assert_round_trips();
+        assembled(fixture)
+    }
+
+    /// `display: "titles"` (Haiku 4.5): each title is one `thinking_delta`
+    /// ending in a newline, among empty ones, and the block is signed.
+    #[test]
+    fn thinking_titles_assemble() {
+        let turn = controls_turn(include_str!(
+            "../test/data/controls/thinking_titles.sse.stream.jsonl"
+        ));
+        let [Block::Thought { thought, signature }, Block::Text { .. }] =
+            &turn.inner.content[..]
+        else {
+            panic!("a thought, then text: {:?}", turn.inner.content);
+        };
+        let titles: Vec<_> = thought.lines().collect();
+        assert_eq!(
+            titles,
+            [
+                "Labeling the three boxes.",
+                "Weighing the three boxes against the gold coin.",
+                "Working through the probabilities.",
+            ]
+        );
+        assert!(!signature.is_empty());
+
+        // Not streamed, the same request gets no titles.
+        let twin: response::Message = crate::utils::roundtrip(include_str!(
+            "../test/data/controls/thinking_titles.response.json"
+        ));
+        let thoughts: Vec<_> = twin.inner.content.thoughts().collect();
+        assert_eq!(thoughts.len(), 1);
+        assert_eq!(thoughts[0].text(), Some(""));
+    }
+
+    /// `display: "updates"` (Opus 5.6): the reasoning block is empty, and the
+    /// note before the call is a signed thinking block of its own, with text.
+    #[test]
+    fn thinking_updates_assemble() {
+        let turn = controls_turn(include_str!(
+            "../test/data/controls/thinking_updates.sse.stream.jsonl"
+        ));
+        let [
+            Block::Thought {
+                thought: reasoning, ..
+            },
+            Block::Thought {
+                thought: update,
+                signature,
+            },
+            Block::ToolUse { .. },
+        ] = &turn.inner.content[..]
+        else {
+            panic!("two thoughts, then a call: {:?}", turn.inner.content);
+        };
+        assert!(reasoning.is_empty());
+        assert!(update.starts_with("`auth.py` only imports `retry`"));
+        assert!(!signature.is_empty());
+    }
+
+    /// `input_transformations` comes in `message_start`; a `message_delta`
+    /// that carries one (another model took over; from the docs, not
+    /// captured) replaces it.
+    #[test]
+    fn input_transformations_assemble() {
+        use crate::response::BindingMismatch;
+
+        let fixture = include_str!(
+            "../test/data/controls/binding_dropped.sse.stream.jsonl"
+        );
+        let reasons = |turn: response::Message| -> Vec<BindingMismatch> {
+            let entries = turn.input_transformations.unwrap();
+            entries.iter().filter_map(|e| e.reason().cloned()).collect()
+        };
+        assert_eq!(reasons(controls_turn(fixture)), [BindingMismatch::Prefix]);
+
+        let replaced = fixture.replace(
+            r#"{"Ok":{"type":"message_delta","#,
+            r#"{"Ok":{"type":"message_delta","input_transformations":[{"type":"thinking_dropped","path":"messages.1.content.0","reason":"model_binding_mismatch"}],"#,
+        );
+        assert_eq!(
+            reasons(controls_turn(replaced.leak())),
+            [BindingMismatch::Model]
+        );
     }
 
     /// Assemble a captured SSE fixture (see [`mock_stream_jsonl`]) into its
@@ -1931,13 +2240,7 @@ pub(crate) mod tests {
             .collect()
             .await;
 
-        assert_eq!(
-            errors[0],
-            AnthropicError::Unknown {
-                code: None,
-                message: "unknown: resample".to_string(),
-            }
-        );
+        assert_eq!(errors[0], AnthropicError::new("unknown", "resample"));
         assert_eq!(errors[0].status(), None);
         assert_eq!(errors[1].status(), std::num::NonZeroU16::new(529));
     }
@@ -2026,7 +2329,7 @@ pub(crate) mod tests {
     fn test_content_block_delta() {
         let event: Event = serde_json::from_str(CONTENT_BLOCK_DELTA).unwrap();
         match event {
-            Event::ContentBlockDelta { index, delta } => {
+            Event::ContentBlockDelta { index, delta, .. } => {
                 assert_eq!(index, 0);
                 assert_eq!(
                     delta,
@@ -2357,7 +2660,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .expect("with_message yields the whole turn");
-        assert!(message.stop_reason.unwrap().is_max_tokens());
+        assert!(message.stop_reason.as_ref().unwrap().is_max_tokens());
         assert_eq!(message.disposition(), response::Disposition::Clipped);
         // The unclosed call assembles closed, the trailing `, ` dropped.
         let calls: Vec<_> = message.inner.content.tool_uses().collect();
@@ -2930,10 +3233,10 @@ pub(crate) mod tests {
         let mut prompt = Prompt::default()
             // This is a dummy message because the prompt must start with a user
             // message. `handle_stream_event` checks turn order.
-            .add_message(Message {
-                role: Role::User,
-                content: Content::text("dummy message"),
-            })
+            .add_message(Message::new(
+                Role::User,
+                Content::text("dummy message"),
+            ))
             .unwrap();
 
         while let Some(event) = stream.next().await {
@@ -2944,9 +3247,7 @@ pub(crate) mod tests {
         let last = prompt.messages.pop().unwrap();
         assert_eq!(
             last,
-            prompt::Message {
-                role: Role::Assistant,
-                content: Content(vec![
+            prompt::Message::new(Role::Assistant, Content(vec![
                     Block::Thought {
                         thought: "Let me solve this step by step:\n\n1. First break down 27 * 453\n2. 453 = 400 + 50 + 3".to_string().into(),
                         signature: "EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxBdjrkzLoky3dl1pkiMOYds...".to_string().into()
@@ -2956,8 +3257,7 @@ pub(crate) mod tests {
                         citations: None,
                         cache_control: None
                     }
-                ])
-            }
+                ]))
         );
     }
 
@@ -2970,10 +3270,10 @@ pub(crate) mod tests {
         let mut prompt = Prompt::default()
             // This is a dummy message because the prompt must start with a user
             // message. `handle_stream_event` checks turn order.
-            .add_message(Message {
-                role: Role::User,
-                content: Content::text("dummy message"),
-            })
+            .add_message(Message::new(
+                Role::User,
+                Content::text("dummy message"),
+            ))
             .unwrap();
 
         // Extend a prompt with a stream. We can't implement actual `Extend`
@@ -2987,9 +3287,7 @@ pub(crate) mod tests {
         let last = prompt.messages.pop().unwrap();
         assert_eq!(
             last,
-            prompt::Message {
-                role: Role::Assistant,
-                content: Content(vec![
+            prompt::Message::new(Role::Assistant, Content(vec![
                     Block::Thought {
                         thought: "Let me solve this step by step:\n\n1. First break down 27 * 453\n2. 453 = 400 + 50 + 3".to_string().into(),
                         signature: "EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxBdjrkzLoky3dl1pkiMOYds...".to_string().into()
@@ -2999,8 +3297,7 @@ pub(crate) mod tests {
                         citations: None,
                         cache_control: None
                     }
-                ])
-            }
+                ]))
         );
     }
 
@@ -3274,6 +3571,109 @@ pub(crate) mod tests {
         assert_eq!(call.name, "query_sales");
     }
 
+    /// Captured live (2026-12-23): `diagnostics` and `usage.speed` arrive in
+    /// `message_start`, `container.skills` in the final `message_delta`, and
+    /// all three survive assembly.
+    #[test]
+    fn streamed_diagnostics_speed_and_skills_survive_assembly() {
+        use crate::prompt::{Skill, Speed};
+
+        let message = assembled(include_str!(
+            "../test/data/fields/diagnostics_system_changed.sse.stream.jsonl"
+        ));
+        let reason = message.cache_miss_reason().unwrap();
+        assert_eq!(reason.missed_input_tokens(), Some(19));
+        assert_eq!(message.usage.speed, Some(Speed::Standard));
+
+        let message = assembled(include_str!(
+            "../test/data/fields/container_skills.sse.stream.jsonl"
+        ));
+        assert_eq!(
+            message.container.unwrap().skills,
+            Some(vec![Skill::anthropic("xlsx").version("20261204")])
+        );
+    }
+
+    /// Captured live (2026-12-23) with `eager_input_streaming`: a finished
+    /// call assembles as usual. One clipped by `max_tokens` stops inside a
+    /// string, and keeps only the arguments that completed.
+    #[test]
+    fn eager_tool_input_assembles() {
+        let done = assembled(include_str!(
+            "../test/data/fields/eager_tool.sse.stream.jsonl"
+        ));
+        let call = done.tool_use().expect("a call");
+        assert_eq!(call.input["name"], "poem.txt");
+        assert!(call.input["text"].as_str().unwrap().ends_with("dream."));
+
+        let clipped = assembled(include_str!(
+            "../test/data/fields/eager_tool_clip.sse.stream.jsonl"
+        ));
+        assert_eq!(clipped.disposition(), response::Disposition::Clipped);
+        let call = clipped.inner.content.tool_uses().next().unwrap();
+        assert_eq!(call.input, serde_json::json!({"name": "poem.txt"}));
+    }
+
+    /// A streamed stop reason this crate doesn't know reaches the message.
+    #[test]
+    fn an_unknown_stop_reason_survives_assembly() {
+        let delta: MessageDelta =
+            serde_json::from_str(r#"{"stop_reason":"a_new_reason"}"#).unwrap();
+        let mut message = assembled(include_str!(
+            "../test/data/fields/eager_tool.sse.stream.jsonl"
+        ));
+        message.apply_delta(delta);
+        assert_eq!(message.disposition(), response::Disposition::Unknown);
+    }
+
+    /// A dynamically filtered web search, captured live
+    /// (`test/data/server_tools/web_search_dynamic.sse.stream.jsonl`): the
+    /// nested search's `caller` names the `code_execution` call that made it,
+    /// and that call's result has its stdout encrypted.
+    #[tokio::test]
+    async fn test_stream_dynamic_web_search_assembles() {
+        use crate::prompt::message::{Block, CodeExecutionResultContent};
+
+        const JSONL: &str = include_str!(
+            "../test/data/server_tools/web_search_dynamic.sse.stream.jsonl"
+        );
+
+        let stream = mock_stream_jsonl(JSONL).with_message();
+        pin_mut!(stream);
+
+        let mut assembled = None;
+        while let Some(event) = stream.next().await {
+            if let Ok(Event::Message { message }) = event {
+                assembled = Some(message);
+            }
+        }
+
+        let message = assembled.expect("stream assembles a message");
+        let mut content = message.inner.content.iter();
+        let Some(Block::ServerToolUse { call: code }) = content.next() else {
+            panic!("expected the code_execution call");
+        };
+        assert!(code.input["code"].as_str().unwrap().contains("web_search"));
+        let Some(Block::ServerToolUse { call: search }) = content.next() else {
+            panic!("expected the nested web_search call");
+        };
+        assert_eq!(search.caller.as_ref().unwrap().tool_id(), Some(&*code.id));
+        assert!(matches!(
+            content.next(),
+            Some(Block::WebSearchToolResult { tool_use_id, .. })
+                if *tool_use_id == search.id
+        ));
+        assert!(matches!(
+            content.next(),
+            Some(Block::CodeExecutionToolResult {
+                tool_use_id,
+                content: CodeExecutionResultContent::Encrypted { .. },
+                ..
+            }) if *tool_use_id == code.id
+        ));
+        assert_eq!(message.inner.unfinished_server_tool_uses().count(), 0);
+    }
+
     /// A *resumed* PTC turn, captured live
     /// (`test/data/server_tools/ptc_resume.sse.stream.jsonl`): the API
     /// replays the paused message as a `message_start` with **pre-populated
@@ -3536,5 +3936,143 @@ pub(crate) mod tests {
                 path.display()
             );
         }
+    }
+
+    /// The last [`Event::Message`] assembled from a fixture.
+    async fn assemble(jsonl: &str) -> response::Message {
+        let events: Vec<Event> = Stream::replay(jsonl)
+            .with_message()
+            .try_collect()
+            .await
+            .unwrap();
+        events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Message { message } => Some(message),
+                _ => None,
+            })
+            .expect("a complete stream")
+    }
+
+    /// Live (2026-12-23): with resumption on, a text block or a call the
+    /// response stops inside closes with `incomplete: true`. It leaves the
+    /// content, as without streaming, and a call isn't shown as complete.
+    #[tokio::test]
+    async fn incomplete_blocks_leave_the_content() {
+        let jsonl =
+            include_str!("../test/data/resumption/clip_text.sse.stream.jsonl");
+        crate::utils::roundtrip_sse(jsonl).assert_round_trips();
+        let message = assemble(jsonl).await;
+        assert!(message.inner.content.is_empty());
+        let Some([IncompleteBlock::Text { text, .. }]) =
+            message.incomplete_content.as_deref()
+        else {
+            panic!("{:?}", message.incomplete_content);
+        };
+        assert!(text.contains("Lighthouse"), "{text}");
+        assert_eq!(message.resumption_token(), None);
+        assert!(matches!(
+            message.stop_details.unwrap().resumption,
+            Some(response::ResumptionStatus::Unavailable)
+        ));
+
+        let jsonl =
+            include_str!("../test/data/resumption/clip_tool.sse.stream.jsonl");
+        crate::utils::roundtrip_sse(jsonl).assert_round_trips();
+        let message = assemble(jsonl).await;
+        assert!(message.inner.content.is_empty());
+        let Some(
+            [
+                IncompleteBlock::ToolUse {
+                    name, partial_json, ..
+                },
+            ],
+        ) = message.incomplete_content.as_deref()
+        else {
+            panic!("{:?}", message.incomplete_content);
+        };
+        assert_eq!(name, "write_file");
+        assert_eq!(partial_json, r#"{"path": "story.txt""#);
+
+        let shown: Vec<Event> = Stream::replay(jsonl)
+            .with_tool_use()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(!shown.iter().any(Event::is_tool_use));
+    }
+
+    /// Live (2026-12-23; only the token is replaced): a paused turn's
+    /// blocks are whole and its token is in the final delta.
+    #[tokio::test]
+    async fn paused_stream_has_its_token() {
+        let jsonl =
+            include_str!("../test/data/resumption/pause_turn.sse.stream.jsonl");
+        crate::utils::roundtrip_sse(jsonl).assert_round_trips();
+        let message = assemble(jsonl).await;
+        assert_eq!(message.stop_reason, Some(StopReason::PauseTurn));
+        assert_eq!(message.incomplete_content.as_deref(), Some(&[][..]));
+        assert_eq!(message.resumption_token(), Some(&"TOKEN".into()));
+    }
+
+    /// From the docs, not a capture: the first model stops inside a call,
+    /// which a resumable response drops, and the `fallback` block takes its
+    /// index. The assembled message is the second model's.
+    #[tokio::test]
+    async fn fallback_midway_through_a_stream() {
+        let jsonl = r#"{"Ok":{"type":"message_start","message":{"model":"claude-opus-5-6","id":"msg_1","type":"message","role":"assistant","content":[],"incomplete_content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":1}}}}
+{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
+{"Ok":{"type":"content_block_delta","index":0,"replayed":false,"delta":{"type":"text_delta","text":"First."}}}
+{"Ok":{"type":"content_block_stop","index":0,"incomplete":false}}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"f","input":{}}}}
+{"Ok":{"type":"content_block_delta","index":1,"replayed":false,"delta":{"type":"input_json_delta","partial_json":"{\"a"}}}
+{"Ok":{"type":"content_block_stop","index":1,"incomplete":true}}
+{"Ok":{"type":"content_block_start","index":1,"content_block":{"type":"fallback","from":{"model":"claude-opus-5-6"},"to":{"model":"claude-opus-5"},"trigger":{"type":"refusal","category":"cyber"}}}}
+{"Ok":{"type":"content_block_stop","index":1,"incomplete":false}}
+{"Ok":{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}}
+{"Ok":{"type":"content_block_delta","index":2,"replayed":false,"delta":{"type":"text_delta","text":"Second."}}}
+{"Ok":{"type":"content_block_stop","index":2,"incomplete":false}}
+{"Ok":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":{"type":"end_turn"}},"usage":{"input_tokens":7,"output_tokens":3,"iterations":[{"type":"message","model":"claude-opus-5-6","input_tokens":5,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},{"type":"fallback_message","model":"claude-opus-5","input_tokens":7,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}]}}}
+{"Ok":{"type":"message_stop"}}"#;
+        crate::utils::roundtrip_sse(jsonl).assert_round_trips();
+        let message = assemble(jsonl).await;
+        assert_eq!(message.model, Id::Opus5);
+        assert!(message.used_fallback());
+        assert_eq!(message.incomplete_content.as_deref(), Some(&[][..]));
+        let content = &message.inner.content;
+        assert_eq!(content.len(), 3);
+        assert!(content[1].is_fallback());
+        assert_eq!(content.after_fallback(), &content[2..]);
+
+        // The raw events, folded onto a prompt, come to the same content.
+        let mut prompt = Prompt::user("Hi.");
+        let mut stream = Stream::replay(jsonl);
+        while let Some(event) = stream.try_next().await.unwrap() {
+            // A call's input isn't one of the deltas a prompt takes.
+            let json = matches!(
+                &event,
+                Event::ContentBlockDelta {
+                    delta: Delta::Json { .. },
+                    ..
+                }
+            );
+            if !json {
+                prompt.handle_stream_event(event).unwrap();
+            }
+        }
+        assert_eq!(&prompt.messages[1].content, content);
+    }
+
+    /// A mid-stream error keeps the request id beside it.
+    #[tokio::test]
+    async fn stream_error_keeps_its_request_id() {
+        let jsonl = r#"{"Err":{"type":"error","error":{"type":"overloaded_error","message":"Overloaded","details":{"error_code":"x"}},"request_id":"req_1"}}"#;
+        crate::utils::roundtrip_sse(jsonl).assert_round_trips();
+        let error = Stream::replay(jsonl).next().await.unwrap().unwrap_err();
+        let Error::Anthropic { error, .. } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(error.request_id(), Some("req_1"));
+        assert_eq!(error.error_code(), Some(&"x".into()));
     }
 }

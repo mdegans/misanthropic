@@ -15,6 +15,329 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.31] — 2026-12-23
+
+**Most of what is new here is in beta**: each feature names the `Beta` flag
+it needs, which the client sends only when asked (`Client::beta`). A prompt
+that uses none of it is sent byte for byte as before.
+
+### Breaking
+
+- **`response::Disposition` has a new case, `Compaction`**, for a response
+  that is a summary rather than a turn (or a pause that failed to write one).
+  The enum is exhaustive on purpose, so every `match` needs it: never seat
+  such a response and resend. `Chat` stops with the new `Stop::Compaction`.
+- **`Prompt::seat` takes `&mut Vec<SystemMessage>`** where it took
+  `&mut Option<SystemMessage>`, and `chat::Parts::pending` and
+  `chat::Error::pending` are that `Vec`: notes that last differently, or set
+  the effort, can't be merged into one. Pass `&mut vec![]` for `&mut None`.
+- **`RoleMessage` (`Message`, `UserMessage`, …) is `#[non_exhaustive]`**, with
+  two new fields, `clear_at` and `output_config`. Replace
+  `Message { role, content }` with `Message::new(role, content)` or
+  `Message::from((role, content))`.
+- **Every `AnthropicError` variant has an `info: Box<ErrorInfo>` field**
+  (request id, error details). Match with `..`; build one with
+  `AnthropicError::new(kind, message)` or `info: Default::default()`.
+- **An error from the API carries its `request_id`, so `==` against one built
+  by hand is false.** Compare the variant, `kind`, `message` or `error_code`.
+- **`Content::tool_uses` (and `Message::tool_uses`) skips the calls of a
+  model that declined**, those before a `Block::Fallback`: they are never to
+  be run or answered.
+- **`Chat::track_usage` adds `Usage::billed`**, not the top-level counts. The
+  two are the same unless the request compacted, fell back to another model
+  or ran the advisor, whose tokens the top-level counts leave out.
+- **`StopReason::ServerTimeout` and `Compaction` are variants** where they
+  were `Other("server_timeout")` and `Other("compaction")`. They are
+  `Disposition::Clipped`, and `Paused` or `Compaction`.
+- **`StopDetails::kind` is an `Option<StopReason>`**, and `StopDetailsKind` is
+  gone: every stop of a resumable request has details, not only a refusal.
+  **`StopDetails::category` is an `Option<RefusalCategory>`** (was a string),
+  and `mock::Reply::refusal` takes one; a string still converts.
+- **`AnthropicError::Unknown`'s `message` no longer starts with the error's
+  `type`**, which is in `AnthropicError::kind`. `Display` still shows it,
+  except for the type `unknown`. The error serializes under its own `type`,
+  not `"unknown"`.
+- **`retry_after` in `AnthropicError::{RateLimit, Overloaded}` and
+  `mock::http_error` is an `Option<u32>`** (was `u64`).
+- **`stream::Event::{ContentBlockDelta, ContentBlockStop, MessageDelta}` have
+  new fields and are `#[non_exhaustive]`**, so that the next one won't
+  break: match with `..`, and build with `Event::content_block_delta`,
+  `content_block_stop` and `message_delta`.
+- **`Thinking::Adaptive` and `Thinking::Enabled` are `#[non_exhaustive]`** and
+  gained `block_binding`. Set the display with `Thinking::display`.
+- **`DocumentSource::Content` holds a `DocumentContent`** where it held the
+  chunks: they are `DocumentContent::Chunks`, beside a `Text` string form.
+  `DocumentSource::from_content` takes a string, or a `Vec` or an array of
+  chunks; `collect` another iterator into a `DocumentContent` first.
+- **`Block::Image` has a `transformations` field**, `None` for the defaults.
+  `Image` still converts into a `Block` by itself.
+- **Consecutive system messages are legal turn order**, as they now are on the
+  wire, and an assistant turn holding a `Block::Compaction` may open a
+  conversation. `Prompt::seat` still merges alike notes.
+- **`Prompt` and `markdown::Options` have new public fields.** A struct
+  literal without `..` needs them.
+
+### Added
+
+- **Server-side fallback** (`Beta::ServerSideFallback`):
+  `Prompt::fallbacks` lets other models answer when the requested one
+  refuses. `Message::used_fallback` says whether one did, `Block::Fallback`
+  where it took over, and `Content::drop_declined` (which `Prompt::seat`
+  applies) takes out what the API won't have back from the model that
+  declined.
+- **Resumable Messages** (`Beta::Resumption`): with `Prompt::resumable`, a
+  turn cut off by `max_tokens`, the server's timeout
+  (`Prompt::server_timeout_minutes`) or a long server tool goes on from where
+  it stopped: see `Prompt::resume`, `Message::resumption_token` and
+  `Message::incomplete_content`. `Chat` resumes a paused turn by itself, and
+  stops with `Stop::NoResumptionToken` if it can't.
+- **Context editing** (#127, `Beta::ContextManagement`):
+  `Prompt::context_management` with the `ClearToolUses` and `ClearThinking`
+  edits, and `response::Message::context_management` for what they cleared.
+- **Compaction**, at a token threshold (the `Compact` edit,
+  `Beta::CompactThreshold`) or on demand (`Prompt::compaction`,
+  `Beta::CompactOnDemand`): the API's summary in place of the history, as a
+  `Block::Compaction`. See `Content::compaction_summary` and the `compaction`
+  example. Rendered Markdown hides it unless `markdown::Options::compaction`
+  is set.
+- **Message threads** (`Beta::MessageThreads`): the API keeps a conversation
+  for about five minutes, so a request sends only its new messages.
+  `Prompt::on_thread` makes that request from the full conversation, given
+  the last reply's `ThreadId` (`response::Message::thread`), or starts a new
+  thread given `None`; `Error::thread_lost` says when to replay. See the
+  `message_threads` example, and `prompt::Thread` for what a thread fixes and
+  what it cannot be combined with.
+- **System messages for one turn**: `SystemMessage::clear_at` with
+  `ClearAt::NextUserMessage` (`Beta::MidConversationSystemClearAt`). Cache
+  placement passes over them, and one marked by hand is
+  `CacheError::TurnScoped`.
+- **Effort per message**: `SystemMessage::effort` and `with_effort`
+  (`Beta::MidConversationOutputConfig`), which keep the cache that changing
+  `Prompt::effort` loses. An effort-only message may stand anywhere.
+- **Task budgets**: `Prompt::task_budget` and `TaskBudget`
+  (`Beta::TaskBudgets`).
+- **`ThinkingDisplay::Updates` and `Titles`** (`Beta::ThinkingDisplayUpdates`,
+  `Beta::ThinkingDisplayTitles`), and the `Thinking::display` setter.
+- **Preserved-thinking controls** (`Beta::ThinkingBindingControls`):
+  `Thinking::block_binding` on the request, and
+  `Message::input_transformations` on the response, streamed or not.
+- **`AnthropicError::request_id`** (quote it to Anthropic's support),
+  **`error_code`** (`client::ErrorCode`, one cause of the error, typed for
+  message threads), `kind`, `message` and `info`; `AnthropicError::new`; and
+  `AnthropicError::Conflict` (409).
+- **`Usage::billed`** and **`Usage::iterations`** (`response::Iteration`): what
+  each step or model of a request used. To price a request that more than one
+  model ran, go by the iterations.
+- **The rest of `StopDetails`**: `RefusalCategory`, `recommended_model`,
+  `fallback_credit_token` (its `Debug` hides the token),
+  `fallback_has_prefill_claim` and `resumption`.
+- **`Block::image_with`** and `ImageTransformations`: have the API refuse an
+  oversized image (`OversizedImage::Error`) instead of scaling it down.
+- Constructors for the new payloads, for tests, mocks and providers
+  (`Iteration::new`, `Block::fallback`, `IncompleteBlock::text`, …), and
+  `response::Builder` and `StopDetails` setters. `RoleMessage::new`.
+- `Prompt`'s `Debug` shows `cache_control`, which it left out.
+
+### Fixed
+
+- **API errors kept neither the request id nor `details`** (the error code and
+  what comes with it), also mid-stream and in batch results.
+- **An error of unknown kind reports the HTTP status**, not a `code` that a
+  compatible server put in its body, so retry logic isn't misled. A synthetic
+  one (an expired or canceled batch item) reads back from JSON equal.
+- **A streamed turn's final zero counts are kept** when the usage comes with
+  `iterations`: a turn that is only a compaction reports no top-level tokens,
+  as its non-streaming twin does.
+- **A custom-content document whose `content` is a bare string now
+  deserializes**, and is sent back as a string.
+- `Client::count_tokens` leaves out `fallbacks` and
+  `server_timeout_minutes`, which the endpoint rejects.
+
+## [1.0.0-alpha.30] — 2026-12-23
+
+**The default API version is `2023-06-01`, and a later release may change
+it.** Pin the one you depend on with `Client::api_version`.
+
+### Breaking
+
+- **The client asks for API version `2023-06-01` by default again** (alpha.28
+  and alpha.29 sent `2026-10-21`), so `temperature`, `top_p` and `top_k` are
+  sent rather than refused. `ApiVersion::LATEST` is still `2026-10-21` but is
+  no longer the default. Claude 4.7 and later reject non-default values of
+  the three parameters on either version.
+- **`response::Disposition` has a new case, `Unknown`**, for the new
+  `StopReason::Other`. The enum is exhaustive on purpose, so every `match`
+  needs it: nothing says such a turn is whole, so don't seat it or run its
+  calls. `Chat` stops with the new `Stop::UnknownStopReason`, and
+  `Message::json` returns the new `JsonError::UnknownStopReason`.
+- **A response with an unknown `stop_reason` now arrives as a normal
+  message**, with `StopReason::Other`, where it used to be an error. In a
+  batch it is a `BatchResult::Ok`, so `Ready::iter_ok` yields it. Code that
+  matches `stop_reason` with a `_ =>` arm will take such a turn for whatever
+  that arm assumes, and still compiles: use `Message::disposition()`, which
+  says `Unknown`.
+- **`StopReason` is no longer `Copy`.** Where that breaks a match by value,
+  look at its `_ =>` arm too rather than only adding a `&`.
+- **The server tool configs are `#[non_exhaustive]` and built with setters**:
+  `WebSearch`, `WebFetch`, `UrlSources`, `UserLocation`, `ToolSearch`,
+  `CodeExecution` and `SourceTool`. `WebSearch { max_uses: Some(5),
+  ..Default::default() }` becomes `WebSearch::default().max_uses(5)`, and
+  `add_tool` takes it directly. `Memory`, `TextEditor` and `Bash` are
+  unchanged.
+- **`WebSearch`, `WebFetch` and `CodeExecution` carry a `version`**, which is
+  the wire `type`: serialized on its own, a config now includes it.
+- **`CodeExecutionResult` is now the enum `CodeExecutionResultContent`**
+  (`Result`, `Encrypted`, `Error`, `Other`), like its bash and text editor
+  siblings. The old fields are on `Result`, whose `content` is typed
+  (`Vec<CodeExecutionOutput>`, was raw JSON).
+- **`Prompt::container` is an `Option<prompt::Container>`**, not a string.
+  `Prompt::container("container_…")` still works; code that sets the field
+  needs `.into()`.
+- **File ids are a typed `FileId`** where they were `Cow<'static, str>`:
+  `DocumentSource::File::file_id` and `BashCodeExecutionOutput::file_id`.
+  Strings convert with `.into()`, and `FileId::as_str` reads one.
+- **`Citation::{CharLocation, PageLocation, ContentBlockLocation}` have a
+  `file_id: Option<FileId>` field**, set when the cited document came from
+  the Files API. It used to be dropped.
+- **Fields the API can send as `null` are `Option`s**; a `null` in one would
+  have failed the response: `Citation::WebSearchResultLocation::title`,
+  `WebFetchToolResultContent::Result::retrieved_at`, and
+  `TextEditorCodeExecutionResultContent`'s `View::{num_lines, start_line,
+  total_lines}` and `StrReplace::{old_start, old_lines, new_start, new_lines,
+  lines}`.
+- **`DocumentSource::Content` holds `DocumentChunk`s** (text or an image)
+  instead of `ContentText`s. `DocumentSource::from_content` takes anything
+  that iterates over strings, `ContentText`s, `Image`s or `DocumentChunk`s.
+- **`Block::document` and `Block::document_with_citations` take any
+  `Into<DocumentSource>`**, so `Block::document(x.into())` no longer infers:
+  drop the `.into()`.
+- **More response payloads are `#[non_exhaustive]`**, and a struct literal of
+  one no longer compiles downstream. Each struct has a way to build it (for
+  tests, mocks and providers):
+  - `model::ModelInfo`: `ModelInfo::new(id, name)` and setters.
+  - `batch::Meta`: `Meta::new(id)` (a batch just submitted) and setters.
+  - `batch::Stats` and `stream::MessageDelta`: `Default` and setters.
+  - `WebSearchResult`, `WebSearchToolError`, `FetchedDocument`,
+    `ToolReference` and `BashCodeExecutionOutput`: a `new`.
+  - `ContentText`: `From` a string.
+- **So are the struct variants of `Citation`, `WebFetchToolResultContent`,
+  `ToolSearchToolResultContent`, `BashCodeExecutionResultContent` and
+  `TextEditorCodeExecutionResultContent`**: a pattern on one needs `..`, and
+  each has a constructor in place of the literal
+  (`Citation::char_location(…)`, `WebFetchToolResultContent::error(code)`).
+- **`model::Models` is an alias of the new `Page<ModelInfo>`.** It derefs,
+  collects and converts as before, and keeps the `has_more`, `first_id` and
+  `last_id` it used to drop. Its JSON Schema is named `Page_for_ModelInfo`.
+- **`batch::Status` is no longer `Copy`**: a status the crate doesn't know is
+  `Status::Custom` instead of a failed poll. It is not an end, so the batch
+  stays `Pending`.
+- **`Client::batch_poll` returns an error for a batch that has ended with no
+  results to download** (they are kept for 29 days): the new
+  `client::Error::NoBatchResults`, in a `batch::Error` that hands the batch
+  back. It returned `Pending` every time, so a poll loop never ended. Code
+  that retries every `batch::Error` has to stop on this one.
+- **`batch::BatchResult` serializes as the API sends it.** It used to write
+  two `type` keys, which nothing could read back. A result of an unknown
+  `type` is `BatchResult::Unknown`, where it was a parse error.
+- **`Client::BATCH_URL` has no trailing slash** (see Fixed), and `Client` has
+  a new public field, `files_url`.
+
+### Added
+
+- **The [Files API](https://platform.claude.com/docs/en/build-with-claude/files)**
+  (#32), in the new `files` module: `Client::upload_file`, `files` (every
+  file, as a stream that fetches pages as it is read), `files_page`,
+  `files_by_id`, `file`, `download_file` and `delete_file`. An upload is a
+  `(name, data)` pair or a `files::Upload` (media type, expiry, `from_path`),
+  and the other methods take a file by its id or by a `File`. It is out of
+  beta and needs no `Beta` flag.
+- **`reqwest`'s `multipart` feature is on**, for those uploads. It adds one
+  dependency, `mime_guess`.
+- **Files in messages**: `Image::File`, `Block::ContainerUpload` (a file for
+  the code execution container) and the existing `DocumentSource::File`. A
+  `files::File` converts to the block for its media type, and
+  `Block::document` and `Block::document_with_citations` take one directly.
+- **The 2026 server tool versions**: `web_search_20260209` and `_20260318`;
+  `web_fetch_20260209`, `_20260309` and `_20260318`; `code_execution_20260521`
+  (and the older `_20250825`). `WebSearch::latest()` and `WebFetch::latest()`
+  have dynamic filtering: the model searches from code, and only what the code
+  prints enters the context. `CodeExecution::latest()` tells the model of the
+  90-second limit on each Python cell. The defaults send what they sent
+  before, so a cached prefix survives the upgrade. No beta header is needed. A
+  model without programmatic tool calling (Haiku 4.5) needs
+  `.allowed_callers([AllowedCaller::direct()])` on the 2026 web tools.
+- **A tool version this crate doesn't know** can be sent, and loaded from a
+  saved prompt: `WebSearch::default().version("web_search_…")`, kept as
+  `WebSearchVersion::Custom` (likewise `WebFetchVersion` and
+  `CodeExecutionVersion`).
+- **Every documented parameter of those tools**: `response_inclusion`
+  (`ResponseInclusion`), `use_cache`, `allowed_callers`, `defer_loading` and
+  `strict`. `ToolSearch` gains `allowed_callers` and `defer_loading`. Also
+  `AllowedCaller::code_execution_20260521`, and `error_message` on a tool
+  search error.
+- **The rest of the Message Batches API**: `Client::batches` (every batch in
+  the workspace, as a stream like `files`), `batches_page`, `batch_meta`,
+  `batch_results`, `batch_cancel` and `batch_delete`. Each of the last four
+  takes a batch by its id or by anything that has one: `&Pending`, `&Ready`,
+  `&Meta`.
+- **`Pending::new`** picks up a batch whose id and prompts were saved, e.g.
+  after a restart. `Ready::new`, `Ready::meta`, and `Ready::iter_missing`:
+  the prompts whose result was absent or did not parse, which was only
+  logged before. `Ready::iter_unknown`: those whose result is of an unknown
+  type. Check both before deleting a batch.
+- **`Page<T>` and `page::Query`** for the endpoints that page by item id
+  (batches, models): `limit`, `after`, `before`, `Page::next`,
+  `Page::previous`. The Files API pages by an opaque token, so it has its own
+  `files::Page` and `files::Query`, used the same way.
+- **Agent Skills**: `Prompt::container` takes a `Skill`
+  (`Skill::anthropic("xlsx")`, `Skill::custom("skill_…")`), or a
+  `prompt::Container` with an id, skills or both. A response's `container`
+  converts into one, and reports the `skills` it loaded with their versions.
+- **Search results**: `Block::SearchResult`, built with
+  `message::SearchResult`, for the model to cite your own retrieval results,
+  and `Citation::SearchResultLocation`.
+- **Fast mode**: `Prompt::speed(Speed::Fast)`, `Usage::speed`, and
+  `Beta::FastMode` for the models that still need the flag (Opus 5).
+- **Cache diagnostics**: `Prompt::diagnostics` (the last response, or
+  `Diagnostics::default()` on the first turn) and
+  `CachedPrompt::set_diagnostics`; read the answer with
+  `response::Message::cache_miss_reason`.
+- **`Thinking::BetweenTools`**, Sonnet 5.5's replacement for `Disabled`.
+- **`eager_input_streaming`** (fine-grained tool streaming) on
+  `CustomMethodDef`, `MethodBuilder`, `ToolArgs`, `#[tool]` and `#[method]`;
+  `= false` in either attribute is sent as `false`.
+- **`Client::model`** retrieves one model and resolves an alias.
+- **Newer Models API fields**: `ModelInfo::line` (`model::Line`),
+  `lifecycle` (`model::Lifecycle`), `deprecated_at` and `retires_at`;
+  `Capabilities::async_tools` and `server_tools`
+  (`model::ServerToolSupport`). `Capabilities::satisfies` checks both new
+  capabilities.
+- **An unknown citation or server-tool result is kept as `Other`**, so it
+  round-trips instead of failing the response. `Citation::cited_text` and
+  `Citation::file_id` read any variant.
+- **`StopDetails::kind`** (`StopDetailsKind`), the wire's `type`, which was
+  dropped. From the docs; not yet captured from the live API.
+- **Setters or constructors on payloads that were already
+  `#[non_exhaustive]`**: `response::TokenCounts`, `Usage`, `CacheCreation`,
+  `OutputTokensDetails`, `ServerToolUsage`, `StopDetails` (now `Default`),
+  `Container::new` and `response::Builder::diagnostics`.
+  `response::ServerToolUsage` is exported; it was the type of a public field
+  that could not be named.
+- A `files` example; `code_execution` now downloads the files it emits.
+
+### Fixed
+
+- **A batch was uploaded twice.** `BATCH_URL` ended in a slash, which the API
+  answers with a 307 to the path without it, so the whole body (up to 256 MB)
+  was sent again. A custom `batch_url` with a slash is normalized too.
+- **A web search with dynamic filtering no longer fails to deserialize**
+  (`encrypted_code_execution_result`), nor does a
+  `code_execution_tool_result_error`, nor a text editor `view` of an image.
+- **A `null` in a model's capabilities or token ceilings no longer fails the
+  whole model list.** The reference allows it; it reads as unsupported or
+  unstated.
+- `Client::count_tokens` strips `diagnostics`, which the endpoint rejects.
+
 ## [1.0.0-alpha.29] — 2026-12-23
 
 ### Breaking

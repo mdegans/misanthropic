@@ -39,7 +39,7 @@ impl Calc {
     }
 
     /// Reset the accumulator.
-    #[method(defer_loading, strict)]
+    #[method(defer_loading, eager_input_streaming, strict)]
     async fn reset(&mut self, _args: Reset) -> Result<Content, Content> {
         self.acc = 0;
         Ok("reset".into())
@@ -168,8 +168,8 @@ fn method_defer_loading_attribute_flows_through() {
 // `defer_loading` test above.
 #[allow(clippy::assertions_on_constants)]
 fn method_strict_attribute_flows_through() {
-    // `#[method(defer_loading, strict)]` on `reset` marks only that method
-    // strict; `add` (no `strict` key, no tool-level default) is left lax.
+    // The `strict` key on `reset` marks only that method strict; `add` (no
+    // `strict` key, no tool-level default) is left lax.
     assert!(!<Add as ToolArgs>::STRICT);
     assert!(<Reset as ToolArgs>::STRICT);
 
@@ -184,6 +184,15 @@ fn method_strict_attribute_flows_through() {
     };
     assert_eq!(strict("Calc__add"), None);
     assert_eq!(strict("Calc__reset"), Some(true));
+}
+
+#[test]
+fn method_eager_input_streaming_attribute_flows_through() {
+    assert_eq!(<Add as ToolArgs>::definition().eager_input_streaming, None);
+    assert_eq!(
+        <Reset as ToolArgs>::definition().eager_input_streaming,
+        Some(true)
+    );
 }
 
 // A tool-level `strict` applies to every method; a method-level
