@@ -40,11 +40,82 @@ pub struct OutputConfig {
     /// unconstrained — useful for an [`effort`](Self::effort)-only config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<OutputFormat>,
-    /// How eagerly the model spends tokens. `None` uses the API default
-    /// ([`Effort::High`]). Orthogonal to [`format`](Self::format); see
+    /// How eagerly the model spends tokens. `None` uses the model's default
+    /// ([`Effort::High`] on most). Orthogonal to [`format`](Self::format); see
     /// [`Effort`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// How many tokens the model should pace a whole agentic loop to. See
+    /// [`TaskBudget`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_budget: Option<TaskBudget>,
+}
+
+/// An advisory [token budget] for a whole agentic loop — thinking, tool calls
+/// and results, and text, over as many requests as it takes — set with
+/// [`Prompt::task_budget`]. The model sees a countdown and paces itself to
+/// finish in time; [`max_tokens`] stays the hard limit of one request.
+///
+/// Needs [`Beta::TaskBudgets`]. The API reports nothing back about it: sum
+/// the [`Usage`](crate::response::Usage) of the loop's responses to know what
+/// was spent.
+///
+/// ```
+/// use misanthropic::{Prompt, prompt::TaskBudget};
+///
+/// let prompt = Prompt::user("Audit this repo.").task_budget(64_000);
+/// // After compacting the history yourself: what is left of it.
+/// let prompt = prompt.task_budget(TaskBudget::tokens(64_000).remaining(41_000));
+/// ```
+///
+/// [token budget]: <https://platform.claude.com/docs/en/build-with-claude/task-budgets>
+/// [`Prompt::task_budget`]: crate::Prompt::task_budget
+/// [`max_tokens`]: crate::Prompt::max_tokens
+/// [`Beta::TaskBudgets`]: crate::Beta::TaskBudgets
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum TaskBudget {
+    /// A budget counted in tokens, the one kind there is.
+    #[non_exhaustive]
+    Tokens {
+        /// Tokens for the whole loop. Current models reject less than
+        /// 20,000.
+        total: u64,
+        /// What is left of [`total`](Self::Tokens::total). Only for a history
+        /// your own code shortened: the API counts what is still in it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining: Option<u64>,
+    },
+}
+
+impl TaskBudget {
+    /// A budget of `total` tokens.
+    pub const fn tokens(total: u64) -> Self {
+        Self::Tokens {
+            total,
+            remaining: None,
+        }
+    }
+
+    /// Set what is left of the budget, for a loop whose earlier messages
+    /// your own code removed. It is part of the cached prefix, so don't
+    /// count it down on every request.
+    pub const fn remaining(self, remaining: u64) -> Self {
+        match self {
+            Self::Tokens { total, .. } => Self::Tokens {
+                total,
+                remaining: Some(remaining),
+            },
+        }
+    }
+}
+
+impl From<u64> for TaskBudget {
+    fn from(total: u64) -> Self {
+        Self::tokens(total)
+    }
 }
 
 /// Conventional top-level wrapper for a *list*-shaped structured output.
@@ -92,7 +163,8 @@ pub enum Effort {
     Low,
     /// Balanced token savings. A solid default for agentic work.
     Medium,
-    /// High capability. The API default — identical to omitting effort.
+    /// High capability. The API default on most models — there, identical to
+    /// omitting effort (Sonnet 5.6 defaults to [`Medium`](Self::Medium)).
     High,
     /// Extended capability for long-horizon agentic and coding work. Only
     /// Opus 4.7 and newer. Pair with a large `max_tokens`.
@@ -248,7 +320,7 @@ impl OutputConfig {
     pub fn json_schema(schema: serde_json::Value) -> Self {
         Self {
             format: Some(OutputFormat::JsonSchema(JsonSchemaFormat { schema })),
-            effort: None,
+            ..Default::default()
         }
     }
 
@@ -259,8 +331,8 @@ impl OutputConfig {
     /// [`format`]: Self::format
     pub fn effort(effort: Effort) -> Self {
         Self {
-            format: None,
             effort: Some(effort),
+            ..Default::default()
         }
     }
 
@@ -270,18 +342,31 @@ impl OutputConfig {
         self
     }
 
+    /// Set the [`task_budget`](Self::task_budget), preserving the rest.
+    pub fn with_task_budget(mut self, budget: impl Into<TaskBudget>) -> Self {
+        self.task_budget = Some(budget.into());
+        self
+    }
+
     /// Overlay the set (`Some`) fields of `other` onto `self`, leaving
     /// `self`'s untouched. Lets the granular [`Prompt`] builders compose
     /// [`format`](Self::format) and [`effort`](Self::effort) in any order.
     ///
     /// [`Prompt`]: crate::Prompt
     pub(crate) fn overlay(&mut self, other: OutputConfig) {
-        let OutputConfig { format, effort } = other;
+        let OutputConfig {
+            format,
+            effort,
+            task_budget,
+        } = other;
         if format.is_some() {
             self.format = format;
         }
         if effort.is_some() {
             self.effort = effort;
+        }
+        if task_budget.is_some() {
+            self.task_budget = task_budget;
         }
     }
 
@@ -305,7 +390,7 @@ impl From<JsonSchemaFormat> for OutputConfig {
     fn from(format: JsonSchemaFormat) -> Self {
         Self {
             format: Some(OutputFormat::JsonSchema(format)),
-            effort: None,
+            ..Default::default()
         }
     }
 }
@@ -313,6 +398,12 @@ impl From<JsonSchemaFormat> for OutputConfig {
 impl From<Effort> for OutputConfig {
     fn from(effort: Effort) -> Self {
         Self::effort(effort)
+    }
+}
+
+impl From<TaskBudget> for OutputConfig {
+    fn from(budget: TaskBudget) -> Self {
+        Self::default().with_task_budget(budget)
     }
 }
 
@@ -333,7 +424,7 @@ impl From<OutputFormat> for OutputConfig {
     fn from(format: OutputFormat) -> Self {
         Self {
             format: Some(format),
-            effort: None,
+            ..Default::default()
         }
     }
 }
@@ -695,6 +786,27 @@ mod tests {
         );
     }
 
+    /// The body the API took on 2026-12-23 (`requests/task_budget.json`).
+    #[test]
+    fn task_budget_matches_the_captured_request() {
+        let captured: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test/data/requests/task_budget.json"
+        ))
+        .unwrap();
+        let config = OutputConfig::effort(Effort::Low)
+            .with_task_budget(TaskBudget::tokens(20_000).remaining(15_000));
+        let sent = serde_json::to_value(&config).unwrap();
+        assert_eq!(sent, captured["output_config"]);
+        assert_eq!(
+            serde_json::from_value::<OutputConfig>(sent).unwrap(),
+            config
+        );
+        assert_eq!(
+            serde_json::to_value(TaskBudget::from(20_000)).unwrap(),
+            json!({"type": "tokens", "total": 20_000})
+        );
+    }
+
     #[test]
     fn overlay_composes_format_and_effort() {
         // format set first, effort overlaid: both survive.
@@ -708,6 +820,12 @@ mod tests {
         cfg.overlay(OutputConfig::json_schema(json!({"type": "object"})));
         assert!(cfg.format.is_some());
         assert_eq!(cfg.effort, Some(Effort::Max));
+
+        // A budget joins both, and nothing it leaves unset is lost.
+        cfg.overlay(TaskBudget::tokens(20_000).into());
+        assert_eq!(cfg.task_budget, Some(TaskBudget::from(20_000)));
+        assert_eq!(cfg.effort, Some(Effort::Max));
+        assert!(cfg.format.is_some());
     }
 
     #[test]

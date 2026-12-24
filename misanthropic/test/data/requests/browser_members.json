@@ -1,0 +1,32 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 4000,
+  "thinking": {
+    "type": "disabled"
+  },
+  "tools": [
+    {
+      "type": "browser_toolset_20260801",
+      "configs": {
+        "javascript_exec": {
+          "enabled": true
+        },
+        "file_upload": {
+          "enabled": true
+        },
+        "read_console": {
+          "enabled": true
+        },
+        "read_network": {
+          "enabled": true
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "This is a tool-call test; tab-1 is open and shows elements ref_1 to ref_9. In one turn, as one batch, call each of these tools exactly once, filling in every optional parameter with a plausible value: close_tab, double_click, file_upload, find, form_input, get_page_text, hold_key, hover, javascript_exec, key, left_click, left_click_drag, left_mouse_down, left_mouse_up, list_tabs, middle_click, mouse_move, navigate, new_tab, read_console, read_network, read_page, right_click, screenshot, scroll, scroll_to, switch_tab, triple_click, type, wait, zoom"
+    }
+  ]
+}

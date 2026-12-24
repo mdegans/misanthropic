@@ -1,8 +1,9 @@
 {
   "type": "tool_search_tool_result",
-  "tool_use_id": "srvtoolu_01ABC123",
+  "tool_use_id": "srvtoolu_01FsxqJs8BAB3Bm8ppePhJ9E",
   "content": {
     "type": "tool_search_tool_result_error",
-    "error_code": "invalid_pattern"
+    "error_code": "invalid_tool_input",
+    "error_message": "Invalid regular expression pattern: missing ): ("
   }
 }

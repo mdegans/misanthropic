@@ -55,7 +55,9 @@ pub fn derive_tool_args(input: TokenStream) -> TokenStream {
 /// Tag each tool method `#[method]`; it must be an `async fn` taking `&mut
 /// self` and exactly one further argument — its `Args` type (deriving
 /// `serde::Deserialize` + `schemars::JsonSchema`) — and returning
-/// `Result<Content<'static>, Content<'static>>`. The macro keeps your fns as
+/// `Result<Content, Content>`. A method that needs the id of the call it
+/// answers, say to name it when its background work completes, adds a
+/// `#[call_id]` parameter: a `Cow<'static, str>`. The macro keeps your fns as
 /// real inherent methods and generates a thin `Method` per fn that delegates
 /// to them, plus the `Methods` impl. The tool `NAME` defaults to the self
 /// type's ident; override with `#[tool(name = "…")]`. Add `flat` to put
@@ -77,7 +79,12 @@ pub fn derive_tool_args(input: TokenStream) -> TokenStream {
 ///     /// Take a note.
 ///     #[method]
 ///     async fn push(&mut self, args: Push)
-///         -> Result<Content<'static>, Content<'static>> { /* … */ }
+///         -> Result<Content, Content> { /* … */ }
+///
+///     /// Index the notes in the background.
+///     #[method]
+///     async fn index(&mut self, args: Index, #[call_id] id: Cow<'static, str>)
+///         -> Result<Content, Content> { /* … */ }
 /// }
 /// ```
 #[proc_macro_attribute]

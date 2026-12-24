@@ -1,0 +1,21 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 2000,
+  "messages": [
+    {
+      "role": "user",
+      "content": "I am building a recipe app. Name the main entities in the data model."
+    },
+    {
+      "role": "assistant",
+      "content": "Recipe, Ingredient, Step."
+    },
+    {
+      "role": "user",
+      "content": "Good. Suggest three field names for Recipe."
+    }
+  ],
+  "compaction": {
+    "type": "summarize"
+  }
+}

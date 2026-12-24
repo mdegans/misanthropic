@@ -1,0 +1,25 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 400,
+  "container": {
+    "skills": [
+      {
+        "type": "custom",
+        "skill_id": "skill_01B13GMeNCmaCW5GANq19SkY",
+        "version": "skver_01TAnJ28UEfNdbpYAMmMZdmE"
+      }
+    ]
+  },
+  "tools": [
+    {
+      "type": "code_execution_20250825",
+      "name": "code_execution"
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Read your zorblax-greeting skill, then greet Zorblax in one line."
+    }
+  ]
+}

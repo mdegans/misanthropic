@@ -1,0 +1,1 @@
+{"type":"error","error":{"type":"invalid_request_error","message":"messages.4.content.1.tool_result: content cannot be empty if `is_error` is true"},"request_id":"req_011CSYNTHETICSYNTHETIC00"}

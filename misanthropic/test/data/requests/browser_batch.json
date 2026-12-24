@@ -1,0 +1,23 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 1024,
+  "thinking": {
+    "type": "disabled"
+  },
+  "tools": [
+    {
+      "type": "browser_toolset_20260801",
+      "configs": {
+        "read_console": {
+          "enabled": true
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "In one turn, as one batch: navigate to https://example.com, read the page's interactive elements, open a new tab, scroll down at (200, 300), then take a screenshot. Do nothing else."
+    }
+  ]
+}

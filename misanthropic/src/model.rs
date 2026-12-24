@@ -11,96 +11,139 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IntoDeserializer};
 use std::time::SystemTime;
 
-use crate::prompt::Effort;
+use crate::{Page, page, prompt::Effort};
 
 /// All available models, as returned by
-/// [`Client::models`](crate::Client::models) — a thin wrapper over a `Vec` of
-/// [`ModelInfo`] that [`Deref`](std::ops::Deref)s (and
-/// [`DerefMut`](std::ops::DerefMut)s) to it.
+/// [`Client::models`](crate::Client::models): a [`Page`] of [`ModelInfo`],
+/// so it derefs to a `Vec` and can be collected from an iterator, e.g. to
+/// mock a list in a test.
+pub type Models = Page<ModelInfo>;
+
+/// Which [`Page`] of the [model list] to fetch: a [`page::Query`], and the
+/// [`Lifecycle`] stages to list. [`Client::models_page`] takes either.
 ///
-/// The wire response nests the list under a `data` key, so this is a struct
-/// rather than a bare `Vec`. [`data`](Self::data) is public and the type is
-/// [`FromIterator`] / [`From<Vec>`](From) so tests can mock a model list
-/// without round-tripping through JSON — e.g.
-/// `[info(Id::Opus48, …)].into_iter().collect::<Models>()`.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    Serialize,
-    Deserialize,
-    derive_more::Deref,
-    derive_more::DerefMut,
-)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+/// ```rust
+/// # use misanthropic::model::{Lifecycle, Query};
+/// let retired = Query::default().lifecycle(Lifecycle::Retired).limit(100);
+/// ```
+///
+/// [model list]: <https://platform.claude.com/docs/en/api/models/list>
+/// [`Client::models_page`]: crate::Client
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Models {
-    /// List of available models.
-    pub data: Vec<ModelInfo>,
+pub struct Query {
+    /// How many, and from where.
+    pub page: page::Query,
+    /// The stages to list. When empty, the API lists
+    /// [`Active`](Lifecycle::Active) and
+    /// [`Deprecated`](Lifecycle::Deprecated) models.
+    pub lifecycle: Vec<Lifecycle>,
 }
 
-impl FromIterator<ModelInfo> for Models {
-    fn from_iter<I: IntoIterator<Item = ModelInfo>>(iter: I) -> Self {
+impl Query {
+    /// List models in this [stage](Self::lifecycle), and in any added
+    /// before.
+    pub fn lifecycle(mut self, stage: Lifecycle) -> Self {
+        self.lifecycle.push(stage);
+        self
+    }
+
+    /// Set the number of models per page. See [`page::Query::limit`].
+    pub fn limit(mut self, limit: impl Into<Option<u16>>) -> Self {
+        self.page = self.page.limit(limit);
+        self
+    }
+
+    /// Start right after the model with this id. See
+    /// [`page::Query::after`].
+    pub fn after(mut self, id: impl Into<Cow<'static, str>>) -> Self {
+        self.page = self.page.after(id);
+        self
+    }
+
+    /// End right before the model with this id. See
+    /// [`page::Query::before`].
+    pub fn before(mut self, id: impl Into<Cow<'static, str>>) -> Self {
+        self.page = self.page.before(id);
+        self
+    }
+
+    /// The same query for the page after `models`, or `None` on the last.
+    /// Unlike [`Page::next`], it keeps the stages and the limit.
+    ///
+    /// ```no_run
+    /// # use misanthropic::model::{Lifecycle, Query};
+    /// # #[cfg(feature = "client")]
+    /// # async fn list(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// let mut query = Some(Query::default().lifecycle(Lifecycle::Retired));
+    /// while let Some(asked) = query {
+    ///     let models = client.models_page(asked.clone()).await?;
+    ///     for info in &models {
+    ///         println!("{}: {:?}", info.id, info.retires_at);
+    ///     }
+    ///     query = asked.next(&models);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn next(mut self, models: &Models) -> Option<Self> {
+        self.page.cursor = models.next()?.cursor;
+        Some(self)
+    }
+
+    /// Set this in `url`'s query string, as [`page::Query`]'s does.
+    #[cfg(feature = "client")]
+    pub(crate) fn append_to(&self, url: &mut reqwest::Url) {
+        self.page.append_to(url);
+        const STAGE: &str = "lifecycle[]";
+        let stages = self.lifecycle.iter().map(|s| (STAGE, s.name().into()));
+        page::set_query(url, &[STAGE], stages);
+    }
+}
+
+impl From<page::Query> for Query {
+    fn from(page: page::Query) -> Self {
         Self {
-            data: iter.into_iter().collect(),
+            page,
+            lifecycle: Vec::new(),
         }
     }
 }
 
-impl From<Vec<ModelInfo>> for Models {
-    fn from(data: Vec<ModelInfo>) -> Self {
-        Self { data }
-    }
-}
-
-impl IntoIterator for Models {
-    type Item = ModelInfo;
-    type IntoIter = std::vec::IntoIter<ModelInfo>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.data.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a Models {
-    type Item = &'a ModelInfo;
-    type IntoIter = std::slice::Iter<'a, ModelInfo>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.data.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut Models {
-    type Item = &'a mut ModelInfo;
-    type IntoIter = std::slice::IterMut<'a, ModelInfo>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.data.iter_mut()
-    }
-}
-
-/// Model information, as returned by [`Client::models`](crate::Client::models).
+/// Model information, as returned by [`Client::models`] and
+/// [`Client::model`]. See [using the Models API].
+///
+/// [`Client::models`]: crate::Client::models
+/// [`Client::model`]: crate::Client::model
+/// [using the Models API]: <https://platform.claude.com/docs/en/models/overview#using-the-models-api>
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct ModelInfo {
     /// Model ID.
     pub id: Model,
     /// Human-readable display name, e.g. `"Claude Opus 4.6"`.
     pub display_name: Cow<'static, str>,
+    /// The model [`Line`] it belongs to, if any: what to group models by,
+    /// rather than parsing their ids.
+    #[serde(default)]
+    pub line: Option<Line>,
     /// What the model supports — see [`Capabilities`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub capabilities: Capabilities,
-    /// Maximum number of input tokens the model accepts.
-    #[serde(default)]
+    /// Maximum number of input tokens the model accepts; `0` when unstated.
+    #[serde(default, deserialize_with = "null_default")]
     pub max_input_tokens: u32,
-    /// Maximum number of tokens the model can generate in a response.
-    #[serde(default)]
+    /// Maximum number of tokens the model can generate in a response; `0`
+    /// when unstated.
+    #[serde(default, deserialize_with = "null_default")]
     pub max_tokens: u32,
     /// Object-type discriminator. Always [`Kind::Model`] here.
     #[serde(default, rename = "type")]
@@ -113,15 +156,64 @@ pub struct ModelInfo {
     )]
     #[serde(with = "crate::timestamp")]
     pub created_at: SystemTime,
+    /// Whether the model can still be used — see [`Lifecycle`].
+    #[serde(default)]
+    pub lifecycle: Lifecycle,
+    /// When the model was last deprecated; `None` while it is
+    /// [`Active`](Lifecycle::Active).
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(with = "Option<crate::json_schema::DateTime>")
+    )]
+    #[serde(default, with = "crate::timestamp::option")]
+    pub deprecated_at: Option<SystemTime>,
+    /// When the model is scheduled to retire, if it is. The date can move,
+    /// and one in the past does not mean it has retired:
+    /// [`lifecycle`](Self::lifecycle) does.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(with = "Option<crate::json_schema::DateTime>")
+    )]
+    #[serde(default, with = "crate::timestamp::option")]
+    pub retires_at: Option<SystemTime>,
+    /// The models a request to this one can name as [fallbacks]; none, if it
+    /// can have no fallback. `None` when unstated, as it is unless the client
+    /// sends [`Beta::ServerSideFallback`].
+    ///
+    /// [fallbacks]: crate::Prompt::fallbacks
+    /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
+    // The beta reference has the field and does not mention the flag, without
+    // which the API leaves it out (probed 2026-12-23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_fallback_models: Option<Vec<Model>>,
+}
+
+/// `null` as the default: the docs allow it for [`ModelInfo`]'s capabilities
+/// and token ceilings, and one such model must not fail a whole list.
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl ModelInfo {
-    /// Construction path for inference *providers* — a local engine
+    /// Construction path for tests and inference *providers* — a local engine
     /// advertising itself through [`Transport::models`] rather than
     /// deserializing the `/v1/models` response. Everything not passed
     /// defaults: [`Capabilities::default`], token ceilings `0` (meaning
-    /// "unstated" — see [`satisfies`](Self::satisfies)), [`Kind::Model`],
-    /// and a `created_at` of the Unix epoch (the provider-side "no date").
+    /// "unstated" — see [`satisfies`](Self::satisfies)), [`Kind::Model`], no
+    /// [`Line`], [`Lifecycle::Active`], and a `created_at` of the Unix epoch
+    /// (the provider-side "no date").
+    ///
+    /// ```rust
+    /// # use misanthropic::{Id, ModelInfo, model::Line};
+    /// let info = ModelInfo::new(Id::Opus56, "Claude Opus 5.6")
+    ///     .line(Line::Opus)
+    ///     .max_input_tokens(1_000_000)
+    ///     .max_tokens(128_000);
+    /// ```
     ///
     /// [`Transport::models`]: crate::Transport::models
     pub fn new(
@@ -131,20 +223,85 @@ impl ModelInfo {
         Self {
             id: id.into(),
             display_name: display_name.into(),
+            line: None,
             capabilities: Capabilities::default(),
             max_input_tokens: 0,
             max_tokens: 0,
             kind: Kind::default(),
             created_at: SystemTime::UNIX_EPOCH,
+            lifecycle: Lifecycle::default(),
+            deprecated_at: None,
+            retires_at: None,
+            allowed_fallback_models: None,
         }
+    }
+
+    /// Set the [`line`](Self::line).
+    pub fn line(mut self, line: impl Into<Option<Line>>) -> Self {
+        self.line = line.into();
+        self
+    }
+
+    /// Set the [`capabilities`](Self::capabilities).
+    pub fn capabilities(mut self, capabilities: Capabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Set [`max_input_tokens`](Self::max_input_tokens).
+    pub fn max_input_tokens(mut self, tokens: u32) -> Self {
+        self.max_input_tokens = tokens;
+        self
+    }
+
+    /// Set [`max_tokens`](Self::max_tokens).
+    pub fn max_tokens(mut self, tokens: u32) -> Self {
+        self.max_tokens = tokens;
+        self
+    }
+
+    /// Set [`created_at`](Self::created_at).
+    pub fn created_at(mut self, at: impl Into<SystemTime>) -> Self {
+        self.created_at = at.into();
+        self
+    }
+
+    /// Set the [`lifecycle`](Self::lifecycle).
+    pub fn lifecycle(mut self, lifecycle: Lifecycle) -> Self {
+        self.lifecycle = lifecycle;
+        self
+    }
+
+    /// Set [`deprecated_at`](Self::deprecated_at).
+    pub fn deprecated_at(mut self, at: impl Into<Option<SystemTime>>) -> Self {
+        self.deprecated_at = at.into();
+        self
+    }
+
+    /// Set [`retires_at`](Self::retires_at).
+    pub fn retires_at(mut self, at: impl Into<Option<SystemTime>>) -> Self {
+        self.retires_at = at.into();
+        self
+    }
+
+    /// Set [`allowed_fallback_models`](Self::allowed_fallback_models).
+    pub fn allowed_fallback_models<I>(mut self, models: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Model>,
+    {
+        self.allowed_fallback_models =
+            Some(models.into_iter().map(Into::into).collect());
+        self
     }
 
     /// Whether this *offered* model (as returned by
     /// [`Client::models`](crate::Client::models)) meets a `requested` spec:
     /// same [`id`](Self::id) and [`kind`](Self::kind), token ceilings at least
     /// as high, and [`Capabilities::satisfies`] for the rest.
-    /// [`display_name`](Self::display_name) and [`created_at`](Self::created_at)
-    /// are ignored.
+    /// The rest ([`display_name`](Self::display_name), [`line`](Self::line),
+    /// [`lifecycle`](Self::lifecycle), the dates and the fallbacks) is
+    /// ignored.
     ///
     /// A `requested` token ceiling of `0` means "no requirement"; an *offered*
     /// `0` (e.g. an older response that omitted the field) meets only a `0`
@@ -173,19 +330,127 @@ pub enum Kind {
     Model,
 }
 
+/// The line a [`ModelInfo`] belongs to: `opus` for both Claude Opus 4.5 and
+/// Claude Opus 5.6.
+#[derive(
+    Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "ModelLine"))]
+pub enum Line {
+    /// Haiku, the fastest and cheapest.
+    Haiku,
+    /// Sonnet, between Haiku and Opus.
+    Sonnet,
+    /// Opus.
+    Opus,
+    /// Fable, above Opus in capability.
+    Fable,
+    /// Mythos: Fable for approved organizations.
+    Mythos,
+    /// A line this crate doesn't know, by its wire name.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+
+impl Line {
+    /// The wire name, e.g. `"opus"`.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Haiku => "haiku",
+            Self::Sonnet => "sonnet",
+            Self::Opus => "opus",
+            Self::Fable => "fable",
+            Self::Mythos => "mythos",
+            Self::Custom(name) => name,
+        }
+    }
+}
+
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Where a [`ModelInfo`] is in its life. See [model deprecations].
+///
+/// [model deprecations]: <https://platform.claude.com/docs/en/about-claude/model-deprecations>
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "ModelLifecycle"))]
+pub enum Lifecycle {
+    /// Available, and not scheduled for retirement.
+    #[default]
+    Active,
+    /// Still callable by organizations that already use it, but headed for
+    /// retirement: see [`ModelInfo::retires_at`].
+    Deprecated,
+    /// Gone: requests that name it fail. [`Client::models`] does not list
+    /// these; a [`Query`] for this stage does.
+    ///
+    /// [`Client::models`]: crate::Client::models
+    Retired,
+    /// A stage this crate doesn't know, by its wire name.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+
+impl Lifecycle {
+    /// The wire name, e.g. `"active"`.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Active => "active",
+            Self::Deprecated => "deprecated",
+            Self::Retired => "retired",
+            Self::Custom(name) => name,
+        }
+    }
+}
+
+impl std::fmt::Display for Lifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// Whether a single model [`Capability`] is supported — the leaf node of the
 /// [`Capabilities`] tree, a bare `{ "supported": bool }`.
 ///
 /// Compares against `bool` for sugar, so `caps.pdf_input == true` reads
-/// straight through to [`supported`](Self::supported).
+/// straight through to [`supported`](Self::supported). A `null` reads as
+/// unsupported.
 #[derive(
     Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
 )]
+#[serde(from = "Option<CapabilityRepr>")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Capability {
     /// Whether the capability is supported.
     pub supported: bool,
+}
+
+/// [`Capability`] as the wire sends it, or `null`: the docs allow that for a
+/// context-management strategy or an effort level.
+#[derive(Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "Capability", inline))]
+struct CapabilityRepr {
+    /// Whether the capability is supported.
+    supported: bool,
+}
+
+impl From<Option<CapabilityRepr>> for Capability {
+    fn from(repr: Option<CapabilityRepr>) -> Self {
+        repr.is_some_and(|repr| repr.supported).into()
+    }
 }
 
 impl From<bool> for Capability {
@@ -224,7 +489,8 @@ impl Capability {
 /// Whether `offered` meets every entry `requested` marks supported: each such
 /// key must be present and supported in `offered`. Keys the requester didn't
 /// ask for impose nothing. The leaf rule behind the map-bearing capabilities
-/// ([`ContextManagement`], [`EffortSupport`], [`ThinkingSupport`]).
+/// ([`CompactionSupport`], [`ContextManagement`], [`EffortSupport`],
+/// [`ServerToolSupport`], [`ThinkingSupport`]).
 fn map_satisfies<K: Ord>(
     offered: &BTreeMap<K, Capability>,
     requested: &BTreeMap<K, Capability>,
@@ -244,15 +510,34 @@ fn map_satisfies<K: Ord>(
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Capabilities {
+    /// [Async tools] support: the [`Wait`](crate::tool::Wait) tool, a
+    /// [running](crate::tool::Result::running) tool result, and later results
+    /// for the same call.
+    ///
+    /// [Async tools]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools>
+    #[serde(default)]
+    pub async_tools: Capability,
     /// [Message Batches](crate::Client::batch) support.
     #[serde(default)]
     pub batch: Capability,
     /// Citations support.
     #[serde(default)]
     pub citations: Capability,
-    /// Server-side code-execution tool support.
+    /// Whether code the model runs can call the request's other tools, as in
+    /// [programmatic tool calling]. Support for the code execution tool
+    /// itself is `code_execution` in [`server_tools`](Self::server_tools).
+    ///
+    /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     #[serde(default)]
     pub code_execution: Capability,
+    /// Support for [compaction] on request, and its types. `None` when
+    /// unstated, as it is unless the client sends [`Beta::CompactOnDemand`].
+    ///
+    /// [compaction]: crate::Prompt::compaction
+    /// [`Beta::CompactOnDemand`]: crate::Beta::CompactOnDemand
+    // As `ModelInfo::allowed_fallback_models`: the flag is undocumented here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionSupport>,
     /// Context-management (context editing) support and its strategies.
     #[serde(default)]
     pub context_management: ContextManagement,
@@ -265,6 +550,9 @@ pub struct Capabilities {
     /// PDF input support.
     #[serde(default)]
     pub pdf_input: Capability,
+    /// [Server tool](crate::tool::ServerMethodDef) support, per tool.
+    #[serde(default)]
+    pub server_tools: ServerToolSupport,
     /// Structured-output support.
     #[serde(default)]
     pub structured_outputs: Capability,
@@ -279,19 +567,53 @@ impl Capabilities {
     /// per-strategy/level/type subset checks for the map-bearing ones).
     /// Capabilities the requester didn't ask for impose nothing.
     pub fn satisfies(&self, requested: &Capabilities) -> bool {
-        self.batch.satisfies(&requested.batch)
+        self.async_tools.satisfies(&requested.async_tools)
+            && self.batch.satisfies(&requested.batch)
             && self.citations.satisfies(&requested.citations)
             && self.code_execution.satisfies(&requested.code_execution)
+            && requested.compaction.as_ref().is_none_or(|requested| {
+                self.compaction
+                    .as_ref()
+                    .unwrap_or(&CompactionSupport::default())
+                    .satisfies(requested)
+            })
             && self
                 .context_management
                 .satisfies(&requested.context_management)
             && self.effort.satisfies(&requested.effort)
             && self.image_input.satisfies(&requested.image_input)
             && self.pdf_input.satisfies(&requested.pdf_input)
+            && self.server_tools.satisfies(&requested.server_tools)
             && self
                 .structured_outputs
                 .satisfies(&requested.structured_outputs)
             && self.thinking.satisfies(&requested.thinking)
+    }
+}
+
+/// Compaction support — the `compaction` capability.
+///
+/// The API reports a flag per type of compaction (`summarize`), kept as an
+/// untyped map so new types don't break parsing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct CompactionSupport {
+    /// Whether compaction is supported at all.
+    #[serde(default)]
+    pub supported: bool,
+    /// Supported types, keyed by their API name.
+    #[serde(flatten)]
+    pub types: BTreeMap<String, Capability>,
+}
+
+impl CompactionSupport {
+    /// Whether this *offered* support meets `requested`: the top-level flag
+    /// follows `requested ⟹ self`, and every [type](Self::types) the
+    /// requester asked for must be offered (see `map_satisfies`).
+    pub fn satisfies(&self, requested: &CompactionSupport) -> bool {
+        (self.supported || !requested.supported)
+            && map_satisfies(&self.types, &requested.types)
     }
 }
 
@@ -351,6 +673,31 @@ impl EffortSupport {
     }
 }
 
+/// [Server tool](crate::tool::ServerMethodDef) support — the `server_tools`
+/// capability. An organization can still have a supported tool turned off.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct ServerToolSupport {
+    /// Whether at least one server tool is supported.
+    #[serde(default)]
+    pub supported: bool,
+    /// Supported tools (`code_execution`, `web_search`), keyed by name:
+    /// whether the model takes at least one version of the tool.
+    #[serde(flatten)]
+    pub tools: BTreeMap<String, Capability>,
+}
+
+impl ServerToolSupport {
+    /// Whether this *offered* support meets `requested`: the top-level flag
+    /// follows `requested ⟹ self`, and every [tool](Self::tools) the
+    /// requester asked for must be offered (see `map_satisfies`).
+    pub fn satisfies(&self, requested: &ServerToolSupport) -> bool {
+        (self.supported || !requested.supported)
+            && map_satisfies(&self.tools, &requested.tools)
+    }
+}
+
 /// Extended-[`thinking`](crate::prompt::Thinking) support — the `thinking`
 /// capability.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -360,7 +707,8 @@ pub struct ThinkingSupport {
     /// Whether extended thinking is supported.
     #[serde(default)]
     pub supported: bool,
-    /// Supported thinking types (e.g. `adaptive`, `enabled`), keyed by name.
+    /// The `type`s of [`Thinking`](crate::prompt::Thinking) the model accepts
+    /// (`adaptive`, `enabled`, `disabled`, `between_tools`), keyed by name.
     #[serde(default)]
     pub types: BTreeMap<String, Capability>,
 }
@@ -480,9 +828,11 @@ impl<T> From<T> for Model
 where
     T: Into<Cow<'static, str>>,
 {
-    fn from(s: T) -> Self {
-        // Unwrap can't panic because we have a catch-all variant.
-        serde_json::from_str(&format!("\"{}\"", s.into())).unwrap()
+    fn from(name: T) -> Self {
+        let name = name.into();
+        let id: Result<Id, serde::de::value::Error> =
+            Id::deserialize(name.as_ref().into_deserializer());
+        id.map_or_else(|_| Model::Custom(name), Model::Anthropic)
     }
 }
 
@@ -913,6 +1263,164 @@ mod tests {
         assert_eq!(round.kind, Kind::Model);
     }
 
+    /// Live (2026-12-23): `GET /v1/models` as it is, every field kept, and
+    /// every id one this crate knows.
+    #[test]
+    fn captured_models_round_trip() {
+        let models: Models = crate::utils::roundtrip(include_str!(
+            "../test/data/models/list.response.json"
+        ));
+        assert!(!models.has_more && models.next().is_none());
+        assert_eq!(models.first_id.as_deref(), Some(models[0].id.name()));
+        for info in &models {
+            assert!(matches!(info.id, Model::Anthropic(_)), "{}", info.id);
+            assert!(!matches!(info.line, None | Some(Line::Custom(_))));
+            assert!(!matches!(info.lifecycle, Lifecycle::Custom(_)));
+        }
+
+        let find = |id: Id| models.iter().find(|m| m.id == id).unwrap();
+        // The one deprecated model of the day.
+        let opus45 = find(Id::Opus45_20251101);
+        assert_eq!(opus45.lifecycle, Lifecycle::Deprecated);
+        assert!(opus45.deprecated_at < opus45.retires_at);
+        // Haiku 4.5 runs the code execution tool, but code there can't call
+        // other tools: the two capabilities the release notes tell apart.
+        let haiku45 = &find(Id::Haiku45_20251001).capabilities;
+        assert!(haiku45.server_tools.tools["code_execution"].supported);
+        assert!(!haiku45.code_execution.supported);
+        assert!(!haiku45.async_tools.supported);
+        let sonnet55 = &find(Id::Sonnet55).capabilities;
+        assert!(sonnet55.async_tools.supported);
+        assert!(sonnet55.thinking.types["between_tools"].supported);
+        assert!(!sonnet55.thinking.types["disabled"].supported);
+    }
+
+    /// Live (2026-12-23), with the flags `compact-2026-09-04` and
+    /// `server-side-fallback-2026-07-01`: each adds its field.
+    #[test]
+    fn captured_beta_models_round_trip() {
+        let models: Models = crate::utils::roundtrip(include_str!(
+            "../test/data/models/list_beta.response.json"
+        ));
+        let sonnet = &models[0];
+        assert_eq!(
+            sonnet.allowed_fallback_models.as_deref().unwrap(),
+            [Id::Sonnet5, Id::Sonnet55]
+        );
+        let compaction = sonnet.capabilities.compaction.as_ref().unwrap();
+        assert!(compaction.supported);
+        assert!(compaction.types["summarize"].supported);
+    }
+
+    #[test]
+    fn unstated_compaction_meets_only_a_request_without_it() {
+        let unstated = Capabilities::default();
+        let wants = Capabilities {
+            compaction: Some(CompactionSupport {
+                supported: true,
+                types: [("summarize".into(), true.into())].into(),
+            }),
+            ..Default::default()
+        };
+        assert!(!unstated.satisfies(&wants));
+        assert!(wants.satisfies(&wants) && wants.satisfies(&unstated));
+        let unsupported = Capabilities {
+            compaction: Some(CompactionSupport::default()),
+            ..Default::default()
+        };
+        assert!(unstated.satisfies(&unsupported));
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_query_is_a_query_string() {
+        let ask = |query: Query| {
+            let mut url = reqwest::Url::parse("https://x.example/m").unwrap();
+            query.append_to(&mut url);
+            url.query().map(str::to_owned)
+        };
+        assert_eq!(ask(Query::default()), None);
+        assert_eq!(
+            ask(page::Query::default().limit(5).into()),
+            Some("limit=5".into())
+        );
+        // Escaped brackets, as captured.
+        assert_eq!(
+            ask(Query::default()
+                .lifecycle(Lifecycle::Retired)
+                .lifecycle(Lifecycle::Active)
+                .limit(2)),
+            Some(
+                "limit=2&lifecycle%5B%5D=retired&lifecycle%5B%5D=active".into()
+            )
+        );
+    }
+
+    /// Live (2026-12-23): `GET /v1/models/claude-haiku-4-5`, an alias,
+    /// answers with the dated id.
+    #[test]
+    fn captured_model_round_trips() {
+        let info: ModelInfo = crate::utils::roundtrip(include_str!(
+            "../test/data/models/retrieve.response.json"
+        ));
+        assert_eq!(info.id, Id::Haiku45_20251001);
+        assert_eq!(info.line, Some(Line::Haiku));
+    }
+
+    /// Documented as nullable, though no captured model has one: a `null`
+    /// reads as unstated or unsupported, and doesn't fail the list.
+    #[test]
+    fn nulls_read_as_unstated() {
+        let info: ModelInfo = serde_json::from_value(serde_json::json!({
+            "type": "model",
+            "id": "claude-future",
+            "display_name": "Claude Future",
+            "created_at": "2030-01-01T00:00:00Z",
+            "line": null,
+            "capabilities": null,
+            "max_input_tokens": null,
+            "max_tokens": null,
+        }))
+        .unwrap();
+        assert_eq!(info.capabilities, Capabilities::default());
+        assert_eq!((info.max_input_tokens, info.max_tokens), (0, 0));
+
+        let caps: Capabilities = serde_json::from_value(serde_json::json!({
+            "effort": { "supported": true, "xhigh": null },
+        }))
+        .unwrap();
+        assert!(!caps.effort.levels[&Effort::XHigh].supported);
+    }
+
+    /// A line or stage added later round-trips instead of failing the list.
+    #[test]
+    fn unknown_lines_and_stages_round_trip() {
+        let saga: Line = crate::utils::roundtrip(r#""saga""#);
+        assert_eq!(saga, Line::Custom("saga".into()));
+        assert_eq!(saga.to_string(), "saga");
+        let opus: Line = crate::utils::roundtrip(r#""opus""#);
+        assert_eq!(opus, Line::Opus);
+        let stage: Lifecycle = crate::utils::roundtrip(r#""preview""#);
+        assert_eq!(stage, Lifecycle::Custom("preview".into()));
+        for stage in [
+            Lifecycle::Active,
+            Lifecycle::Deprecated,
+            Lifecycle::Retired,
+            stage,
+        ] {
+            assert_eq!(serde_json::to_value(&stage).unwrap(), stage.name());
+        }
+        for line in [
+            Line::Haiku,
+            Line::Sonnet,
+            Line::Opus,
+            Line::Fable,
+            Line::Mythos,
+        ] {
+            assert_eq!(serde_json::to_value(&line).unwrap(), line.name());
+        }
+    }
+
     #[test]
     fn test_model_capabilities_default_when_absent() {
         // An older-shape entry with no `capabilities` / token limits still
@@ -934,16 +1442,9 @@ mod tests {
     /// A minimal [`ModelInfo`] for negotiation tests: given `id`, default caps,
     /// and the given token ceilings.
     fn info(id: Id, max_input_tokens: u32, max_tokens: u32) -> ModelInfo {
-        ModelInfo {
-            id: id.into(),
-            display_name: "test".into(),
-            capabilities: Capabilities::default(),
-            max_input_tokens,
-            max_tokens,
-            kind: Kind::Model,
-            created_at: crate::timestamp::parse("2026-01-01T00:00:00Z")
-                .unwrap(),
-        }
+        ModelInfo::new(id, "test")
+            .max_input_tokens(max_input_tokens)
+            .max_tokens(max_tokens)
     }
 
     #[test]
@@ -1014,6 +1515,18 @@ mod tests {
             .context_management
             .strategies
             .insert("compact_20260112".into(), true.into());
+        assert!(offered.satisfies(&requested));
+
+        // So with a server tool.
+        requested
+            .server_tools
+            .tools
+            .insert("web_search".into(), true.into());
+        assert!(!offered.satisfies(&requested));
+        offered
+            .server_tools
+            .tools
+            .insert("web_search".into(), true.into());
         assert!(offered.satisfies(&requested));
 
         // Effort levels are keyed by the typed `Effort`.
@@ -1106,6 +1619,14 @@ mod tests {
             );
             // The wire string parses back to the known variant (not Custom).
             assert_eq!(Model::from(wire), anthropic, "from({wire:?})");
+        }
+    }
+
+    /// Any string at all is a model's name, and is kept as it is.
+    #[test]
+    fn a_name_json_would_escape_is_kept() {
+        for name in ["", "a\"b", r"a\b", r"a\n", "a\nb\0", "llama3:8b"] {
+            assert_eq!(Model::from(name), Model::Custom(name.into()));
         }
     }
 

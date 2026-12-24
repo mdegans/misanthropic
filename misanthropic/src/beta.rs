@@ -27,18 +27,188 @@ pub enum Beta {
     ///
     /// [`Thinking::enabled`]: crate::prompt::Thinking
     InterleavedThinking,
+    /// `fast-mode-2026-02-01`: [`Speed::Fast`] on the models that still gate
+    /// it (Opus 5, in research preview). The models with [fast mode]
+    /// generally available need no flag, and accept this one.
+    ///
+    /// [`Speed::Fast`]: crate::prompt::Speed::Fast
+    /// [fast mode]: <https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability>
+    FastMode,
+    /// `server-side-fallback-2026-07-01`: [`Prompt::fallbacks`]. Without it
+    /// the API rejects the field, and a [`Block::Fallback`] sent back.
+    ///
+    /// [`Prompt::fallbacks`]: crate::Prompt::fallbacks
+    /// [`Block::Fallback`]: crate::prompt::message::Block::Fallback
+    ServerSideFallback,
+    /// `resumption-2026-10-08`: [`Prompt::resumption`] and
+    /// [`Prompt::server_timeout_minutes`].
+    ///
+    /// [`Prompt::resumption`]: crate::Prompt::resumption
+    /// [`Prompt::server_timeout_minutes`]: crate::Prompt::server_timeout_minutes
+    Resumption,
+    /// `context-management-2025-06-27`: [context editing], for a
+    /// [`Prompt::context_management`] with [`ClearToolUses`] or
+    /// [`ClearThinking`].
+    ///
+    /// [context editing]: <https://platform.claude.com/docs/en/build-with-claude/context-editing>
+    /// [`Prompt::context_management`]: crate::Prompt::context_management
+    /// [`ClearToolUses`]: crate::prompt::ClearToolUses
+    /// [`ClearThinking`]: crate::prompt::ClearThinking
+    ContextManagement,
+    /// `compact-2026-01-12`: [compaction at a token threshold], for a
+    /// [`Prompt::context_management`] with [`Compact`]. It covers
+    /// [`ClearToolUses`] too, but not [`ClearThinking`].
+    ///
+    /// [compaction at a token threshold]: <https://platform.claude.com/docs/en/build-with-claude/compaction-threshold>
+    /// [`Prompt::context_management`]: crate::Prompt::context_management
+    /// [`Compact`]: crate::prompt::Compact
+    /// [`ClearToolUses`]: crate::prompt::ClearToolUses
+    /// [`ClearThinking`]: crate::prompt::ClearThinking
+    CompactThreshold,
+    /// `compact-2026-09-04`: [compaction on demand], for a request that sets
+    /// [`Prompt::compaction`] and for every later one that carries the
+    /// signed [`Block::Compaction`] it returned.
+    ///
+    /// [compaction on demand]: <https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand>
+    /// [`Prompt::compaction`]: crate::Prompt::compaction
+    /// [`Block::Compaction`]: crate::prompt::message::Block::Compaction
+    CompactOnDemand,
+    /// `mid-conversation-output-config-2026-07-01`: a new effort level
+    /// partway through a conversation, with [`SystemMessage::effort`].
+    ///
+    /// [`SystemMessage::effort`]: crate::prompt::SystemMessage::effort
+    MidConversationOutputConfig,
+    /// `mid-conversation-system-clear-at-2026-08-21`: system messages
+    /// that last for one turn, with [`SystemMessage::clear_at`].
+    ///
+    /// [`SystemMessage::clear_at`]: crate::prompt::SystemMessage::clear_at
+    MidConversationSystemClearAt,
+    /// `task-budgets-2026-03-13`: a [`TaskBudget`] for a whole agentic loop.
+    ///
+    /// [`TaskBudget`]: crate::prompt::TaskBudget
+    TaskBudgets,
+    /// `thinking-binding-controls-2026-08-01`: [`Thinking::block_binding`]
+    /// on the request, and [`input_transformations`] on the response.
+    ///
+    /// [`Thinking::block_binding`]: crate::prompt::Thinking::block_binding
+    /// [`input_transformations`]: crate::response::Message::input_transformations
+    ThinkingBindingControls,
+    /// `thinking-display-titles-2026-12-01`: [`ThinkingDisplay::Titles`].
+    ///
+    /// [`ThinkingDisplay::Titles`]: crate::prompt::ThinkingDisplay::Titles
+    ThinkingDisplayTitles,
+    /// `thinking-display-updates-2026-08-18`: [`ThinkingDisplay::Updates`].
+    ///
+    /// [`ThinkingDisplay::Updates`]: crate::prompt::ThinkingDisplay::Updates
+    ThinkingDisplayUpdates,
+    /// `message-threads-2026-08-12`: [message threads], for requests that set
+    /// [`Prompt::thread`]. Send it on every request of a thread, with the
+    /// same set of other flags.
+    ///
+    /// [message threads]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
+    /// [`Prompt::thread`]: crate::Prompt::thread
+    MessageThreads,
+    /// `mcp-client-2025-11-20`: the [MCP connector], configured by an
+    /// [`McpToolset`]. The three `McpClient*` flags are versions of one
+    /// feature: a request takes **exactly one**, and sending two is a 400.
+    ///
+    /// [MCP connector]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector#mcp-beta-headers>
+    /// [`McpToolset`]: crate::tool::McpToolset
+    McpClient20251120,
+    /// `mcp-client-2026-09-15`: [`McpClient20251120`] plus pinned tool lists.
+    /// A response records each tool list the API fetched in a
+    /// [`Block::McpToolListing`]. Not on Claude Platform on AWS or Microsoft
+    /// Foundry.
+    ///
+    /// [`McpClient20251120`]: Self::McpClient20251120
+    /// [`Block::McpToolListing`]: crate::prompt::message::Block::McpToolListing
+    McpClient20260915,
+    /// `mcp-client-2026-11-21`, the current version:
+    /// [`McpClient20260915`](Self::McpClient20260915) plus the images MCP
+    /// tools return, for the model and in the
+    /// [`Block::McpToolResult`](crate::prompt::message::Block::McpToolResult).
+    McpClient20261121,
+    /// `advisor-tool-2026-03-01`: the [`Advisor`](crate::tool::Advisor) tool,
+    /// and its results in a conversation it is no longer offered to.
+    AdvisorTool,
+    /// `computer-use-2025-11-24`: the `computer_20251124` [computer use
+    /// tool], a `tool::Computer`. The toolset that succeeds it needs no flag.
+    ///
+    /// [computer use tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#earlier-tool-versions>
+    ComputerUse20251124,
+    /// `computer-use-2025-01-24`: the `computer_20250124` one before it, for
+    /// Claude Haiku 4.5.
+    ComputerUse20250124,
+    /// `user-profiles-billing-2026-10-01`: a [`BillingPolicy`], which bills
+    /// the customer behind a user profile. Without the flag the API refuses
+    /// a request that sets one, whoever it bills. Attributing requests to a
+    /// [`UserProfileId`] needs no flag.
+    ///
+    /// [`BillingPolicy`]: crate::prompt::BillingPolicy
+    /// [`UserProfileId`]: crate::UserProfileId
+    UserProfilesBilling,
     /// Any other flag, by its exact id.
     Custom(Cow<'static, str>),
 }
 
 impl Beta {
     /// Every known flag (all variants but [`Custom`](Self::Custom)).
-    pub const KNOWN: &'static [Self] = &[Self::InterleavedThinking];
+    pub const KNOWN: &'static [Self] = &[
+        Self::InterleavedThinking,
+        Self::FastMode,
+        Self::ServerSideFallback,
+        Self::Resumption,
+        Self::ContextManagement,
+        Self::CompactThreshold,
+        Self::CompactOnDemand,
+        Self::MidConversationOutputConfig,
+        Self::MidConversationSystemClearAt,
+        Self::TaskBudgets,
+        Self::ThinkingBindingControls,
+        Self::ThinkingDisplayTitles,
+        Self::ThinkingDisplayUpdates,
+        Self::MessageThreads,
+        Self::McpClient20251120,
+        Self::McpClient20260915,
+        Self::McpClient20261121,
+        Self::AdvisorTool,
+        Self::ComputerUse20251124,
+        Self::ComputerUse20250124,
+        Self::UserProfilesBilling,
+    ];
 
     /// The flag's id as it is sent in the header.
     pub fn name(&self) -> &str {
         match self {
             Self::InterleavedThinking => "interleaved-thinking-2025-05-14",
+            Self::FastMode => "fast-mode-2026-02-01",
+            Self::ServerSideFallback => "server-side-fallback-2026-07-01",
+            Self::Resumption => "resumption-2026-10-08",
+            Self::ContextManagement => "context-management-2025-06-27",
+            Self::CompactThreshold => "compact-2026-01-12",
+            Self::CompactOnDemand => "compact-2026-09-04",
+            Self::MidConversationOutputConfig => {
+                "mid-conversation-output-config-2026-07-01"
+            }
+            Self::MidConversationSystemClearAt => {
+                "mid-conversation-system-clear-at-2026-08-21"
+            }
+            Self::TaskBudgets => "task-budgets-2026-03-13",
+            Self::ThinkingBindingControls => {
+                "thinking-binding-controls-2026-08-01"
+            }
+            Self::ThinkingDisplayTitles => "thinking-display-titles-2026-12-01",
+            Self::ThinkingDisplayUpdates => {
+                "thinking-display-updates-2026-08-18"
+            }
+            Self::MessageThreads => "message-threads-2026-08-12",
+            Self::McpClient20251120 => "mcp-client-2025-11-20",
+            Self::McpClient20260915 => "mcp-client-2026-09-15",
+            Self::McpClient20261121 => "mcp-client-2026-11-21",
+            Self::AdvisorTool => "advisor-tool-2026-03-01",
+            Self::ComputerUse20251124 => "computer-use-2025-11-24",
+            Self::ComputerUse20250124 => "computer-use-2025-01-24",
+            Self::UserProfilesBilling => "user-profiles-billing-2026-10-01",
             Self::Custom(name) => name,
         }
     }

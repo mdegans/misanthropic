@@ -1,0 +1,12 @@
+anthropic-ratelimit-requests-limit: 50
+anthropic-ratelimit-requests-remaining: 49
+anthropic-ratelimit-requests-reset: 2026-12-23T20:05:16Z
+anthropic-fast-input-tokens-limit: 20000
+anthropic-fast-input-tokens-remaining: 20000
+anthropic-fast-input-tokens-reset: 2026-12-23T20:05:17Z
+anthropic-fast-output-tokens-limit: 4000
+anthropic-fast-output-tokens-remaining: 4000
+anthropic-fast-output-tokens-reset: 2026-12-23T20:05:17Z
+request-id: req_011CZkZCu8hGbp5mYRQgUmz9
+anthropic-organization-id: 00000000-0000-0000-0000-000000000000
+anthropic-workspace-id: wrkspc_01AbCdEfGhJkLmNpQrStUvWx

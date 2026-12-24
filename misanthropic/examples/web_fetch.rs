@@ -23,9 +23,9 @@ mod utils;
 use clap::Parser;
 use misanthropic::{
     Client, Id, Prompt,
-    prompt::message::{CitationsConfig, Role},
+    prompt::message::Role,
     response::StopReason,
-    tool::{ServerMethodDef, WebFetch, WebSearch},
+    tool::{WebFetch, WebSearch},
 };
 
 /// Demonstrate the `web_fetch` server tool paired with `web_search`.
@@ -56,15 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .common
         .configure(Prompt::default().model(Id::Haiku45))
         .add_message((Role::User, question))?
-        .add_tool(ServerMethodDef::web_search(WebSearch {
-            max_uses: Some(3),
-            ..Default::default()
-        }))
-        .add_tool(ServerMethodDef::web_fetch(WebFetch {
-            max_uses: Some(5),
-            citations: Some(CitationsConfig { enabled: true }),
-            ..Default::default()
-        }));
+        .add_tool(WebSearch::default().max_uses(3))
+        .add_tool(WebFetch::default().max_uses(5).citations(true));
 
     // Resume on `pause_turn`; otherwise the turn is done.
     let answer = loop {

@@ -52,6 +52,8 @@ reqwest = { version = "0.12", features = [
     "json",
     "stream",
     "http2",
+    # Files API uploads. Brings in `mime_guess` (reqwest's own dependency).
+    "multipart",
 ], default-features = false }
 # Because of a strange issue wiht reqwest::Url missing Deserialize
 url = { version = "2", features = ["serde"] }
@@ -338,6 +340,12 @@ bash-container = [
     "rustls-tls",
     "dep:rcgen",
 ]
+# Typed client-side computer use: the `Command` vocabulary, and the
+# `ComputerToolset` and beta `Computer` definitions. Bring your own executor.
+computer = []
+# Typed client-side browser use: the `Command` vocabulary and the
+# `BrowserToolset` definition. Bring your own executor.
+browser = []
 # OpenAI-compatible types and conversions for use with Ollama and other
 # OpenAI-compatible endpoints.
 openai = []
@@ -422,9 +430,9 @@ json-schema = []
 # API. Implies the features the skills document: `client` (Client / streaming),
 # `derive` (the `#[tool]` macro), the client-executed file tools `memory-fs`
 # (memory + its backend), `text-editor-fs` (text editor + its backend), and
-# `bash-container` (the `DockerSandbox` bash executor), and `chat` (the `Chat`
-# driver).
-__skills = ["client", "derive", "memory-fs", "text-editor-fs", "bash-container", "chat"]
+# `bash-container` (the `DockerSandbox` bash executor), `computer` and `browser`
+# (the toolsets), and `chat` (the `Chat` driver).
+__skills = ["client", "derive", "memory-fs", "text-editor-fs", "bash-container", "chat", "computer", "browser"]
 
 # Integration tests link the lib as an *external* crate, so `cfg(test)` does not
 # reach it — the `test`-gated `derive(PartialEq)` on API types (e.g.
@@ -477,12 +485,27 @@ required-features = ["client"]
 doc-scrape-examples = true
 
 [[example]]
+name = "message_threads"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
 name = "triage_stream"
 required-features = ["client"]
 doc-scrape-examples = true
 
 [[example]]
+name = "advisor"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
 name = "code_execution"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "mcp_connector"
 required-features = ["client"]
 doc-scrape-examples = true
 
@@ -542,12 +565,27 @@ required-features = ["client", "bash-container", "derive", "chat"]
 doc-scrape-examples = true
 
 [[example]]
+name = "files"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "skills"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
 name = "batch_haiku"
 required-features = ["batch"]
 doc-scrape-examples = true
 
 [[example]]
 name = "prompt_caching"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "compaction"
 required-features = ["client"]
 doc-scrape-examples = true
 

@@ -396,10 +396,7 @@ impl ChatStreamAccumulator {
             });
         }
 
-        Some(Message {
-            role: Role::Assistant,
-            content: Content(blocks),
-        })
+        Some(Message::new(Role::Assistant, Content(blocks)))
     }
 }
 
@@ -423,7 +420,13 @@ impl From<&Prompt> for ChatCompletionRequest {
         }
 
         // Conversation messages
-        for msg in &prompt.messages {
+        let last_user = prompt.messages.iter().rposition(|m| m.role.is_user());
+        for (i, msg) in prompt.messages.iter().enumerate() {
+            // OpenAI has no `clear_at`: leave out what Anthropic would no
+            // longer show the model.
+            if msg.is_turn_scoped() && last_user.is_some_and(|last| i < last) {
+                continue;
+            }
             messages.extend(message_to_chat_messages(msg));
         }
 
@@ -563,8 +566,15 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
             Block::Text { text, .. } => {
                 text_parts.push(text.to_string());
             }
+            // It can be all there is of the conversation so far.
+            Block::Compaction {
+                content: Some(summary),
+                ..
+            } => {
+                text_parts.push(summary.to_string());
+            }
             Block::Image { image, .. } => {
-                let data_url = match image {
+                let url = match image {
                     Image::Base64 { media_type, data } => {
                         let mt = match media_type {
                             MediaType::Jpeg => "image/jpeg",
@@ -575,12 +585,11 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
                         format!("data:{};base64,{}", mt, data)
                     }
                     Image::Url { url } => url.to_string(),
+                    // Only Anthropic can read a Files API reference.
+                    Image::File { .. } => continue,
                 };
                 image_parts.push(ChatContentPart::ImageUrl {
-                    image_url: ImageUrl {
-                        url: data_url,
-                        detail: None,
-                    },
+                    image_url: ImageUrl { url, detail: None },
                 });
             }
             Block::ToolUse { call } => {
@@ -605,11 +614,15 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
                     name: None,
                 });
             }
-            // Thought, Document, and server-tool blocks have no OpenAI
-            // chat-completions equivalent in this shim — skip them.
+            // Thought, Document, SearchResult, ContainerUpload and
+            // server-tool blocks have no OpenAI chat-completions equivalent
+            // in this shim — skip them.
             Block::Thought { .. }
             | Block::RedactedThought { .. }
+            | Block::Compaction { content: None, .. }
             | Block::Document { .. }
+            | Block::SearchResult { .. }
+            | Block::ContainerUpload { .. }
             | Block::ServerToolUse { .. }
             | Block::WebSearchToolResult { .. }
             | Block::WebFetchToolResult { .. }
@@ -617,7 +630,13 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
             | Block::CodeExecutionToolResult { .. }
             | Block::BashCodeExecutionToolResult { .. }
             | Block::TextEditorCodeExecutionToolResult { .. }
-            | Block::ToolReference { .. } => {}
+            | Block::ToolReference { .. }
+            | Block::Fallback { .. }
+            | Block::McpToolUse { .. }
+            | Block::McpToolResult { .. }
+            | Block::McpToolListing { .. }
+            | Block::AdvisorToolResult { .. }
+            | Block::BrowserState { .. } => {}
         }
     }
 
@@ -726,10 +745,7 @@ fn chat_message_to_message(msg: ChatMessage) -> Message {
         _ => Role::User,
     };
 
-    Message {
-        role,
-        content: Content(blocks),
-    }
+    Message::new(role, Content(blocks))
 }
 
 fn role_to_chat_role(role: Role) -> ChatRole {
@@ -742,17 +758,63 @@ fn role_to_chat_role(role: Role) -> ChatRole {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::num::NonZeroU32;
+
+    use super::*;
+
+    /// A summary that opens a conversation is all of what came before it.
+    #[test]
+    fn a_compaction_is_text() {
+        let prompt = Prompt::default()
+            .add_message((Role::Assistant, Block::compaction("So far.")))
+            .unwrap()
+            .add_message((Role::User, "go on"))
+            .unwrap();
+        let request = ChatCompletionRequest::from(&prompt);
+        assert_eq!(request.messages.len(), 2);
+        assert!(matches!(
+            &request.messages[0].content,
+            Some(ChatContent::Text(text)) if text == "So far."
+        ));
+    }
+
+    /// What Anthropic would show the model is what the request holds: a
+    /// turn-scoped note until a later user turn, never an effort-only one.
+    #[test]
+    fn cleared_notes_are_left_out() {
+        use crate::prompt::{ClearAt, Effort, SystemMessage};
+
+        let note = |text: &str| {
+            SystemMessage::from(text).clear_at(ClearAt::NextUserMessage)
+        };
+        let prompt = Prompt::user("hi")
+            .add_message(note("old"))
+            .unwrap()
+            .add_message((Role::Assistant, "yo"))
+            .unwrap()
+            .add_message(SystemMessage::effort(Effort::Low))
+            .unwrap()
+            .add_message((Role::User, "go on"))
+            .unwrap()
+            .add_message(note("new"))
+            .unwrap();
+        let request = ChatCompletionRequest::from(&prompt);
+        let texts: Vec<_> = request
+            .messages
+            .iter()
+            .map(|m| match &m.content {
+                Some(ChatContent::Text(text)) => text.as_str(),
+                other => panic!("not text: {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["hi", "yo", "go on", "new"]);
+    }
 
     #[test]
     fn simple_prompt_to_chat_request() {
         let prompt = Prompt {
             model: "claude-sonnet-4-20250514".into(),
-            messages: vec![Message {
-                role: Role::User,
-                content: Content::text("Hello"),
-            }],
+            messages: vec![Message::new(Role::User, Content::text("Hello"))],
             max_tokens: NonZeroU32::new(1024).unwrap(),
             system: Some(Content::text("You are helpful.")),
             ..Default::default()
@@ -904,9 +966,9 @@ mod tests {
 
     #[test]
     fn thought_blocks_stripped() {
-        let msg = Message {
-            role: Role::Assistant,
-            content: Content(vec![
+        let msg = Message::new(
+            Role::Assistant,
+            Content(vec![
                 Block::Thought {
                     thought: "thinking...".into(),
                     signature: "sig".into(),
@@ -917,7 +979,7 @@ mod tests {
                     cache_control: None,
                 },
             ]),
-        };
+        );
 
         let chat_msgs = message_to_chat_messages(&msg);
         assert_eq!(chat_msgs.len(), 1);
