@@ -54,6 +54,8 @@ impl From<Kind> for Error {
 /// - A space may stand for the `T`.
 /// - An instant the platform's [`SystemTime`] can't hold is an error too:
 ///   on Windows, one before the year 1601.
+/// - On Windows, where [`SystemTime`] counts in steps of 100 nanoseconds,
+///   digits past the seventh are dropped.
 pub fn parse(text: &str) -> Result<SystemTime, Error> {
     let time = OffsetDateTime::parse(text, &Rfc3339)
         .map_err(Kind::from)?
@@ -218,10 +220,21 @@ mod tests {
             ("1601-01-01T00:00:00Z", "1601-01-01T00:00:00Z"),
             // As documented on `parse`.
             ("2024-10-22 00:00:00Z", "2024-10-22T00:00:00Z"),
+            // Windows' `SystemTime` counts in steps of 100 nanoseconds, so
+            // there the last two digits are lost.
+            #[cfg(not(windows))]
             ("2016-12-31T23:59:60Z", "2016-12-31T23:59:59.999999999Z"),
+            #[cfg(windows)]
+            ("2016-12-31T23:59:60Z", "2016-12-31T23:59:59.9999999Z"),
+            #[cfg(not(windows))]
             (
                 "2024-10-22T00:00:00.1234567899Z",
                 "2024-10-22T00:00:00.123456789Z",
+            ),
+            #[cfg(windows)]
+            (
+                "2024-10-22T00:00:00.1234567899Z",
+                "2024-10-22T00:00:00.1234567Z",
             ),
         ] {
             assert_eq!(format(parse(text).unwrap()).unwrap(), wire, "{text}");
