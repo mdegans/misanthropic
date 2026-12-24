@@ -45,7 +45,7 @@ Default features: `rustls-tls`, `langsan`, `client`, `batch`, `derive`,
 | Flag | Default | Purpose |
 |------|---------|---------|
 | `client` | yes | Enables `Client` (HTTP). Disable for wasm data-only. |
-| `rustls-tls` | yes | Use rustls instead of system OpenSSL. |
+| `rustls-tls` | yes | Use rustls instead of system OpenSSL, with compiled-in Mozilla roots. |
 | `langsan` | yes | Output sanitization (allow-list of benign Unicode). |
 | `derive` | yes | The `#[tool]` / `#[derive(ToolArgs)]` macros. |
 | `batch` | yes | Message Batches API. Does not build on wasm32. |

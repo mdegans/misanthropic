@@ -650,16 +650,15 @@ impl DockerSandbox {
         };
 
         // A pinned mTLS client: present our client identity and trust *only* the
-        // per-container CA (built-in roots off). bashd verifies our client cert
-        // against the same CA, so nothing else on the host can drive it. `pki`
-        // (and every PEM in it) drops at the end of this fn — reqwest has parsed
-        // what it needs.
+        // per-container CA (no platform or built-in roots). bashd verifies our
+        // client cert against the same CA, so nothing else on the host can drive
+        // it. `pki` (and every PEM in it) drops at the end of this fn — reqwest
+        // has parsed what it needs.
         let client = reqwest::Client::builder()
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(pki.ca_pem.as_bytes())
-                    .map_err(|e| BashError::Backend(e.to_string()))?,
+            .tls_certs_only([reqwest::Certificate::from_pem(
+                pki.ca_pem.as_bytes(),
             )
-            .tls_built_in_root_certs(false)
+            .map_err(|e| BashError::Backend(e.to_string()))?])
             .identity(
                 reqwest::Identity::from_pem(pki.client_identity_pem.as_bytes())
                     .map_err(|e| BashError::Backend(e.to_string()))?,

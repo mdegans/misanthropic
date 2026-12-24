@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     env,
     num::NonZeroU16,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 #[cfg(feature = "client")]
@@ -75,6 +75,39 @@ pub struct Client {
     ///   or `Policy::none()`. It is not only for the [`Key`]: under
     ///   [`reqwest`]'s own policy a `307` or `308` sends **the whole request
     ///   body**, prompts and all, on to the new host, whatever the credential.
+    /// - With the `rustls-tls` feature, [`Self::new`] trusts Mozilla's root
+    ///   certificates, compiled in. A client you build yourself trusts the
+    ///   platform's, and building it **fails where there are none**, such as
+    ///   a `FROM scratch` container, unless given roots with
+    ///   [`tls_certs_only`](reqwest::ClientBuilder::tls_certs_only).
+    ///
+    /// To set a timeout, say, and keep both the compiled-in roots and the
+    /// [`Credential`] where it belongs, add the `webpki-root-certs` crate:
+    ///
+    /// ```rust
+    /// # #[cfg(feature = "rustls-tls")] {
+    /// use misanthropic::{Client, exports::reqwest};
+    /// use webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+    ///
+    /// // Mozilla trusts this root for `.tr` names only, a limit reqwest can't
+    /// // apply, so leave it out, as `Client::new` does.
+    /// const TR_ONLY: &[u8] = b"TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1";
+    ///
+    /// let roots = TLS_SERVER_ROOT_CERTS
+    ///     .iter()
+    ///     .filter(|der| !der.windows(TR_ONLY.len()).any(|w| w == TR_ONLY))
+    ///     .map(|der| reqwest::Certificate::from_der(der))
+    ///     .collect::<Result<Vec<_>, _>>()?;
+    ///
+    /// let mut client = Client::new("x".repeat(108))?;
+    /// client.inner = reqwest::Client::builder()
+    ///     .redirect(reqwest::redirect::Policy::none())
+    ///     .timeout(std::time::Duration::from_secs(600))
+    ///     .tls_certs_only(roots)
+    ///     .build()?;
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub inner: reqwest::Client,
     /// [`Self::inner`]'s stand-in for plain `http` to a loopback host
     /// (`localhost`, `127.0.0.1`, `[::1]`). It ignores the system's proxy
@@ -145,6 +178,10 @@ impl Client {
 
     /// Create a new [`Client`] from any type that can be converted into a
     /// [`Key`], like a [`String`] or a [`Vec`], but not a `&str`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::from_credential`] does; never with the `rustls-tls` feature.
     // misanthropic/src/client.rs
     pub fn new<K>(key: K) -> std::result::Result<Self, key::InvalidKey>
     where
@@ -166,6 +203,10 @@ impl Client {
     /// ```
     ///
     /// [access token]: <https://platform.claude.com/docs/en/manage-claude/authentication>
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::from_credential`] does.
     pub fn bearer(
         token: String,
     ) -> std::result::Result<Self, key::InvalidToken> {
@@ -173,6 +214,10 @@ impl Client {
     }
 
     /// Create a new [`Client`] with the given [`Key`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::from_credential`] does.
     pub fn from_key(key: Key) -> Self {
         Self::from_credential(key)
     }
@@ -203,6 +248,13 @@ impl Client {
     ///     IdentityToken::file("/var/run/secrets/anthropic.com/token"),
     /// ));
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Without the `rustls-tls` feature, if another crate turned on
+    /// [`reqwest`]'s own TLS and the host has no certificate store (a `FROM
+    /// scratch` container): `reqwest` then trusts the platform's roots, and
+    /// can't build a client if there are none.
     pub fn from_credential<C>(credential: C) -> Self
     where
         C: Into<Credential>,
@@ -219,8 +271,8 @@ impl Client {
         }
 
         Self {
-            inner: http().build().unwrap(),
-            loopback: loopback_http().build().unwrap(),
+            inner: build(http()),
+            loopback: build(loopback_http()),
             credential: credential.into(),
             messages_url: Arc::new(Url::parse(Self::MESSAGES_URL).unwrap()),
             batch_url: Arc::new(Url::parse(Self::BATCH_URL).unwrap()),
@@ -824,7 +876,7 @@ impl Client {
             })
         } else {
             // Get body as JSON.
-            let body = response.bytes().await?;
+            let body = response.bytes().await.map_err(unnamed)?;
 
             // Log the *raw* response body before deserialization. Parsing into
             // a [`response::Message`] constructs [`crate::CowStr`]s, which
@@ -1389,13 +1441,34 @@ pub(crate) fn without_login(url: &Url) -> std::borrow::Cow<'_, Url> {
     Cow::Owned(url)
 }
 
+/// Where every HTTP client this crate builds gets its TLS setup, but for the
+/// `DockerSandbox`'s, which trusts its own container's CA only.
+#[cfg(feature = "client")]
+pub(crate) fn builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    // Not the platform's certificate store: where there is none (a
+    // `FROM scratch` container), `build` would fail.
+    #[cfg(feature = "rustls-tls")]
+    let builder = builder.tls_certs_only(mozilla_roots());
+    builder
+}
+
+/// The client `builder` makes. It fails only as [`Client::from_credential`]
+/// says that it panics.
+#[cfg(feature = "client")]
+pub(crate) fn build(builder: reqwest::ClientBuilder) -> reqwest::Client {
+    builder
+        .build()
+        .expect("a TLS backend and its root certificates")
+}
+
 /// An HTTP client for JSON and credentials.
 #[cfg(feature = "client")]
 pub(crate) fn http() -> reqwest::ClientBuilder {
     use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 
     let json = HeaderValue::from_static("application/json");
-    reqwest::Client::builder()
+    builder()
         .default_headers(HeaderMap::from_iter([(CONTENT_TYPE, json)]))
         .redirect(same_origin())
 }
@@ -1496,7 +1569,7 @@ pub(crate) async fn accepted(
     let headers = response.headers().clone();
     let token_replaced = response.extensions().get::<NotRepeated>().is_some();
     let sent = sent(&response);
-    let mut body = response.text().await?;
+    let mut body = response.text().await.map_err(unnamed)?;
     // An error of the API's is left to be looked at field by field.
     if sent.is_in(&body) && body_error(&body).is_err() {
         body = Sent::QUOTED.into();
@@ -1592,6 +1665,13 @@ fn unquoted(error: reqwest::Error, sent: &Sent) -> Error {
     error.into()
 }
 
+/// `error`, for a body that could not be read, without the URL that
+/// [`reqwest`] names in it: that of a redirect could quote the credential.
+#[cfg(feature = "client")]
+pub(crate) fn unnamed(error: reqwest::Error) -> Error {
+    error.without_url().into()
+}
+
 /// The text of a response.
 #[cfg(feature = "client")]
 #[derive(derive_more::Deref)]
@@ -1606,7 +1686,7 @@ impl Body {
     /// Read a `response`, whatever its status.
     async fn read(response: reqwest::Response) -> Result<Self> {
         let sent = sent(&response);
-        let text = response.text().await?;
+        let text = response.text().await.map_err(unnamed)?;
         Ok(Self { text, sent })
     }
 }
@@ -1736,6 +1816,38 @@ fn error_response(
             }
         }
     }
+}
+
+/// Mozilla's root certificates, as [`webpki_root_certs`] ships them, less the
+/// [`CONSTRAINED_ROOTS`].
+#[cfg(all(feature = "client", feature = "rustls-tls"))]
+fn mozilla_roots() -> impl Iterator<Item = reqwest::Certificate> {
+    static ROOTS: LazyLock<Vec<reqwest::Certificate>> = LazyLock::new(|| {
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter(|der| !is_constrained_root(der))
+            .map(|der| reqwest::Certificate::from_der(der).expect("valid DER"))
+            .collect()
+    });
+
+    ROOTS.iter().cloned()
+}
+
+/// Names of the roots Mozilla trusts only for some domains. That limit is
+/// Mozilla's, not in the certificate, and [`reqwest::Certificate`] can't
+/// carry it, so rather than trust them for every domain we don't trust them.
+#[cfg(all(feature = "client", feature = "rustls-tls"))]
+const CONSTRAINED_ROOTS: &[&str] = &[
+    // Turkey's government CA: `.tr` only.
+    "TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1",
+];
+
+/// Whether the certificate `der` is one of the [`CONSTRAINED_ROOTS`].
+#[cfg(all(feature = "client", feature = "rustls-tls"))]
+fn is_constrained_root(der: &[u8]) -> bool {
+    CONSTRAINED_ROOTS
+        .iter()
+        .any(|name| der.windows(name.len()).any(|w| w == name.as_bytes()))
 }
 
 /// Parse the `x-should-retry` response header, `true` or `false`.
@@ -2930,11 +3042,55 @@ mod tests {
         );
 
         // Nothing listens on port 1: a connection error.
-        let reqwest = reqwest::get("http://127.0.0.1:1").await.unwrap_err();
+        let http = reqwest::Client::builder();
+        #[cfg(feature = "rustls-tls")]
+        let http = http.tls_certs_only([]);
+        let http = http.build().unwrap();
+        let reqwest = http.get("http://127.0.0.1:1").send().await.unwrap_err();
         let message = reqwest.to_string();
         let value = shape(&reqwest.into());
         assert_eq!(value["type"], "http");
         assert_eq!(value["message"], message);
+    }
+
+    /// We trust Mozilla's roots less exactly those it constrains, which
+    /// `webpki-roots` records and `reqwest` can't express. A newly
+    /// constrained root fails here: add it to `CONSTRAINED_ROOTS`.
+    #[cfg(all(feature = "client", feature = "rustls-tls"))]
+    #[test]
+    fn roots_mozilla_constrains_are_not_trusted() {
+        use webpki_root_certs::TLS_SERVER_ROOT_CERTS as CERTS;
+        use webpki_roots::TLS_SERVER_ROOTS as ANCHORS;
+
+        fn contains(der: &[u8], part: &[u8]) -> bool {
+            der.windows(part.len()).any(|window| window == part)
+        }
+
+        // Same roots in both, or the constraints read below may be stale.
+        assert_eq!(CERTS.len(), ANCHORS.len(), "crate versions differ");
+
+        let mut constrained = 0;
+        for cert in CERTS {
+            let anchor = ANCHORS
+                .iter()
+                .find(|a| {
+                    contains(cert, &a.subject)
+                        && contains(cert, &a.subject_public_key_info)
+                })
+                .expect("the root is in both crates");
+
+            assert_eq!(
+                is_constrained_root(cert),
+                anchor.name_constraints.is_some(),
+                "{}",
+                String::from_utf8_lossy(&anchor.subject),
+            );
+            constrained += usize::from(anchor.name_constraints.is_some());
+        }
+
+        // Each listed name is a root, so the list can't go stale either.
+        assert_eq!(constrained, CONSTRAINED_ROOTS.len());
+        assert_eq!(mozilla_roots().count(), CERTS.len() - constrained);
     }
 
     #[test]
@@ -3415,7 +3571,7 @@ mod tests {
     #[cfg(feature = "client")]
     #[tokio::test]
     async fn retrying_a_request_that_failed() {
-        let http = reqwest::Client::new();
+        let http = build(builder());
         // Nothing listens there.
         let refused = http.get("http://127.0.0.1:1/").send().await;
         assert!(Error::from(refused.unwrap_err()).is_retryable());
@@ -3520,7 +3676,7 @@ mod tests {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", silent.local_addr().unwrap());
         let timeout = std::time::Duration::from_millis(50);
-        let http = reqwest::Client::new();
+        let http = build(builder());
         let error = http.get(url).timeout(timeout).send().await.unwrap_err();
         assert!(error.is_timeout());
         assert!(Error::from(error).is_retryable());

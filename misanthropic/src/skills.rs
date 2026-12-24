@@ -53,6 +53,7 @@ use crate::{
     Client,
     client::{
         Body, Repeat, Result, accepted, file_name, ok_body, parse_json, under,
+        unnamed,
     },
     page,
 };
@@ -914,7 +915,7 @@ impl Client {
             [skill.as_str(), "versions", version.as_str(), "content"],
         )?;
         let response = accepted(self.get_raw(url).await?).await?;
-        Ok(response.bytes().await?.into())
+        Ok(response.bytes().await.map_err(unnamed)?.into())
     }
 
     /// [Delete] one version of a skill, for good, by its [`SkillVersionId`]:

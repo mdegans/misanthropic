@@ -162,6 +162,10 @@ impl Federation {
     pub(crate) const PATH: &'static str = "/v1/oauth/token";
 
     /// Exchange identity tokens under this rule of this organization.
+    ///
+    /// # Panics
+    ///
+    /// As [`Client::from_credential`](crate::Client::from_credential) does.
     pub fn new<R, O>(rule: R, organization: O, identity: IdentityToken) -> Self
     where
         R: Into<FederationRuleId>,
@@ -405,10 +409,7 @@ fn in_thread(work: impl FnOnce() + Send + 'static) -> Result<(), Error> {
 /// The client for exchanges. It follows no redirect, even within the host:
 /// none is documented, and one would take the identity token along.
 fn http(builder: reqwest::ClientBuilder) -> reqwest::Client {
-    builder
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
+    client::build(builder.redirect(reqwest::redirect::Policy::none()))
 }
 
 #[async_trait::async_trait]
@@ -1395,7 +1396,7 @@ mod tests {
         let elsewhere = MockServer::start().await;
         let mut client = mock.client();
         // Whatever the client itself does.
-        client.inner = reqwest::Client::new();
+        client.inner = client::build(client::builder());
         for status in [301, 302, 303, 307, 308] {
             client.credential.advance(credential::RETRY_AFTER);
             mock.exchange(redirect(status, &elsewhere.uri())).await;
@@ -1883,7 +1884,8 @@ mod tests {
 
         let mock = MockFederation::start().await;
         let control = format!("{}/control", mock.uri());
-        reqwest::Client::new().get(control).send().await.unwrap();
+        let heeds_it = client::build(client::builder());
+        heeds_it.get(control).send().await.unwrap();
         mock.exchange(granted("one", 3600)).await;
         mock.answer(MESSAGES, out_of_scope()).await;
         say_hi(&mock.client()).await.unwrap_err();

@@ -226,3 +226,13 @@ element as it's generated.
   has been made to ensure security and privacy. The API key is zeroized on drop
   and any headers containing copies are marked as sensitive. `rustls` is an optional feature and is recommended for
   security. It is on by default.
+- **Does it need system certificates?** No. With `rustls-tls` (on by default)
+  the client trusts Mozilla's root certificates, compiled in, so a static
+  binary works in a `FROM scratch` container. It leaves out
+  one: Turkey's government CA (TUBITAK), which Mozilla trusts for `.tr` names
+  only, a limit `reqwest` can't apply. To trust the platform's store
+  instead, for example behind a TLS-inspecting proxy, set `Client::inner` to
+  your own `reqwest::Client`, with a redirect policy that keeps the key on its
+  host. That does not reach the token exchange of a `Federation`, which has a
+  client of its own: to change every client, turn `rustls-tls` off and depend on
+  `reqwest` 0.13 with its `rustls` feature.
