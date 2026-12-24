@@ -52,6 +52,8 @@ impl From<Kind> for Error {
 /// - Of the fraction of a second, digits past the ninth are dropped.
 /// - A leap second (`23:59:60Z`) is the last nanosecond before it.
 /// - A space may stand for the `T`.
+/// - An instant the platform's [`SystemTime`] can't hold is an error too:
+///   on Windows, one before the year 1601.
 pub fn parse(text: &str) -> Result<SystemTime, Error> {
     let time = OffsetDateTime::parse(text, &Rfc3339)
         .map_err(Kind::from)?
@@ -187,11 +189,19 @@ mod tests {
     /// An error where the `time` crate's own conversion would panic.
     #[test]
     fn a_time_no_date_can_hold_is_an_error() {
+        // Checked: not every platform's `SystemTime` reaches these (Windows'
+        // runs from 1601 to about 30828), and where it can't, there is no
+        // such time to format.
         let year = Duration::from_secs(365 * 24 * 60 * 60);
-        for years in [9_000, 1_000_000] {
-            assert!(format(SystemTime::UNIX_EPOCH + year * years).is_err());
-        }
-        assert!(format(SystemTime::UNIX_EPOCH - year * 3_000).is_err());
+        let epoch = SystemTime::UNIX_EPOCH;
+        [
+            epoch.checked_add(year * 9_000),
+            epoch.checked_add(year * 1_000_000),
+            epoch.checked_sub(year * 3_000),
+        ]
+        .into_iter()
+        .flatten()
+        .for_each(|time| assert!(format(time).is_err(), "{time:?}"));
     }
 
     /// What parses can be formatted: a year outside of the range only in UTC
@@ -201,7 +211,11 @@ mod tests {
         for (text, wire) in [
             ("9999-12-31T23:59:59Z", "9999-12-31T23:59:59Z"),
             ("9999-12-31T23:59:59+01:00", "9999-12-31T22:59:59Z"),
+            // Year 0 is before Windows' `SystemTime` begins (1601): there
+            // it is out of range, as the test below this loop checks.
+            #[cfg(not(windows))]
             ("0000-01-01T00:00:00Z", "0000-01-01T00:00:00Z"),
+            ("1601-01-01T00:00:00Z", "1601-01-01T00:00:00Z"),
             // As documented on `parse`.
             ("2024-10-22 00:00:00Z", "2024-10-22T00:00:00Z"),
             ("2016-12-31T23:59:60Z", "2016-12-31T23:59:59.999999999Z"),
@@ -212,7 +226,12 @@ mod tests {
         ] {
             assert_eq!(format(parse(text).unwrap()).unwrap(), wire, "{text}");
         }
-        for text in ["9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"] {
+        for text in [
+            "9999-12-31T23:59:59-01:00",
+            "0000-01-01T00:00:00+01:00",
+            #[cfg(windows)]
+            "0000-01-01T00:00:00Z",
+        ] {
             let error = parse(text).unwrap_err().to_string();
             assert_eq!(error, "timestamp is out of range", "{text}");
         }
