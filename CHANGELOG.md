@@ -15,6 +15,61 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.35] — 2026-12-24
+
+`reqwest` 0.13, from 0.12. Every request is sent byte for byte as before,
+headers and all, over HTTP/1.1 and HTTP/2. What differs is the TLS handshake:
+it now offers a post-quantum key exchange (`X25519MLKEM768`) first, which makes
+its first message about 1.2 kB longer.
+
+### Breaking
+
+- **`exports::reqwest` is 0.13**, and so are `Client::inner`,
+  `Client::loopback`, the `RequestBuilder` and `Response` that `request_raw` and
+  the like return, and the error in `Error::HTTP`. A `reqwest::Client` of your
+  own has to be one of 0.13: `tls_certs_only` replaces
+  `tls_built_in_root_certs(false)`, and `RequestBuilder::query` and `form` need
+  `reqwest`'s `query` and `form` features, which this crate doesn't turn on. See
+  [its changelog](https://github.com/seanmonstar/reqwest/blob/master/CHANGELOG.md).
+- **A client you build yourself trusts the platform's certificates**, not
+  compiled-in ones, and building it fails where there are none, as in a `FROM
+  scratch` container. `Client::inner`'s docs show how to keep the roots this
+  crate uses.
+- **One root is no longer trusted**: Turkey's government CA (`TUBITAK Kamu SM
+  SSL Kok Sertifikasi - Surum 1`). Mozilla trusts it for `.tr` names only,
+  which `reqwest` 0.13 can't be told, so the choice was every name or none. Only
+  a gateway with a certificate from it is affected, and needs an `inner` of its
+  own.
+- **The TLS backend is `rustls` with `aws-lc-rs`**, where it was `rustls` with
+  `ring`. If your program uses `rustls` itself with the `ring` feature, both are
+  now built in, and `rustls`'s own `ClientConfig::builder()` and
+  `ServerConfig::builder()` panic until you choose one with
+  `CryptoProvider::install_default`. This crate's clients use the one you
+  install, or `aws-lc-rs`.
+- **Without the `rustls-tls` feature**, TLS from another crate's `reqwest` 0.13
+  trusts the platform's certificates, and `Client::new` and the other
+  constructors panic where there are none. A crate still on 0.12 no longer
+  brings TLS to this one.
+
+### Changed
+
+- **Mozilla's root certificates are still compiled in** with `rustls-tls`, which
+  is on by default, though `reqwest` 0.13 would use the platform's: a static
+  binary needs no certificate store. They now come from `webpki-root-certs`, in
+  place of `webpki-roots`. This holds for `Client::inner`, `Client::loopback`
+  and the client a `Federation` makes its exchanges with. They are as old as
+  your lock file, so run `cargo update` now and then.
+- **Building needs a C compiler for the target**, as it did for `ring`, but
+  `aws-lc-rs` compiles more. For musl that is `musl-tools` on Debian, or
+  `build-base` and `linux-headers` on Alpine. Windows needs no NASM.
+- `reqwest` 0.13 needs Rust 1.85, as this crate's edition already did.
+- The `bash-container` feature generates its certificates with `aws-lc-rs` too.
+
+### Added
+
+- The `https_get` example makes one HTTPS request with the client's own TLS and
+  no API key, to check that a binary works where it will run.
+
 ## [1.0.0-alpha.34] — 2026-12-24
 
 A request that a client with an API key makes, and that uses none of what is

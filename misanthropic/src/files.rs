@@ -58,7 +58,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "client")]
 use crate::{
     Client,
-    client::{Repeat, Result, accepted, file_name, ok_body, parse_json, under},
+    client::{
+        Repeat, Result, accepted, file_name, ok_body, parse_json, under,
+        unnamed,
+    },
     page,
 };
 use crate::{
@@ -507,7 +510,7 @@ impl Client {
     {
         let url = under(&self.files_url, [file.as_ref(), "content"])?;
         let response = accepted(self.get_raw(url).await?).await?;
-        Ok(response.bytes().await?.into())
+        Ok(response.bytes().await.map_err(unnamed)?.into())
     }
 
     /// [Delete] a file, for good.

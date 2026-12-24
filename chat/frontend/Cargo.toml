@@ -10,8 +10,9 @@ edition = "2021"
 [dependencies]
 dioxus = { version = "0.7", features = ["router"] }
 eventsource-stream = "0.2"
-reqwest = { version = "0.12", features = [
+reqwest = { version = "0.13", features = [
     "json",
+    "query",
     "stream",
     "http2",
 ], default-features = false }

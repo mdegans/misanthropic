@@ -1981,6 +1981,64 @@ async fn a_body_is_not_copied_for_a_log_no_one_reads() {
     assert_eq!(body.0.load(Ordering::Relaxed), 1);
 }
 
+/// `reqwest` 0.13 names the URL a body came from when reading it fails, and
+/// that of a redirect within the host is the server's to choose.
+#[tokio::test]
+async fn a_body_cut_short_never_names_a_url_that_quotes_the_key() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    /// Redirect one request to a URL that quotes the key, or answer the next,
+    /// which is for that URL, with less of a body than it said.
+    fn answer(stream: std::net::TcpStream, status: &str) {
+        let mut stream = BufReader::new(stream);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(stream.read_line(&mut head).unwrap(), 0);
+        }
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |length| length.parse().unwrap());
+        stream.read_exact(&mut vec![0; length]).unwrap();
+        let answer = if head.lines().next().unwrap().contains(&key()) {
+            format!("{status}\r\ncontent-length: 9\r\n\r\n{{")
+        } else {
+            format!(
+                "307 Moved\r\nlocation: /{}\r\ncontent-length: 0\r\n\
+                 connection: close\r\n\r\n",
+                key()
+            )
+        };
+        write!(stream.get_mut(), "HTTP/1.1 {answer}").unwrap();
+    }
+
+    for status in ["200 OK", "500 Oops"] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                answer(stream.unwrap(), status);
+            }
+        });
+        let client = Client::new(key()).unwrap().base_url(base).unwrap();
+        for error in [
+            client.message(prompt()).await.map(drop),
+            client.count_tokens(prompt()).await.map(drop),
+            client.models().await.map(drop),
+            client.download_file("file_1").await.map(drop),
+            client.download_skill_version("s", "1").await.map(drop),
+        ] {
+            let error = error.unwrap_err();
+            assert!(
+                matches!(&error, Error::HTTP(e) if e.is_decode()),
+                "{error:?}"
+            );
+            let shown = format!("{error} {error:?}");
+            assert!(!shown.contains(&key()), "{shown}");
+        }
+    }
+}
+
 /// `reqwest` would send `x-api-key` on to wherever a redirect points. Within
 /// one host it is followed, as for the slash the API's own 307 drops.
 #[tokio::test]

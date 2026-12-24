@@ -40,6 +40,7 @@ the `Chat` loop's tracing: `RUST_LOG=debug just run-example bash_background`.
 | `programmatic_tool_calling` | The `code_execution` tool calling a custom `.programmatic()` tool from inside the container (PTC). | `client` |
 | `files` | **The Files API** — upload a file, ask about it with citations, delete it. | `client` |
 | `skills` | **The Skills API** — upload an Agent Skill, let the model use it in the code execution container, delete it. | `client` |
+| `https_get` | **TLS check** — one HTTPS request with the `Client`'s own TLS setup and no API key, to see that a static binary works where it will run, such as a `FROM scratch` container. | `client`, `rustls-tls` |
 | `federation_check` | **Workload Identity Federation** — check a setup of yours with one token exchange and one tiny request. Takes a config file and `--yes`, not an API key; refuses to run in CI. | `client` |
 | `neologism` | A non-streaming `Client::message` call with a custom system prompt. | `client` |
 | `batch_haiku` | **The Batch API** — submit many prompts at half price via `Client::tagged_batch`, poll with `Client::batch_poll`, match results back by id. (To list, cancel or delete batches, see the `batch` module's docs.) | `batch` |

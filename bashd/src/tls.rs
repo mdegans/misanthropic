@@ -7,8 +7,8 @@
 //! arrives over stdin as a [`TlsServerMaterial`]; see the host's `pki` module.
 //!
 //! The crypto provider is wired explicitly (aws-lc-rs) rather than via rustls's
-//! process-default, so it stays unambiguous even when a test build also links
-//! reqwest's rustls backend. Flipping to `ring` is a one-line change here.
+//! process-default, so it stays unambiguous whatever else a build links. reqwest
+//! and `rcgen` use the same one, here and in `misanthropic`.
 
 use std::sync::Arc;
 
@@ -149,11 +149,10 @@ mod tests {
     }
 
     /// End-to-end: serve a trivial route over the real axum-server mTLS path; a
-    /// client presenting the matching identity succeeds, one without is refused.
+    /// client presenting the matching identity succeeds, one without is refused,
+    /// and one pinned to another CA refuses the server.
     #[tokio::test]
     async fn mutual_tls_requires_the_client_cert() {
-        // Unambiguous process default for any bare `builder()` (e.g. reqwest's).
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (material, client_identity, ca_pem) = pki();
 
         let config = server_config(&material).expect("server config");
@@ -175,10 +174,9 @@ mod tests {
 
         // With the matching client identity → handshake + 200.
         let pinned = reqwest::Client::builder()
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap(),
-            )
-            .tls_built_in_root_certs(false)
+            .tls_certs_only([
+                reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap()
+            ])
             .identity(
                 reqwest::Identity::from_pem(client_identity.as_bytes())
                     .unwrap(),
@@ -198,15 +196,34 @@ mod tests {
 
         // Trusting the CA but presenting *no* client cert → rejected.
         let no_cert = reqwest::Client::builder()
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap(),
-            )
-            .tls_built_in_root_certs(false)
+            .tls_certs_only([
+                reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap()
+            ])
             .build()
             .unwrap();
         assert!(
             no_cert.get(&url).send().await.is_err(),
             "a client without the cert must be refused"
+        );
+
+        // Our identity, but pinned to another sandbox's CA → the *client*
+        // refuses the server, whose cert that CA did not sign.
+        let foreign_ca = pki().2;
+        let foreign = reqwest::Client::builder()
+            .tls_certs_only([reqwest::Certificate::from_pem(
+                foreign_ca.as_bytes(),
+            )
+            .unwrap()])
+            .identity(
+                reqwest::Identity::from_pem(client_identity.as_bytes())
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let refused = foreign.get(&url).send().await.unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("InvalidCertificate"),
+            "not refused for the server's certificate: {refused:?}"
         );
     }
 }

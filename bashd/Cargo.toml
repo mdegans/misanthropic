@@ -42,8 +42,8 @@ serde_json = "1"
 # Safe wrappers for killpg/Signal — no `unsafe` in this crate.
 nix = { version = "0.32", features = ["signal"] }
 # Mutual-TLS front-end: serve axum over rustls with a *required* client cert.
-# aws-lc-rs is rustls's default backend (tried first on the static-musl build; a
-# one-line flip to `ring` if it ever fights the toolchain — see `tls.rs`).
+# aws-lc-rs is rustls's default backend, and what reqwest and rcgen use here and
+# in misanthropic: one crypto library throughout.
 rustls = "0.23"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 # Wipe the raw TLS material read from stdin once it's parsed into rustls.
@@ -52,15 +52,15 @@ zeroize = "1"
 [dev-dependencies]
 # An HTTP client for the Docker-free in-process server tests (rustls/no OpenSSL,
 # streaming bodies so we can exercise SSE and client-disconnect).
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
     "stream",
-    "rustls-tls",
+    "rustls",
 ] }
 # Mint a throwaway CA + leaves for the mutual-TLS handshake test (mirrors the
 # host's `pki` module, which bashd can't reach — it's behind `bash-container`).
 rcgen = { version = "0.14", default-features = false, features = [
+    "aws_lc_rs",
     "pem",
-    "ring",
 ] }
 
 [lints.rust]
