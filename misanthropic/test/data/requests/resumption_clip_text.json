@@ -1,0 +1,1 @@
+{"model": "claude-haiku-4-5", "max_tokens": 25, "messages": [{"role": "user", "content": "Describe a lighthouse in 100 words."}], "resumption": {"type": "enabled"}}

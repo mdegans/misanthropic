@@ -1,0 +1,23 @@
+{
+  "model": "claude-haiku-4-5",
+  "max_tokens": 300,
+  "tools": [
+    {
+      "type": "advisor_20260301",
+      "name": "advisor",
+      "model": "claude-haiku-5-5",
+      "max_tokens": 1024,
+      "max_uses": 1
+    }
+  ],
+  "tool_choice": {
+    "type": "tool",
+    "name": "advisor"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Which is larger, 3 or 5? (Advisor: answer in under 10 words.) Then answer in one word."
+    }
+  ]
+}

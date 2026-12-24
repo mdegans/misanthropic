@@ -43,7 +43,7 @@ impl CommonArgs {
             prompt = prompt.model(resolve_model(model));
         }
         if let Some(max_tokens) = self.max_tokens {
-            prompt = prompt.max_tokens(max_tokens);
+            prompt = prompt.max_tokens(max_tokens.get());
         }
         if let Some(system) = &self.system {
             prompt = prompt.system(system.clone());

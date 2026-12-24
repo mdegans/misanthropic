@@ -3,11 +3,7 @@
 //!
 //! [Anthropic Messages API]: <https://docs.anthropic.com/en/api/messages>
 
-use std::{
-    borrow::Cow,
-    num::{NonZeroU16, NonZeroU32},
-    vec,
-};
+use std::{borrow::Cow, collections::BTreeMap, num::NonZeroU16, vec};
 
 use crate::{
     model,
@@ -25,19 +21,48 @@ pub use citation::Citation;
 
 pub mod message;
 pub use message::{
-    AssistantMessage, Message, RoleMessage, SystemMessage, UserMessage,
-    WrongRole,
+    AssistantMessage, ClearAt, Message, MessageOutputConfig, RoleMessage,
+    SystemMessage, UserMessage, WrongRole,
 };
+
+mod browser_state;
 
 pub mod thinking;
 pub use thinking::Display as ThinkingDisplay;
-pub use thinking::Thinking;
+pub use thinking::{BlockBinding, PrefixMismatchBehavior, Thinking};
 
 pub mod cached;
 pub use cached::CachedPrompt;
 
+pub mod container;
+pub use container::{Container, Skill, SkillSource};
+
+pub mod diagnostics;
+pub use diagnostics::Diagnostics;
+pub mod thread;
+pub use thread::{Thread, ThreadId};
+
 pub mod output;
-pub use output::{Effort, Items, JsonSchemaFormat, OutputConfig, OutputFormat};
+pub use output::{
+    Effort, Items, JsonSchemaFormat, OutputConfig, OutputFormat, TaskBudget,
+};
+
+pub mod fallback;
+pub use fallback::{
+    Fallback, FallbackCredit, FallbackInfo, FallbackTrigger, Fallbacks,
+    RedemptionMode,
+};
+
+pub mod resumption;
+pub use resumption::{Resumption, ResumptionToken};
+pub mod context;
+pub use context::{
+    ClearThinking, ClearToolUses, Compact, Compaction, ContextEdit,
+    ContextManagement,
+};
+
+pub mod tool_change;
+pub use tool_change::{ToolChange, ToolOffer, ToolTarget};
 
 pub mod index;
 pub use index::{BlockIndex, Index, IndexMut, IndexRef, MethodIndex};
@@ -81,8 +106,13 @@ pub struct Prompt {
     /// Max tokens to generate. See Anthropic [docs] for the maximum number of
     /// tokens for each model.
     ///
+    /// Zero is a cache pre-warm, not an error: the API answers with an empty
+    /// message ([`is_prewarm`]) and bills the input. Get such a request from
+    /// [`Self::prewarm`].
+    ///
+    /// [`is_prewarm`]: crate::response::Message::is_prewarm
     /// [docs]: <https://docs.anthropic.com/en/docs/about-claude/models>
-    pub max_tokens: NonZeroU32,
+    pub max_tokens: u32,
     /// Optional info about the request, for example, `user_id` to help
     /// Anthropic detect and prevent abuse. Do not use PII here (email, phone).
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -111,6 +141,13 @@ pub struct Prompt {
     pub system: Option<message::Content>,
     /// Temperature for sampling. Must be between 0 and 1. Higher values mean
     /// more randomness. Note that 0.0 is not fully deterministic.
+    ///
+    /// Mostly for other servers that speak this API: Claude 4.7 and later
+    /// accept only the default, and API version [`2026-10-21`] rejects it on
+    /// every model. See [`ApiVersion`].
+    ///
+    /// [`2026-10-21`]: <https://platform.claude.com/docs/en/api/migration-2026-10-21>
+    /// [`ApiVersion`]: crate::ApiVersion
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     /// [`tool::Choice`] for the model.
@@ -124,7 +161,15 @@ pub struct Prompt {
     /// [`MethodDef`]: crate::tool::MethodDef
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<tool::MethodDef>>,
-    /// Top K tokens to consider for each token.
+    /// Remote MCP servers for the API to connect to. Each needs one
+    /// [`McpToolset`](tool::McpToolset) in [`tools`](Self#structfield.tools).
+    /// See [`McpServer`](tool::McpServer), also on what serializing a
+    /// [`Prompt`] does with their tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<tool::McpServer>>,
+    /// Top K tokens to consider for each token. Current Claude models and the
+    /// latest API version reject it, as they do
+    /// [`temperature`](Self#structfield.temperature).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<NonZeroU16>,
     /// Top P nucleus sampling. The probabilities of each token are added in
@@ -132,7 +177,8 @@ pub struct Prompt {
     /// `top_p`. A token is then sampled from this reduced distribution.
     ///
     /// This is a float between 0 and 1 where higher values mean more
-    /// randomness.
+    /// randomness. Current Claude models and the latest API version reject
+    /// it, as they do [`temperature`](Self#structfield.temperature).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     /// Extended thinking support, for Anthropic's built-in chain-of-thought on
@@ -169,9 +215,19 @@ pub struct Prompt {
     /// Geographic region constraint for inference. See [`InferenceGeo`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_geo: Option<InferenceGeo>,
-    /// Container ID to reuse across requests (used with code execution).
+    /// Who pays for the request; your organization when `None`. See
+    /// [`BillingPolicy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container: Option<Cow<'static, str>>,
+    pub billing_policy: Option<BillingPolicy>,
+    /// Code execution [`Container`] to reuse, and the [`Skill`]s to load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<Container>,
+    /// Inference [`Speed`]: opt in to [fast mode](Speed::Fast).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
+    /// Ask why the prompt cache missed. See [`Diagnostics`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Diagnostics>,
     /// Automatic prompt caching. When set, the API places a cache breakpoint
     /// on the *last cacheable block* of this request, server-side, at request
     /// time. Unlike [`Self::cache`] — which stamps a marker on whatever block
@@ -181,13 +237,55 @@ pub struct Prompt {
     /// budget. Set with [`Self::auto_cache`] / [`Self::auto_cache_1h`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<message::CacheControl>,
+    /// Models to retry on, server-side, when [`Self::model`] refuses. See
+    /// [`Fallbacks`]. Needs [`Beta::ServerSideFallback`].
+    ///
+    /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallbacks: Option<Fallbacks>,
+    /// The token of the refusal this request retries on another model. See
+    /// [`FallbackCredit`]. Needs [`Beta::FallbackCredit`].
+    ///
+    /// [`Beta::FallbackCredit`]: crate::Beta::FallbackCredit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_credit_token: Option<FallbackCredit>,
+    /// Whether a turn cut off by a limit can be resumed. See
+    /// [`Self::resumable`]. Needs [`Beta::Resumption`].
+    ///
+    /// [`Beta::Resumption`]: crate::Beta::Resumption
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumption: Option<Resumption>,
+    /// Minutes the server works on the request before it times out, from 15
+    /// to 60 (the default): [`StopReason::ServerTimeout`] when resumable,
+    /// else an error. Needs [`Beta::Resumption`].
+    ///
+    /// [`StopReason::ServerTimeout`]: crate::response::StopReason::ServerTimeout
+    /// [`Beta::Resumption`]: crate::Beta::Resumption
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_timeout_minutes: Option<u8>,
+    /// Edits the API applies to the conversation as it reads the request:
+    /// clearing old tool results or thinking, or compacting at a threshold.
+    /// See [`ContextManagement`] and [`Self::add_context_edit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_management: Option<ContextManagement>,
+    /// Ask for a summary of [`messages`](Self::messages) instead of a reply.
+    /// See [`Compaction`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<Compaction>,
+    /// Keep the conversation on the server as a [message thread]. Rather
+    /// than set this by hand, get the request from [`Self::on_thread`].
+    ///
+    /// [message thread]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<Thread>,
 }
 
 impl std::fmt::Debug for Prompt {
     /// The debug repr of a [`Prompt`] hides the `messages` (the chat history)
     /// — only their count is shown. Two reasons: it's the field most likely to
     /// carry user data into logs, and dumping a full conversation is *huge*.
-    /// Every other field is request configuration and is shown in full.
+    /// Every other field is request configuration and is shown in full, but
+    /// for the secrets of an [`McpServer`](tool::McpServer).
     ///
     /// `metadata` is shown too, so don't put PII there. If you do, somewhere in
     /// your design you've made a mistake. Rethink your design.
@@ -209,13 +307,25 @@ impl std::fmt::Debug for Prompt {
             .field("temperature", &self.temperature)
             .field("tool_choice", &self.tool_choice)
             .field("tools", &self.tools)
+            .field("mcp_servers", &self.mcp_servers)
             .field("top_k", &self.top_k)
             .field("top_p", &self.top_p)
             .field("thinking", &self.thinking)
             .field("output_config", &self.output_config)
             .field("service_tier", &self.service_tier)
             .field("inference_geo", &self.inference_geo)
+            .field("billing_policy", &self.billing_policy)
             .field("container", &self.container)
+            .field("cache_control", &self.cache_control)
+            .field("speed", &self.speed)
+            .field("diagnostics", &self.diagnostics)
+            .field("fallbacks", &self.fallbacks)
+            .field("fallback_credit_token", &self.fallback_credit_token)
+            .field("resumption", &self.resumption)
+            .field("server_timeout_minutes", &self.server_timeout_minutes)
+            .field("context_management", &self.context_management)
+            .field("compaction", &self.compaction)
+            .field("thread", &self.thread)
             .finish()
     }
 }
@@ -223,7 +333,7 @@ impl std::fmt::Debug for Prompt {
 impl Default for Prompt {
     fn default() -> Self {
         Self {
-            max_tokens: NonZeroU32::new(4096).unwrap(),
+            max_tokens: 4096,
             messages: Default::default(),
             metadata: Default::default(),
             model: Default::default(),
@@ -233,14 +343,25 @@ impl Default for Prompt {
             temperature: Default::default(),
             tool_choice: Default::default(),
             tools: Default::default(),
+            mcp_servers: Default::default(),
             top_k: Default::default(),
             top_p: Default::default(),
             thinking: Default::default(),
             output_config: Default::default(),
             service_tier: Default::default(),
             inference_geo: Default::default(),
+            billing_policy: Default::default(),
             container: Default::default(),
+            speed: Default::default(),
+            diagnostics: Default::default(),
             cache_control: Default::default(),
+            fallbacks: Default::default(),
+            fallback_credit_token: Default::default(),
+            resumption: Default::default(),
+            server_timeout_minutes: Default::default(),
+            context_management: Default::default(),
+            compaction: Default::default(),
+            thread: Default::default(),
         }
     }
 }
@@ -265,18 +386,100 @@ pub enum ServiceTier {
     StandardOnly,
 }
 
-/// Geographic region constraint for inference. Set via
-/// [`Prompt::inference_geo`].
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash)]
-#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq, Eq))]
+/// Inference speed: requested with [`Prompt::speed`] or, for a fallback
+/// model, [`Fallback::speed`], and reported in
+/// [`Usage::speed`](crate::response::Usage::speed).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum Speed {
+    /// The default speed.
+    Standard,
+    /// [Fast mode]: the same model with up to 2.5x the output tokens per
+    /// second, at premium pricing and under its own rate limit.
+    ///
+    /// Only some models have it, and the others answer with a 400. On the
+    /// Claude API, Fable 5.2, Mythos 5.2 and Opus 5.5 need no flag; Opus 5
+    /// (research preview, by request) needs [`Beta::FastMode`].
+    ///
+    /// [Fast mode]: <https://platform.claude.com/docs/en/build-with-claude/fast-mode>
+    /// [`Beta::FastMode`]: crate::Beta::FastMode
+    Fast,
+    /// A speed this crate doesn't know, kept so it round-trips.
+    #[serde(untagged)]
+    Other(Cow<'static, str>),
+}
+
+/// Where [inference runs]. Set via [`Prompt::inference_geo`]; when unset, the
+/// workspace's own default applies. Models older than Claude 4.6 take none,
+/// not even [`Global`](Self::Global), and answer with a 400.
+///
+/// [inference runs]: <https://platform.claude.com/docs/en/manage-claude/data-residency>
+// No `Eu`: the API answers it with a 400, "inference_geo: must be one of
+// ['global', 'us']" (captured 2026-12-23).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum InferenceGeo {
-    /// United States.
+    /// Wherever there is capacity.
+    Global,
+    /// Only in the United States, at a higher price.
     Us,
-    /// European Union.
-    Eu,
+    /// Any other region, by its wire name.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+
+/// Who [pays for a request](https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/link-and-bill-a-customer).
+/// Set via [`Prompt::billing_policy`]; needs [`Beta::UserProfilesBilling`].
+///
+/// [`Beta::UserProfilesBilling`]: crate::Beta::UserProfilesBilling
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(tag = "type", rename = "billing_policy")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(transform = crate::json_schema::Tag("billing_policy"))
+)]
+#[non_exhaustive]
+pub struct BillingPolicy {
+    /// Who is billed.
+    #[serde(default)]
+    pub bill_to: BillTo,
+}
+
+impl From<BillTo> for BillingPolicy {
+    fn from(bill_to: BillTo) -> Self {
+        Self { bill_to }
+    }
+}
+
+/// Whom a [`BillingPolicy`] bills.
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum BillTo {
+    /// Your own organization (`self` on the wire), as with no policy at all.
+    #[default]
+    #[serde(rename = "self")]
+    Organization,
+    /// The customer behind the client's [`user_profile_id`], which is then
+    /// required. If they have not allowed your organization to bill them the
+    /// request is refused, never billed to you. Not for batches: such a
+    /// request in one is an error result.
+    ///
+    /// [`user_profile_id`]: crate::UserProfileId
+    UserProfile,
+    /// Anyone else, by the wire name.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
 }
 
 /// Message turn order is incorrect. A pure prompt-construction fault the caller
@@ -284,10 +487,16 @@ pub enum InferenceGeo {
 ///
 /// [`User`] and [`Assistant`] turns must alternate. A [`System`] turn may not
 /// open the conversation; it must follow a user turn and either end the array
-/// or immediately precede an assistant turn.
+/// or immediately precede an assistant turn. Several in a row are held to that
+/// as one (probed on `count_tokens`, 2026-12-23).
+///
+/// **Directives:** a system message with no content that only sets the effort
+/// ([`SystemMessage::effort`]) may stand anywhere, even first or between a
+/// `tool_use` and its result, so the rules look through it.
 ///
 /// **Server-tool exception:** two adjacent [`Assistant`] turns are permitted
-/// when the first contains a [`ServerToolUse`] block. Anthropic pauses a
+/// when the first contains a [`ServerToolUse`] or [`McpToolUse`] block.
+/// Anthropic pauses a
 /// long-running server-tool turn with [`StopReason::PauseTurn`]; you continue
 /// it by appending the paused turn back and resending, which yields adjacent
 /// assistant turns that Anthropic merges server-side. Backends that emit
@@ -299,10 +508,17 @@ pub enum InferenceGeo {
 /// is still in flight *only* that continuation may follow
 /// ([`UnfinishedServerToolUse`](Self::UnfinishedServerToolUse)).
 ///
+/// **Compaction exception:** a [`Compaction`](message::Block::Compaction)
+/// block stands in for the messages before it, so an assistant turn holding
+/// one may open the conversation, and another assistant turn may follow a turn
+/// that ends in one. A [`System`] turn may follow a turn that is nothing but
+/// the block.
+///
 /// [`User`]: crate::prompt::message::Role::User
 /// [`Assistant`]: crate::prompt::message::Role::Assistant
 /// [`System`]: crate::prompt::message::Role::System
 /// [`ServerToolUse`]: crate::prompt::message::Block::ServerToolUse
+/// [`McpToolUse`]: crate::prompt::message::Block::McpToolUse
 /// [`StopReason::PauseTurn`]: crate::response::StopReason::PauseTurn
 // Deliberately NOT Serialize: serde's blanket `impl Serialize for Result`
 // would otherwise let an un-unwrapped builder Result pass `impl Serialize`
@@ -315,8 +531,9 @@ pub enum InferenceGeo {
 #[non_exhaustive]
 pub enum TurnOrderError {
     /// The first message must be from the user — assistant and system turns
-    /// cannot open a conversation. Use the top-level [`Prompt::system`] field
-    /// for from-the-start instructions.
+    /// cannot open a conversation, except an assistant turn holding a
+    /// [`Compaction`](message::Block::Compaction) block. Use the top-level
+    /// [`Prompt::system`] field for from-the-start instructions.
     ///
     /// [`Prompt::system`]: Prompt::system
     #[error("the first message must be from the user, but it is a {} turn", .message.role)]
@@ -324,9 +541,9 @@ pub enum TurnOrderError {
         /// The offending first message.
         message: Message,
     },
-    /// `second` is not a legal turn after `first`. Either two same-role turns
-    /// are adjacent, or a [`System`] turn is misplaced — it must follow a user
-    /// turn or an assistant turn
+    /// `second` is not a legal turn after `first`. Either two user or two
+    /// assistant turns are adjacent, or a [`System`] turn is misplaced — it
+    /// must follow a user turn or an assistant turn
     /// [ending in a server-tool result](crate::prompt::message::Message::ends_in_server_tool_result),
     /// and must precede an assistant turn or end the array.
     ///
@@ -371,21 +588,219 @@ pub enum TurnOrderError {
     /// resend to resume it, or drop the whole paused turn. Abandoning it in
     /// place is a 400 on the wire.
     ///
+    /// Or the turn also called client tools, and the server tool [waits] for
+    /// their results: then a user turn of those, and nothing else, may
+    /// follow, and the next assistant turn must have the server tool's
+    /// result. [`Prompt::unfinished_server_tool_uses`] says when that is.
+    ///
+    /// [waits]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#when-a-server-tool-is-still-waiting>
+    ///
     /// [`Assistant`]: crate::prompt::message::Role::Assistant
     #[error(
-        "{} server_tool_use block(s) are still in flight; only an assistant \
-         continuation may follow: {}",
+        "{} server or MCP tool call(s) are still in flight; only the results \
+         of client tools called beside them, and then an assistant \
+         continuation, may follow: {}",
         .unfinished.len(),
         .unfinished.join(", ")
     )]
     UnfinishedServerToolUse {
         /// The assistant message with the in-flight server tool call(s).
         message: Message,
-        /// The `server_tool_use` ids no result answers yet.
+        /// The `server_tool_use` and `mcp_tool_use` ids no result answers
+        /// yet.
         unfinished: Vec<String>,
+    },
+    /// A turn has two results for one [async call], the second perhaps
+    /// [merged](Prompt::seat) in. An [`Assistant`] turn must come between
+    /// them: hold the newer until after it, or [replace the older].
+    ///
+    /// [async call]: crate::tool::Result#async-calls
+    /// [`Assistant`]: crate::prompt::message::Role::Assistant
+    /// [replace the older]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/manage-async-tool-calls#after-a-response-that-you-leave-out>
+    #[error(
+        "two results for the call {tool_use_id} have no assistant turn \
+         between them"
+    )]
+    RepeatedToolResult {
+        /// The message with the second result.
+        message: Message,
+        /// The call both answer.
+        tool_use_id: String,
+    },
+    /// A result for an [async call] that has already ended: any result but a
+    /// [running](crate::tool::Result::running) one ends its call, the first
+    /// included. Drop the newer one.
+    ///
+    /// [async call]: crate::tool::Result#async-calls
+    #[error(
+        "a result for the call {tool_use_id} follows the one that ended it"
+    )]
+    ToolResultAfterEnd {
+        /// The message with the late result.
+        message: Message,
+        /// The call that had ended.
+        tool_use_id: String,
+    },
+    /// A [running](crate::tool::Result::running) result for a client
+    /// toolset's call: only calls to custom tools can be async.
+    #[error(
+        "the call {tool_use_id} is to a toolset, which can't be answered as \
+         still running"
+    )]
+    RunningToolsetCall {
+        /// The message with the result.
+        message: Message,
+        /// The call it answers.
+        tool_use_id: String,
+    },
+    /// A [`System`] turn that [offers or withdraws a tool][change] follows an
+    /// assistant turn ending in a server-tool result, which the API takes for
+    /// a paused one, directly or after other [`System`] turns. Resume the
+    /// turn, then change the tools. [`Prompt::seat`] waits by itself.
+    ///
+    /// [`System`]: crate::prompt::message::Role::System
+    /// [change]: SystemMessage::add_tool
+    #[error(
+        "a tool change may not directly follow a paused assistant turn; \
+         resume it, then change the tools"
+    )]
+    ToolChangeAfterPause {
+        /// The system message with the change.
+        message: Message,
+    },
+    /// A turn holds a block of a `type` this crate doesn't know that was
+    /// streamed in pieces it could not put together
+    /// ([`UnknownBlock::is_unassembled`]). It is not what the model wrote, so
+    /// it can be saved but not sent: take it out, or ask again without
+    /// streaming.
+    ///
+    /// [`UnknownBlock::is_unassembled`]: crate::response::UnknownBlock::is_unassembled
+    #[error(
+        "a {} turn holds an unknown `{kind}` block that arrived in pieces \
+         this crate could not assemble: remove it, or ask for the turn again \
+         without streaming",
+        .message.role
+    )]
+    Unassembled {
+        /// The message with the block.
+        message: Message,
+        /// The block's `type`.
+        kind: String,
     },
 }
 static_assertions::assert_impl_all!(TurnOrderError: Send, Sync);
+
+/// Where in `history` a turn is whose client calls are answered, the last
+/// thing in it, while server calls beside them [wait], and the ids of those.
+/// [`None`] when no call waits.
+///
+/// [wait]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#when-a-server-tool-is-still-waiting>
+fn waiting_calls(
+    history: &[Message],
+    resumable: bool,
+) -> Option<(usize, Vec<&str>)> {
+    let mut turns = history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, turn)| !turn.is_directive());
+    turns.next().filter(|(_, tail)| !tail.role.is_assistant())?;
+    let (at, turn) = turns.find(|(_, turn)| turn.role.is_assistant())?;
+    let waiting: Vec<_> = turn.in_flight(resumable).collect();
+    (!waiting.is_empty()).then_some((at, waiting))
+}
+
+/// Check that `next` lets the [`waiting_calls`] of `history` run: until the
+/// assistant turn that has their results, only a system turn or more
+/// client results may come (probed on `count_tokens`, 2026-12-23).
+fn check_waiting_calls(
+    history: &[Message],
+    next: &Message,
+    resumable: bool,
+) -> Result<(), TurnOrderError> {
+    let Some((at, waiting)) = waiting_calls(history, resumable) else {
+        return Ok(());
+    };
+    let runs = match next.role {
+        message::Role::System => true,
+        message::Role::User => next.has_only_tool_results(),
+        message::Role::Assistant => waiting.iter().all(|id| {
+            next.content
+                .iter()
+                .any(|block| block.server_tool_result_id() == Some(id))
+                || message::answered_by_unknown(&next.content, id)
+        }),
+    };
+    if runs {
+        return Ok(());
+    }
+    Err(TurnOrderError::UnfinishedServerToolUse {
+        message: history[at].clone(),
+        unfinished: waiting.into_iter().map(String::from).collect(),
+    })
+}
+
+/// Check every [async call](crate::tool::Result#async-calls) in `messages`:
+/// its results have an assistant turn between them, and none follows the one
+/// that ended it. Calls no [`running`](crate::tool::Result::running) result
+/// answers are not checked, nor is a late result whose call or first result
+/// isn't in `messages` (dropped before a compaction, say).
+///
+/// Consecutive user turns count as one, as they do for the API.
+fn check_async_results<'m>(
+    messages: impl IntoIterator<Item = &'m Message>,
+) -> Result<(), TurnOrderError> {
+    /// What a call's results so far say.
+    struct Call {
+        /// Whether one of them was `running`.
+        is_async: bool,
+        ended: bool,
+        /// How many assistant turns came before the newest.
+        round: usize,
+    }
+
+    let mut calls: BTreeMap<&str, Call> = BTreeMap::new();
+    let mut round = 0;
+    for message in messages {
+        if message.role == message::Role::Assistant {
+            round += 1;
+            // A backend may reuse an id: a new call, as the API reads it too.
+            message.client_tool_use_ids().for_each(|id| {
+                calls.remove(id);
+            });
+        }
+        for result in message.tool_results() {
+            let running = result.is_running();
+            let id: &str = &result.tool_use_id;
+            let earlier = calls.insert(
+                id,
+                Call {
+                    is_async: running,
+                    ended: !running,
+                    round,
+                },
+            );
+            let Some(earlier) = earlier else { continue };
+            if !(earlier.is_async || running) {
+                continue;
+            }
+            if earlier.round == round {
+                return Err(TurnOrderError::RepeatedToolResult {
+                    message: message.clone(),
+                    tool_use_id: id.into(),
+                });
+            }
+            if earlier.ended {
+                return Err(TurnOrderError::ToolResultAfterEnd {
+                    message: message.clone(),
+                    tool_use_id: id.into(),
+                });
+            }
+            calls.entry(id).and_modify(|call| call.is_async = true);
+        }
+    }
+    Ok(())
+}
 
 /// Error from [`Prompt::add_examples`]: an exemplar failed to serialize, or
 /// inserting the example pairs violated [turn order].
@@ -406,6 +821,33 @@ pub enum ExamplesError {
     TurnOrder(#[from] TurnOrderError),
 }
 static_assertions::assert_impl_all!(ExamplesError: Send, Sync);
+
+/// Why [`Prompt::prewarm`] made no request: it would have been billed and
+/// warmed nothing, been refused, or cost the caller something.
+// Not `Serialize`, like `TurnOrderError`.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PrewarmError {
+    /// No cache breakpoint is set, or only an [automatic](Prompt::auto_cache)
+    /// one with no block to go on. Set one, as [`Prompt::cache`] does.
+    #[error("nothing would be cached: the prompt has no cache breakpoint")]
+    NothingToCache,
+    /// The prompt [continues a thread](Prompt::on_thread). A response can be
+    /// continued once, and the pre-warm would be that once. The API holds the
+    /// conversation anyway: warm the whole prompt instead.
+    #[error("a request that continues a thread can't be pre-warmed")]
+    ThreadContinue,
+    /// The last turn isn't over: a call of your tools has no result, or the API
+    /// has yet to run one of its own (a server tool's or an MCP server's),
+    /// which it would, zero output tokens or not. Warm the prompt once that is
+    /// settled.
+    #[error("the last turn isn't over: no result yet for {}", calls.join(", "))]
+    Unfinished {
+        /// The ids of the calls.
+        calls: Vec<String>,
+    },
+}
+static_assertions::assert_impl_all!(PrewarmError: Send, Sync);
 
 /// What [`Prompt::seat`] did with a message — the seating outcome a driver
 /// branches on instead of diffing [`messages`](Prompt::messages) lengths.
@@ -456,10 +898,7 @@ impl Prompt {
     /// [`check_turn_order`]: Prompt::check_turn_order
     pub fn user(content: impl Into<Content>) -> Self {
         let prompt = Self {
-            messages: vec![Message {
-                role: message::Role::User,
-                content: content.into(),
-            }],
+            messages: vec![Message::new(message::Role::User, content)],
             ..Self::default()
         };
         debug_assert!(
@@ -546,33 +985,97 @@ impl Prompt {
     /// Check the turn order of [`messages`]. Returns the **first** placement
     /// violation found.
     ///
+    /// The later results of an [async call] are checked like any other, but
+    /// not that [`tools`](Prompt::tools) declares [`Wait`](crate::tool::Wait).
+    ///
+    /// [async call]: crate::tool::Result#async-calls
     /// [`messages`]: Prompt::messages
     pub fn check_turn_order(&self) -> Result<(), TurnOrderError> {
-        if let Some(first) = self.messages.first().filter(|m| !m.role.is_user())
-        {
+        let turns = self.messages.iter().filter(|m| !m.is_directive());
+        if let Some(first) = turns.clone().next().filter(|m| !m.may_open()) {
             return Err(TurnOrderError::BadFirst {
                 message: first.clone(),
             });
         }
         for message in &self.messages {
-            Self::check_results_lead(message)?;
+            message.check_assembled()?;
+            Self::check_results(message)?;
         }
-        for pair in self.messages.windows(2) {
-            pair[0].may_precede(&pair[1])?;
+        turns.clone().zip(turns.clone().skip(1)).try_for_each(
+            |(turn, next)| turn.may_precede_if(next, self.is_resumable()),
+        )?;
+        self.messages
+            .iter()
+            .enumerate()
+            .try_for_each(|(at, next)| {
+                check_waiting_calls(
+                    &self.messages[..at],
+                    next,
+                    self.is_resumable(),
+                )
+            })?;
+        check_async_results(&self.messages)?;
+        // The API judges consecutive system turns together.
+        let mut paused = false;
+        for turn in turns {
+            if !turn.role.is_system() {
+                paused = turn.ends_in_server_tool_result();
+            } else if paused && turn.changes_tools() {
+                return Err(TurnOrderError::ToolChangeAfterPause {
+                    message: turn.clone(),
+                });
+            }
         }
         Ok(())
     }
 
+    /// Whether the last turn that isn't a system one ends in a server-tool
+    /// result, so that the API takes no tool change next.
+    fn holds_tool_changes(&self) -> bool {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| !m.role.is_system())
+            .is_some_and(|m| m.ends_in_server_tool_result())
+    }
+
+    /// The token of the paused turn the next request continues.
+    #[cfg(feature = "chat")]
+    pub(crate) fn resumption_token(&self) -> Option<&ResumptionToken> {
+        self.resumption.as_ref()?.token()
+    }
+
+    /// Whether [`resumption`](Self::resumption) is enabled, so that a turn
+    /// goes back whole and the API skips what a declining model left in it.
+    pub(crate) fn is_resumable(&self) -> bool {
+        matches!(self.resumption, Some(Resumption::Enabled { .. }))
+    }
+
+    /// The last message that isn't a [directive] (a message which only sets
+    /// the effort): the turn whatever comes next follows.
+    ///
+    /// [directive]: message::RoleMessage::is_directive
+    pub(crate) fn last_turn(&self) -> Option<&Message> {
+        self.messages.iter().rev().find(|m| !m.is_directive())
+    }
+
     /// A turn's [`ToolResult`](message::Block::ToolResult) blocks must lead
     /// (the within-message half of #102; the pairwise half lives in
-    /// [`Message::may_precede`]).
-    fn check_results_lead(message: &Message) -> Result<(), TurnOrderError> {
-        if message.results_lead() {
-            Ok(())
-        } else {
-            Err(TurnOrderError::ToolResultNotLeading {
+    /// [`Message::may_precede`]), and no toolset's call can be running.
+    fn check_results(message: &Message) -> Result<(), TurnOrderError> {
+        if !message.results_lead() {
+            return Err(TurnOrderError::ToolResultNotLeading {
                 message: message.clone(),
-            })
+            });
+        }
+        let running =
+            |r: &&tool::Result| r.toolset_name.is_some() && r.is_running();
+        match message.tool_results().find(running) {
+            None => Ok(()),
+            Some(result) => Err(TurnOrderError::RunningToolsetCall {
+                message: message.clone(),
+                tool_use_id: result.tool_use_id.to_string(),
+            }),
         }
     }
 
@@ -613,14 +1116,23 @@ impl Prompt {
         M: Into<Message>,
     {
         let message: Message = message.into();
-        Self::check_results_lead(&message)?;
-        match self.messages.last() {
+        message.check_assembled()?;
+        Self::check_results(&message)?;
+        match self.last_turn() {
             Some(last) => {
-                last.may_precede(&message)?;
+                last.may_precede_if(&message, self.is_resumable())?;
+                self.check_waiting_calls(&message)?;
+                self.check_late_results(&message)?;
+                if message.changes_tools() && self.holds_tool_changes() {
+                    return Err(TurnOrderError::ToolChangeAfterPause {
+                        message,
+                    });
+                }
             }
+            None if message.is_directive() => {}
             None => {
-                // The first message must be a user message.
-                if !message.role.is_user() {
+                // The first message must be a user message (or a summary).
+                if !message.may_open() {
                     return Err(TurnOrderError::BadFirst {
                         message: message.clone(),
                     });
@@ -629,6 +1141,63 @@ impl Prompt {
         }
         self.messages.push(message);
         Ok(self)
+    }
+
+    /// [`check_waiting_calls`] as if `message` followed, or merged into, the
+    /// tail.
+    fn check_waiting_calls(
+        &self,
+        message: &Message,
+    ) -> Result<(), TurnOrderError> {
+        check_waiting_calls(&self.messages, message, self.is_resumable())
+    }
+
+    /// Ids of the server tool calls the API has yet to run before the
+    /// conversation can go on: those a paused turn at the end [left in
+    /// flight], or those that [wait] under the results of the client tools
+    /// called beside them. While there are any, send the prompt as it is; a
+    /// user turn of anything but tool results is an
+    /// [`UnfinishedServerToolUse`](TurnOrderError::UnfinishedServerToolUse).
+    ///
+    /// [left in flight]: message::RoleMessage::unfinished_server_tool_uses
+    /// [wait]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#when-a-server-tool-is-still-waiting>
+    pub fn unfinished_server_tool_uses(&self) -> Vec<&str> {
+        match self.last_turn() {
+            Some(tail) if tail.role.is_assistant() => {
+                tail.in_flight(self.is_resumable()).collect()
+            }
+            _ => waiting_calls(&self.messages, self.is_resumable())
+                .map(|(_, waiting)| waiting)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Where the assistant turn is whose server calls wait: see
+    /// [`waiting_calls`].
+    #[cfg(feature = "chat")]
+    pub(crate) fn waiting_turn(&self) -> Option<usize> {
+        waiting_calls(&self.messages, self.is_resumable()).map(|(at, _)| at)
+    }
+
+    /// [`check_async_results`] as if `message` followed, or merged into, the
+    /// tail. Only a result the tail didn't call for, or a second one for the
+    /// same call, can break its rules, so nothing else pays for the scan.
+    fn check_late_results(
+        &self,
+        message: &Message,
+    ) -> Result<(), TurnOrderError> {
+        let mut called: std::collections::BTreeSet<&str> = self
+            .last_turn()
+            .into_iter()
+            .flat_map(Message::client_tool_use_ids)
+            .collect();
+        if message
+            .tool_results()
+            .all(|r| called.remove(&*r.tool_use_id))
+        {
+            return Ok(());
+        }
+        check_async_results(self.messages.iter().chain([message]))
     }
 
     /// Extend the [`messages`] from an iterable. For an in-place version, see
@@ -697,10 +1266,12 @@ impl Prompt {
     ///   moment the tail permits a system turn — after a user turn, or an
     ///   assistant turn [ending in a server-tool result][ends] (checked with
     ///   [`may_precede`], the wire rule, stricter than the docs) — concatenating
-    ///   into the tail if that tail is *itself* a system turn (consecutive
-    ///   system turns are illegal apart, legal merged). Otherwise it accumulates
-    ///   in `pending` (merged into one message) to seat on the first later
-    ///   `seat` that opens a slot. Buffering never errors.
+    ///   into the tail if that tail is *itself* a system turn. Otherwise it
+    ///   accumulates in `pending` to seat on the first later `seat` that opens
+    ///   a slot. Buffering never errors. Notes that last differently
+    ///   ([`clear_at`]) or set the [`effort`] stay messages of their own, in
+    ///   order. (An effort-only message may stand anywhere, but waits here
+    ///   too: it applies from the next user turn either way.)
     /// - **anything else → append** through the full turn-order gate
     ///   ([`push_message`]).
     ///
@@ -708,16 +1279,24 @@ impl Prompt {
     /// must pass the turn to the assistant next; seating another user turn
     /// there is an illegal [`BadTransition`]. `pending` is caller-owned (a
     /// driver's per-session field) so casual code that never touches system
-    /// notes keeps [`add_message`]/[`push_message`] and passes `&mut None`.
+    /// notes keeps [`add_message`]/[`push_message`] and passes `&mut vec![]`.
+    ///
+    /// A turn that fell back midway is seated without what the declining model
+    /// left that the API won't take back (see
+    /// [`Content::drop_declined`]), unless the prompt is
+    /// [`resumable`](Self::resumable).
     ///
     /// Which response turns to seat is the response's
     /// [`Disposition`](crate::response::Disposition) — never a clipped one.
     ///
     /// # Errors
     /// [`TurnOrderError`] if the append (or merge) would break turn order.
-    /// System content is buffered, not appended, so it never errors here.
+    /// System content is buffered, not appended, so it never errors here (but
+    /// for an [`Unassembled`](TurnOrderError::Unassembled) block).
     ///
     /// [`Chat`]: <https://docs.rs/misanthropic/latest/misanthropic/chat/struct.Chat.html>
+    /// [`clear_at`]: SystemMessage::clear_at
+    /// [`effort`]: SystemMessage::effort
     /// [`may_precede`]: message::Message::may_precede
     /// [ends]: message::Message::ends_in_server_tool_result
     /// [`System`]: message::Role::System
@@ -728,20 +1307,21 @@ impl Prompt {
     pub fn seat<M>(
         &mut self,
         message: M,
-        pending: &mut Option<SystemMessage>,
+        pending: &mut Vec<SystemMessage>,
     ) -> Result<Seated, TurnOrderError>
     where
         M: Into<Message>,
     {
         let message: Message = message.into();
+        message.check_assembled()?;
 
-        // Operator content never seats onto the user channel: accumulate into
-        // the one pending note and seat it the instant the tail allows.
-        if message.role == message::Role::System {
-            match pending.as_mut() {
-                Some(pending) => pending.extend(message.content),
-                None => *pending = Some(message.content.into()),
-            }
+        // Operator content never seats onto the user channel: buffer it, and
+        // seat it the instant the tail allows.
+        if message.role.is_system() {
+            let note = message
+                .try_into()
+                .expect("a System message converts to SystemMessage");
+            Self::buffer(pending, note);
             return Ok(self
                 .try_seat_pending(pending)
                 .unwrap_or(Seated::Buffered));
@@ -749,8 +1329,15 @@ impl Prompt {
 
         // A same-role tail merges; any other placement is a fresh turn through
         // the full legality gate.
+        let merges =
+            self.messages.last().is_some_and(|m| m.role == message.role);
+        if merges {
+            Self::check_results(&message)?;
+            self.check_waiting_calls(&message)?;
+            self.check_late_results(&message)?;
+        }
         let outcome = match self.messages.last_mut() {
-            Some(last) if last.role == message.role => {
+            Some(last) if merges => {
                 Self::merge_into(last, message)?;
                 Seated::Merged
             }
@@ -759,6 +1346,23 @@ impl Prompt {
                 Seated::Appended
             }
         };
+
+        // A resumable turn goes back whole; otherwise what a declining model
+        // left behind has to go, from the whole turn: it may have declined
+        // while continuing one that was seated paused.
+        if !self.is_resumable()
+            && let Some(tail) = self.messages.last_mut()
+            && tail.role.is_assistant()
+        {
+            let _dropped = tail.content.drop_declined();
+            #[cfg(feature = "log")]
+            if !_dropped.is_empty() {
+                log::debug!(
+                    "Dropped {} block(s) of a model that declined.",
+                    _dropped.len()
+                );
+            }
+        }
 
         // The tail just advanced — a buffered note may now have a legal slot.
         let _ = self.try_seat_pending(pending);
@@ -769,8 +1373,8 @@ impl Prompt {
     /// within-message "[`ToolResult`](message::Block::ToolResult) blocks must
     /// lead" rule (#102). Appending to the tail never disturbs its *leading*
     /// result run, so the predecessor adjacency [`push_message`] already
-    /// checked is preserved — results-lead over the concatenation is the only
-    /// rule a merge can break, so it is all we re-check.
+    /// checked is preserved — results-lead over the concatenation is all we
+    /// re-check here (`check_late_results` has had the async calls).
     ///
     /// [`push_message`]: Prompt::push_message
     fn merge_into(
@@ -798,61 +1402,291 @@ impl Prompt {
         Ok(())
     }
 
-    /// Place the `pending` note when the tail allows, reporting *how* (or
-    /// `None` if it stays buffered):
-    ///
-    /// - tail already a [`System`](message::Role::System) turn →
-    ///   **concatenate** into it ([`Merged`](Seated::Merged)). Consecutive
-    ///   system turns are illegal as *separate* turns, but merged into one they
-    ///   are fine — so a note that lands on a system tail (some agentic loops
-    ///   do seat two in a row) joins it rather than waiting.
-    /// - tail may legally precede a fresh system turn ([`may_precede`], reusing
-    ///   the turn-order machinery) → **append** ([`Appended`](Seated::Appended)).
-    /// - otherwise the note is put back untouched → `None`.
+    /// Add `note` to the end of `pending`, joining the last one when they
+    /// last as long and neither sets the effort.
+    pub(crate) fn buffer(
+        pending: &mut Vec<SystemMessage>,
+        note: SystemMessage,
+    ) {
+        match pending.last_mut() {
+            Some(last) if last.absorbs(&note) => last.extend(note.content),
+            _ => pending.push(note),
+        }
+    }
+
+    /// Place the `pending` notes when the tail allows, reporting *how* the
+    /// last one went (or `None` if they stay buffered): concatenated into a
+    /// [`System`](message::Role::System) tail that lasts as long
+    /// ([`Merged`](Seated::Merged)), else as a turn of its own
+    /// ([`Appended`](Seated::Appended)).
     ///
     /// The invariant this maintains — a *separately-buffered* note lingers only
     /// while the tail forbids a system turn — is why no pre-request flush is
     /// needed: there is never a legal-but-unseated note at a request boundary.
-    ///
-    /// [`may_precede`]: message::Message::may_precede
     fn try_seat_pending(
         &mut self,
-        pending: &mut Option<SystemMessage>,
+        pending: &mut Vec<SystemMessage>,
     ) -> Option<Seated> {
-        let note = pending.take()?;
-        // Tail already a system turn → concatenate the notes into one turn.
-        if let Some(last) = self.messages.last_mut()
-            && last.role == message::Role::System
-        {
-            last.content.extend(note.content);
-            return Some(Seated::Merged);
+        if pending.is_empty() || !self.takes_a_note() {
+            return None;
         }
-        // Otherwise seat as a fresh system turn iff the tail permits.
-        let note: Message = note.into();
-        match self.messages.last() {
-            Some(tail) if tail.may_precede(&note).is_ok() => {
-                self.messages.push(note);
-                Some(Seated::Appended)
-            }
-            _ => {
-                // Not legal yet — hold it, still typed, for a later seat.
-                *pending =
-                    Some(note.try_into().expect(
-                        "a System message round-trips to SystemMessage",
-                    ));
-                None
+        // All wait for one that must, to stay in order.
+        let changes = |note: &SystemMessage| {
+            note.content.iter().any(message::Block::is_tool_change)
+        };
+        if pending.iter().any(changes) && self.holds_tool_changes() {
+            return None;
+        }
+        let mut seated = None;
+        for note in pending.drain(..) {
+            seated = Some(match self.messages.last_mut() {
+                Some(last) if last.absorbs(&note) => {
+                    last.extend(note.content);
+                    Seated::Merged
+                }
+                _ => {
+                    self.messages.push(note.into());
+                    Seated::Appended
+                }
+            });
+        }
+        seated
+    }
+
+    /// Whether a system turn with content may come next, by the turn-order
+    /// rules ([`may_precede`](message::Message::may_precede)).
+    fn takes_a_note(&self) -> bool {
+        let note = Message::new(message::Role::System, "note");
+        self.last_turn().is_some_and(|tail| {
+            tail.may_precede_if(&note, self.is_resumable()).is_ok()
+        })
+    }
+
+    /// Let other models answer, server-side, when [`model`] refuses:
+    /// [`Fallbacks::Default`], or a list of [`Model`]s or [`Fallback`]s.
+    /// Needs [`Beta::ServerSideFallback`].
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "client")]
+    /// # async fn ask(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// use misanthropic::{Beta, Id, Prompt, prompt::Fallbacks};
+    ///
+    /// let prompt = Prompt::user("How do I prevent buffer overflows in C?")
+    ///     .model(Id::Opus56)
+    ///     .fallbacks(Fallbacks::Default);
+    ///
+    /// let client = client.beta(Beta::ServerSideFallback);
+    /// let reply = client.message(&prompt).await?;
+    /// if reply.used_fallback() {
+    ///     println!("answered by {}", reply.model.name());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Keep it (and the flag) on the conversation's later requests: for
+    /// about an hour they go [straight to the model that answered].
+    ///
+    /// [`model`]: Prompt::model
+    /// [`Model`]: model::Model
+    /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
+    /// [straight to the model that answered]: <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/responses#sticky-routing>
+    pub fn fallbacks(mut self, fallbacks: impl Into<Fallbacks>) -> Self {
+        self.fallbacks = Some(fallbacks.into());
+        self
+    }
+
+    /// Retry a refused request on another model without paying to cache the
+    /// conversation again: send the refusal's token, within 5 minutes, with
+    /// the same prompt and betas but for the [`model`] (and no
+    /// [`fallbacks`]). Needs [`Beta::FallbackCredit`] on both requests, or
+    /// [`Beta::ServerSideFallback`] on the first. See [fallback credit].
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "client")]
+    /// # async fn ask(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// use misanthropic::{Beta, Id, Prompt, prompt::FallbackCredit};
+    ///
+    /// let client = client.beta(Beta::FallbackCredit);
+    /// let prompt = Prompt::user("How do I prevent buffer overflows in C?")
+    ///     .model(Id::Opus56);
+    ///
+    /// let mut reply = client.message(&prompt).await?;
+    /// let details = reply.stop_details.take();
+    /// if let Some(token) = details.and_then(|d| d.fallback_credit_token) {
+    ///     // Served at the normal price if the credit doesn't apply.
+    ///     let credit = FallbackCredit::from(token).best_effort();
+    ///     let retry = prompt.model(Id::Opus5).fallback_credit_token(credit);
+    ///     reply = client.message(&retry).await?;
+    ///     println!("{:?}", reply.usage.fallback_credit);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Clear it once the retry is answered. If server tools ran before the
+    /// refusal, the retry has to [continue the refused response] instead.
+    /// Not redeemed in a batch or by a request that continues a
+    /// [thread](Self::on_thread), and [`Client::count_tokens`] leaves it out.
+    ///
+    /// [`model`]: Self::model
+    /// [`fallbacks`]: Self::fallbacks
+    /// [`Beta::FallbackCredit`]: crate::Beta::FallbackCredit
+    /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
+    /// [fallback credit]: <https://platform.claude.com/docs/en/build-with-claude/fallback-credit>
+    /// [continue the refused response]: <https://platform.claude.com/docs/en/build-with-claude/fallback-credit/redemption#retry-forms>
+    /// [`Client::count_tokens`]: crate::Client::count_tokens
+    pub fn fallback_credit_token(
+        mut self,
+        credit: impl Into<FallbackCredit>,
+    ) -> Self {
+        self.fallback_credit_token = Some(credit.into());
+        self
+    }
+
+    /// Let a turn that stops at a limit ([`MaxTokens`], [`ServerTimeout`] or
+    /// [`PauseTurn`]) continue in a later request, from where it stopped:
+    /// [Resumable Messages]. Needs [`Beta::Resumption`]. Continue it with
+    /// [`Self::resume`].
+    ///
+    /// With this on, an incomplete block is in
+    /// [`Message::incomplete_content`], never in the content.
+    ///
+    /// [`MaxTokens`]: crate::response::StopReason::MaxTokens
+    /// [`ServerTimeout`]: crate::response::StopReason::ServerTimeout
+    /// [`PauseTurn`]: crate::response::StopReason::PauseTurn
+    /// [Resumable Messages]: <https://platform.claude.com/docs/en/build-with-claude/resumption>
+    /// [`Beta::Resumption`]: crate::Beta::Resumption
+    /// [`Message::incomplete_content`]: crate::response::Message::incomplete_content
+    pub fn resumable(self) -> Self {
+        self.resumption(Resumption::enabled())
+    }
+
+    /// Set the [`Resumption`], or the [`ResumptionToken`] to continue with.
+    /// Most callers want [`Self::resumable`] and [`Self::resume`].
+    pub fn resumption(mut self, resumption: impl Into<Resumption>) -> Self {
+        self.resumption = Some(resumption.into());
+        self
+    }
+
+    /// Make this the request that continues `response`, if it paused with a
+    /// [token]: seat its complete blocks, and take its token and
+    /// [`container`]. Returns whether it did. If not, the turn is over (or
+    /// has [no token]): only a spent token is removed, and `response` is
+    /// yours to [`seat`](Self::seat) or drop.
+    ///
+    /// Every request is billed, so bound the loop:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "client")]
+    /// # async fn write(
+    /// #     client: misanthropic::Client,
+    /// # ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    /// use misanthropic::{Beta, Id, Prompt};
+    ///
+    /// let client = client.beta(Beta::Resumption);
+    /// let mut prompt = Prompt::user("Write a long guide to SQL indexes.")
+    ///     .model(Id::Opus56)
+    ///     .resumable();
+    ///
+    /// let mut reply = client.message(&prompt).await?;
+    /// for _ in 0..3 {
+    ///     if !prompt.resume(&reply)? {
+    ///         break;
+    ///     }
+    ///     reply = client.message(&prompt).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Change nothing else in between but the [few fields that can change].
+    /// A streamed response goes through [`FilterExt::with_message`] first: a
+    /// resumed one can't be [applied to the prompt] event by event.
+    ///
+    /// Client calls in the paused turn wait: answer all of the turn's once
+    /// it stops at [`ToolUse`].
+    ///
+    /// # Errors
+    /// [`TurnOrderError`] if the response can't follow the last message.
+    ///
+    /// [token]: crate::response::Message::resumption_token
+    /// [`FilterExt::with_message`]: crate::stream::FilterExt::with_message
+    /// [applied to the prompt]: Self::handle_stream_event
+    /// [`container`]: crate::response::Message::container
+    /// [no token]: <https://platform.claude.com/docs/en/build-with-claude/resumption-troubleshooting#the-response-has-no-token>
+    /// [few fields that can change]: <https://platform.claude.com/docs/en/build-with-claude/resumption-requests#fields-that-can-change>
+    /// [`ToolUse`]: crate::response::StopReason::ToolUse
+    pub fn resume(
+        &mut self,
+        response: &crate::response::Message,
+    ) -> Result<bool, TurnOrderError> {
+        let Some(token) = response.resumption_token() else {
+            self.forget_resumption_token();
+            return Ok(false);
+        };
+
+        if !response.inner.content.is_empty() {
+            let blocks: Message = response.inner.clone().into();
+            match self.messages.last_mut() {
+                Some(last) if last.role.is_assistant() => {
+                    Self::merge_into(last, blocks)?;
+                }
+                _ => {
+                    self.push_message(blocks)?;
+                }
             }
         }
+        let container = response.container.as_ref();
+        self.continue_with(token.clone(), container.map(|c| c.id.clone()));
+        Ok(true)
+    }
+
+    /// Send this `token` next, for the turn it paused, and the id of the
+    /// `container` it ran in. The skills asked for stay: no other field may
+    /// change on a resuming request.
+    pub(crate) fn continue_with(
+        &mut self,
+        token: ResumptionToken,
+        container: Option<std::borrow::Cow<'static, str>>,
+    ) {
+        if container.is_some() {
+            self.container.get_or_insert_default().id = container;
+        }
+        self.resumption = Some(token.into());
+    }
+
+    /// Remove a spent [`ResumptionToken`], leaving the prompt
+    /// [`resumable`](Self::resumable) if it is.
+    pub(crate) fn forget_resumption_token(&mut self) {
+        if let Some(Resumption::Enabled { token }) = &mut self.resumption {
+            *token = None;
+        }
+    }
+
+    /// Set [`Self::server_timeout_minutes`], from 15 to 60.
+    pub fn server_timeout_minutes(mut self, minutes: u8) -> Self {
+        self.server_timeout_minutes = Some(minutes);
+        self
     }
 
     /// Set the [`max_tokens`]. If this is reached, the [`StopReason`] will be
     /// [`MaxTokens`] in the [`response::Message::stop_reason`].
     ///
+    /// Zero asks for no answer: a cache pre-warm, whose reply is an empty
+    /// message ([`is_prewarm`]). Use [`prewarm`](Self::prewarm) for one, as it
+    /// sees to the breakpoints.
+    ///
+    /// [`is_prewarm`]: crate::response::Message::is_prewarm
     /// [`max_tokens`]: Prompt::max_tokens
     /// [`StopReason`]: crate::response::StopReason
     /// [`MaxTokens`]: crate::response::StopReason::MaxTokens
     /// [`response::Message::stop_reason`]: crate::response::Message::stop_reason
-    pub fn max_tokens(mut self, max_tokens: NonZeroU32) -> Self {
+    pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = max_tokens;
         self
     }
@@ -1003,14 +1837,12 @@ impl Prompt {
     }
 
     /// Set the [`temperature`] — accepts a bare `f32` or [`None`] to use the
-    /// default. Anthropic removed this knob in API version 2026-10-21, a
-    /// [`Client`]'s default, and such a client refuses to send it
-    /// ([`ApiVersion`]); other servers that speak this API still honor it.
-    /// It is omitted from the wire when unset.
+    /// default. Current Claude models reject any other value, and API version
+    /// 2026-10-21 rejects the parameter itself, so a client on that
+    /// [`ApiVersion`] refuses to send it; other servers that speak this API
+    /// still honor it. It is omitted from the wire when unset.
     ///
-    /// [`Client`]: crate::Client
     /// [`ApiVersion`]: crate::ApiVersion
-    ///
     /// [`temperature`]: Prompt::temperature
     pub fn temperature(mut self, temperature: impl Into<Option<f32>>) -> Self {
         self.temperature = temperature.into();
@@ -1033,11 +1865,51 @@ impl Prompt {
         self
     }
 
-    /// Set the [`container`] ID to reuse across requests (code execution).
+    /// Set who pays for the request, e.g. [`BillTo::UserProfile`]. Needs
+    /// [`Beta::UserProfilesBilling`].
     ///
-    /// [`container`]: Prompt::container
-    pub fn container(mut self, id: impl Into<Cow<'static, str>>) -> Self {
-        self.container = Some(id.into());
+    /// ```rust,no_run
+    /// # use misanthropic::{Beta, Prompt, prompt::BillTo};
+    /// # #[cfg(feature = "client")]
+    /// # async fn bill(
+    /// #     client: misanthropic::Client,
+    /// # ) -> misanthropic::client::Result<()> {
+    /// let prompt = Prompt::user("Hi!").billing_policy(BillTo::UserProfile);
+    /// let reply = client
+    ///     .beta(Beta::UserProfilesBilling)
+    ///     .user_profile_id("uprof_011CZkZCu8hGbp5mYRQgUmz9")
+    ///     .message(&prompt)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`Beta::UserProfilesBilling`]: crate::Beta::UserProfilesBilling
+    pub fn billing_policy(mut self, policy: impl Into<BillingPolicy>) -> Self {
+        self.billing_policy = Some(policy.into());
+        self
+    }
+
+    /// Set the code execution [`Container`]: an id or a [`response`]'s
+    /// container to reuse, a [`Skill`] to load, or a [`Container`] with both.
+    ///
+    /// [`response`]: crate::response::Message::container
+    pub fn container(mut self, container: impl Into<Container>) -> Self {
+        self.container = Some(container.into());
+        self
+    }
+
+    /// Set the inference [`Speed`], e.g. [`Speed::Fast`].
+    pub fn speed(mut self, speed: Speed) -> Self {
+        self.speed = Some(speed);
+        self
+    }
+
+    /// Ask the API why the prompt cache missed, compared to the request that
+    /// `previous` (a response or its id) answered. Pass
+    /// [`Diagnostics::default`] on the first turn.
+    pub fn diagnostics(mut self, previous: impl Into<Diagnostics>) -> Self {
+        self.diagnostics = Some(previous.into());
         self
     }
 
@@ -1123,17 +1995,18 @@ impl Prompt {
     }
 
     /// Add a tool to the request — anything [`Into`] a [`MethodDef`]: a
-    /// [`CustomMethodDef`], a [`ServerMethodDef`], or (with the `memory`
-    /// feature) a memory tool. The right [`MethodDef`] variant is chosen for
-    /// you.
+    /// [`CustomMethodDef`], a [`ServerMethodDef`] or one of their configs (e.g.
+    /// [`WebSearch`]), or (with the `memory` feature) a memory tool. The right
+    /// [`MethodDef`] variant is chosen for you.
     ///
     /// ```
-    /// # use misanthropic::{Prompt, tool::{CustomMethodDef, ServerMethodDef}};
+    /// # use misanthropic::{Prompt, tool::{CustomMethodDef, WebSearch}};
     /// let prompt = Prompt::default()
     ///     .add_tool(CustomMethodDef::simple("get_weather", "Get the weather."))
-    ///     .add_tool(ServerMethodDef::web_search(Default::default()));
+    ///     .add_tool(WebSearch::default().max_uses(5));
     /// ```
     ///
+    /// [`WebSearch`]: crate::tool::WebSearch
     /// [`MethodDef`]: crate::tool::MethodDef
     /// [`CustomMethodDef`]: crate::tool::CustomMethodDef
     /// [`ServerMethodDef`]: crate::tool::ServerMethodDef
@@ -1185,6 +2058,61 @@ impl Prompt {
         self
     }
 
+    /// Add a remote [`McpServer`] for the API to connect to (the [MCP
+    /// connector]). Add its [`McpToolset`] with [`add_tool`], and send
+    /// [`Beta::McpClient20261121`].
+    ///
+    /// ```
+    /// # use misanthropic::{Prompt, tool::{McpServer, McpToolset}};
+    /// let prompt = Prompt::default()
+    ///     .add_mcp_server(McpServer::new("wiki", "https://mcp.example.com/mcp"))
+    ///     .add_tool(McpToolset::new("wiki"));
+    /// ```
+    ///
+    /// [MCP connector]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector>
+    /// [`McpServer`]: tool::McpServer
+    /// [`McpToolset`]: tool::McpToolset
+    /// [`add_tool`]: Self::add_tool
+    /// [`Beta::McpClient20261121`]: crate::Beta::McpClient20261121
+    pub fn add_mcp_server(mut self, server: tool::McpServer) -> Self {
+        self.mcp_servers.get_or_insert_default().push(server);
+        self
+    }
+
+    /// Replace the [`mcp_servers`](Self#structfield.mcp_servers) (at most 20).
+    /// To append one, use [`add_mcp_server`](Self::add_mcp_server).
+    pub fn mcp_servers(
+        mut self,
+        servers: impl IntoIterator<Item = tool::McpServer>,
+    ) -> Self {
+        self.mcp_servers = Some(servers.into_iter().collect());
+        self
+    }
+
+    /// Drop the [`authorization_token`] of every MCP server, before a
+    /// [`Prompt`] is saved or shown: serialized, it holds them in the clear.
+    ///
+    /// ```
+    /// # use misanthropic::{Prompt, tool::McpServer};
+    /// # let token = String::from("not-a-token");
+    /// # let prompt = Prompt::default().add_mcp_server(
+    /// #     McpServer::new("wiki", "https://mcp.example.com/mcp")
+    /// #         .authorization_token(token),
+    /// # );
+    /// let mut saved = prompt.clone();
+    /// saved.forget_mcp_tokens();
+    /// assert!(!serde_json::to_string(&saved)?.contains("not-a-token"));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    ///
+    /// [`authorization_token`]: tool::McpServer::authorization_token
+    pub fn forget_mcp_tokens(&mut self) -> &mut Self {
+        for server in self.mcp_servers.iter_mut().flatten() {
+            server.authorization_token = None;
+        }
+        self
+    }
+
     /// Register every [`MethodDef`] a [`Tool`] exposes through its
     /// [`definitions`] — the one-liner for the common case of handing the
     /// model a typed tool:
@@ -1220,9 +2148,10 @@ impl Prompt {
     /// [`defer_loading`](CustomMethodDef::defer_loading), so the API loads their
     /// schemas only when the model discovers them through the [tool-search
     /// tool](tool::ServerMethodDef::tool_search_regex). Server tools are left
-    /// untouched (they are never deferred).
+    /// untouched: each config has its own `defer_loading`.
     ///
-    /// The Messages API requires at least one non-deferred tool, so pair this
+    /// The Messages API requires at least one non-deferred tool (but for a
+    /// conversation that [adds one](SystemMessage::add_tool)), so pair this
     /// with a tool-search server tool — which stays non-deferred and gives the
     /// model a way to find the deferred ones:
     ///
@@ -1249,7 +2178,7 @@ impl Prompt {
     // really wants this they can submit a PR.
 
     /// Set the top K tokens to consider for each token — accepts a bare
-    /// [`NonZeroU16`] or `None` for the default. Removed upstream like
+    /// [`NonZeroU16`] or `None` for the default. Rejected upstream like
     /// [`temperature`], but kept for other servers.
     ///
     /// [`temperature`]: Prompt::temperature
@@ -1259,7 +2188,7 @@ impl Prompt {
     }
 
     /// Set the top P for nucleus sampling — accepts a bare `f32` or [`None`]
-    /// for the default. Removed upstream like [`temperature`], but kept
+    /// for the default. Rejected upstream like [`temperature`], but kept
     /// for other servers.
     ///
     /// [`temperature`]: Prompt::temperature
@@ -1332,6 +2261,56 @@ impl Prompt {
     /// [`Thinking::adaptive`]: crate::prompt::Thinking::adaptive
     pub fn effort(mut self, effort: Effort) -> Self {
         self.merge_output_config(OutputConfig::effort(effort));
+        self
+    }
+
+    /// Set [`context_management`], replacing any: one [`ContextEdit`] (such as
+    /// [`ClearToolUses`]) or a whole [`ContextManagement`]. To add another
+    /// edit, use [`add_context_edit`].
+    ///
+    /// ```
+    /// use misanthropic::{Prompt, prompt::{ClearThinking, ClearToolUses}};
+    ///
+    /// let prompt = Prompt::default()
+    ///     .context_management(ClearToolUses::default().keep(3))
+    ///     .add_context_edit(ClearThinking::default().keep(2));
+    /// ```
+    ///
+    /// [`context_management`]: Prompt#structfield.context_management
+    /// [`add_context_edit`]: Prompt::add_context_edit
+    pub fn context_management(
+        mut self,
+        config: impl Into<ContextManagement>,
+    ) -> Self {
+        self.context_management = Some(config.into());
+        self
+    }
+
+    /// Add an edit to [`context_management`], replacing one of the same
+    /// strategy (see [`ContextManagement::edit`]).
+    ///
+    /// [`context_management`]: Prompt#structfield.context_management
+    pub fn add_context_edit(mut self, edit: impl Into<ContextEdit>) -> Self {
+        self.context_management
+            .get_or_insert_with(Default::default)
+            .push(edit);
+        self
+    }
+
+    /// Ask for a summary of the messages instead of a reply. See
+    /// [`Compaction`] for how to swap it in.
+    pub fn compaction(mut self, compaction: Compaction) -> Self {
+        self.compaction = Some(compaction);
+        self
+    }
+
+    /// Set the advisory [`TaskBudget`] for the whole agentic loop, preserving
+    /// the rest of the [`output_config`]. Needs
+    /// [`Beta::TaskBudgets`](crate::Beta::TaskBudgets).
+    ///
+    /// [`output_config`]: Prompt::output_config
+    pub fn task_budget(mut self, budget: impl Into<TaskBudget>) -> Self {
+        self.merge_output_config(budget.into().into());
         self
     }
 
@@ -1477,14 +2456,14 @@ impl Prompt {
     /// block already marked.
     fn plan_end(&self, cache_control: CacheControl) -> Plan {
         if let Some(last) = self.messages.len().checked_sub(1) {
+            let last = self.settled(last);
             let end = self.message_end(last);
             return self.plan(end, cache_control, &[last]);
         }
 
         let end = match &self.system {
             Some(system) => {
-                let i = system.len().checked_sub(1);
-                let i = i.filter(|&i| system[i].cache_slot().is_some());
+                let i = system.auto_cache_index();
                 let at = |i| Breakpoint::Block(BlockIndex::System(i));
                 i.map(|i| (at(i), system[i].is_cached()))
             }
@@ -1496,6 +2475,44 @@ impl Prompt {
         let free = self.cache_markers() < MAX_CACHE_CONTROLS_PER_REQUEST;
         let end = end.filter(|&(_, marked)| free || marked);
         self.plan(end.map(|(at, _)| at), cache_control, &[])
+    }
+
+    /// Plan a marker on the last block that takes one, for a
+    /// [pre-warm](Self::prewarm): the next request's lookback finds it there.
+    /// Unlike [`Self::plan_end`], it goes on past a block that doesn't.
+    fn plan_shared_end(&self, cache_control: CacheControl) -> Plan {
+        use message::Block;
+
+        // The API refuses a marker on empty text.
+        let takes = |block: &Block| {
+            block.takes_auto_cache()
+                && !matches!(block, Block::Text { text, .. } if text.is_empty())
+        };
+        let last = |content: &Content| content.iter().rposition(takes);
+        let in_messages = || {
+            let messages = self.messages.iter().enumerate().rev();
+            messages.filter(|(_, m)| !m.is_turn_scoped()).find_map(
+                |(m, message)| {
+                    let b = last(&message.content)?;
+                    Some(Breakpoint::Block(BlockIndex::Message((m, b))))
+                },
+            )
+        };
+        let in_system = || {
+            let i = last(self.system.as_ref()?)?;
+            Some(Breakpoint::Block(BlockIndex::System(i)))
+        };
+        let in_tools = || {
+            let tools = self.tools.as_ref()?;
+            let i = tools.iter().rposition(|t| !tool_change::is_deferred(t))?;
+            Some(Breakpoint::Tool(i))
+        };
+        let end = in_messages().or_else(in_system).or_else(in_tools);
+        let keep = match end {
+            Some(Breakpoint::Block(BlockIndex::Message((m, _)))) => vec![m],
+            _ => vec![],
+        };
+        self.plan(end, cache_control, &keep)
     }
 
     /// Enable [automatic prompt caching] with the default 5-minute TTL: the
@@ -1571,6 +2588,112 @@ impl Prompt {
         Ok(())
     }
 
+    /// This prompt as a cache [pre-warm]: a request for no output
+    /// ([`max_tokens`] 0), which only writes the cache at the prompt's
+    /// markers, so that the first real request reads it. The prompt itself is
+    /// left as it is, to send later.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "client")]
+    /// # async fn run(
+    /// #     client: misanthropic::Client,
+    /// # ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    /// use misanthropic::{CachedPrompt, Prompt};
+    ///
+    /// let mut chat = CachedPrompt::cached(
+    ///     Prompt::default().system("<a long manual>"),
+    /// );
+    /// // At startup, and then at least every 5 minutes (the cache's TTL):
+    /// let warm = client.message(chat.prewarm()?).await?;
+    /// println!("{:?} written", warm.usage.cache_creation_input_tokens);
+    ///
+    /// // When somebody asks:
+    /// chat.push_message(misanthropic::prompt::UserMessage::from("Hi!"))?;
+    /// let reply = client.message(&chat).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The request must end in a turn for the model to answer, so a prompt
+    /// that has none gets a placeholder. An [automatic](Self::auto_cache)
+    /// breakpoint would land on that, so it is placed on the last block before
+    /// it that takes one instead. No other marker is added. Tokens that are
+    /// good for one request ([`fallback_credit_token`], [`resumption`]) are
+    /// left out.
+    ///
+    /// While an [async call](crate::tool::Result#async-calls) runs, this keeps
+    /// the cache warm: a [`running`](crate::tool::Result::running) result is an
+    /// answer like any other. [Send it] for the prompt the model answered by
+    /// calling [`Wait`](crate::tool::Wait), without that call.
+    ///
+    /// [Send it]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools-with-other-features#prompt-caching>
+    ///
+    /// # Errors
+    /// [`PrewarmError`], for a prompt that would warm nothing, continues a
+    /// [thread](Self::on_thread), or ends in a turn that isn't over.
+    ///
+    /// The response has no content, and [`is_prewarm`] says so. It is billed
+    /// as input and a cache write, like any request.
+    ///
+    /// # What the API refuses
+    ///
+    /// Zero [`max_tokens`] is a 400 with [`stream`], [`Thinking::enabled`]
+    /// (adaptive thinking is fine), an [output format] or a [`tool_choice`]
+    /// that forces a call, and an error in a [batch]. This leaves them set:
+    /// most are rendered into the prompt, so changing them would warm a prefix
+    /// the real request doesn't have.
+    ///
+    /// [pre-warm]: <https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pre-warming-the-cache>
+    /// [`max_tokens`]: Self#structfield.max_tokens
+    /// [`fallback_credit_token`]: Self#structfield.fallback_credit_token
+    /// [`resumption`]: Self#structfield.resumption
+    /// [`is_prewarm`]: crate::response::Message::is_prewarm
+    /// [`stream`]: crate::Client::stream
+    /// [output format]: OutputConfig::format
+    /// [`tool_choice`]: Self#structfield.tool_choice
+    /// [batch]: crate::Client::batch
+    pub fn prewarm(&self) -> Result<Self, PrewarmError> {
+        if matches!(self.thread, Some(Thread::Continue { .. })) {
+            return Err(PrewarmError::ThreadContinue);
+        }
+        let unanswered = self
+            .last_turn()
+            .into_iter()
+            .filter(|turn| turn.role.is_assistant())
+            .flat_map(|turn| turn.client_tool_use_ids());
+        let calls: Vec<String> = unanswered
+            .chain(self.unfinished_server_tool_uses())
+            .map(String::from)
+            .collect();
+        if !calls.is_empty() {
+            return Err(PrewarmError::Unfinished { calls });
+        }
+        let mut prompt = Self {
+            max_tokens: 0,
+            stream: None,
+            fallback_credit_token: None,
+            ..self.clone()
+        };
+        prompt.forget_resumption_token();
+
+        let placeholder = Message::new(message::Role::User, "warmup");
+        match prompt.last_turn() {
+            // The user's, or a note after it: for the model to answer.
+            Some(turn) if !turn.role.is_assistant() => {}
+            _ => {
+                if let Some(auto) = prompt.cache_control.take() {
+                    let plan = prompt.plan_shared_end(auto);
+                    prompt.apply(plan);
+                }
+                prompt.messages.push(placeholder);
+            }
+        }
+        match prompt.cache_markers() {
+            0 => Err(PrewarmError::NothingToCache),
+            _ => Ok(prompt),
+        }
+    }
+
     /// Place `n` cache breakpoints in a rolling trailing window across
     /// `messages`, spaced 2 positions apart, then enforce the API's hard
     /// 4-marker budget by evicting older message-level breakpoints.
@@ -1599,9 +2722,11 @@ impl Prompt {
     /// evicted to fit. A prefix already holding all 4 leaves no room, so no
     /// message marker survives.
     ///
-    /// A position already carrying a `cache_control` marker is left alone
-    /// (its existing TTL is preserved); only freshly marked positions take
-    /// the requested `cache_control`. Like [`cache`](Prompt::cache), a
+    /// A position already carrying a `cache_control` marker at its end is left
+    /// alone (its existing TTL is preserved); only freshly marked positions
+    /// take the requested `cache_control`. A marker further into the message
+    /// doesn't cover its end, which is marked too, and goes first when the
+    /// budget is short. Like [`cache`](Prompt::cache), a
     /// 5-minute position under a 1-hour marker at or after it is left
     /// unmarked, so this never builds a request
     /// [`check_cache`](Prompt::check_cache) refuses.
@@ -1643,7 +2768,7 @@ impl Prompt {
     /// caller choose the [`CacheControl`] applied to freshly marked
     /// positions.
     ///
-    /// Positions already carrying a marker retain whatever `CacheControl`
+    /// Positions already carrying a marker at their end retain whatever `CacheControl`
     /// they were originally given. When the 4-marker budget forces
     /// eviction, the window slides: the marker at its newest position
     /// always stays — it is what the next request hits — then 5-minute
@@ -1674,7 +2799,7 @@ impl Prompt {
 
     /// Plan the window of [`Self::cache_windowed`]: up to `n` positions at
     /// the tail, spaced by 2 (`len-1, len-3, …`), newest first. A position
-    /// already marked keeps its TTL.
+    /// already marked at its end keeps its TTL.
     fn plan_window(&self, n: usize, cache_control: CacheControl) -> Plan {
         self.plan_window_over(self.messages.len(), n, cache_control)
     }
@@ -1712,11 +2837,20 @@ impl Prompt {
         n: usize,
         cache_control: CacheControl,
     ) -> Plan {
-        let tail: Vec<usize> =
-            (0..n).map_while(|k| len.checked_sub(1 + 2 * k)).collect();
+        let mut tail: Vec<usize> = (0..n)
+            .map_while(|k| len.checked_sub(1 + 2 * k))
+            .map(|m| self.settled(m))
+            .collect();
+        tail.dedup();
+        let hour = matches!(cache_control.ttl(), message::CacheTtl::OneHour);
         let fresh = tail.iter().filter_map(|&m| match self.messages.get(m) {
             None => Some(Breakpoint::Block(BlockIndex::Message((m, 0)))),
-            Some(message) if message.content.has_cache() => None,
+            // Marked at its end is marked. A marker further in is left from
+            // when that was the end (a paused turn its continuation merged
+            // into), and caches nothing after it.
+            Some(message) if message.content.is_cached_at_end() => None,
+            // But a 1-hour marker can't follow a 5-minute one.
+            Some(message) if hour && message.content.has_short_cache() => None,
             Some(_) => self.message_end(m),
         });
         self.plan(fresh, cache_control, &tail)
@@ -1736,19 +2870,38 @@ impl Prompt {
     /// - [`NoBlock`] for a delta or block stop when that turn has no blocks.
     /// - [`UnexpectedIndex`] for a block event whose index isn't the next
     ///   block (a start) or the last one (a delta or a stop).
+    /// - [`ResumedTurn`] for the `message_start` of a [resumed] turn whose
+    ///   first blocks are already here, see below.
     /// - [`Delta`] when the delta doesn't fit the block, and
     ///   [`TurnOrderError`] when `message_start` can't follow the last message.
     ///
-    /// # Note
-    /// - If the `partial-eq` feature is enabled, this will check for equality
-    ///   for `Event::Message` and `Event::ToolUse` events, checking for the
-    ///   consistency of the final message or tool use. Otherwise these messages
-    ///   are ignored.
+    /// # Unknown types
+    /// An unknown block is a [`Block::Other`], which keeps every delta for
+    /// it. An unknown delta for a text or a thought, which a prompt has no
+    /// place for, is dropped with a warning (`log` feature). One for any other
+    /// known block is an error, a tool call above all: from here as a
+    /// [`Delta`], and from [`FilterExt::with_tool_use`] before it gets here.
+    /// An unknown event is ignored: put [`FilterExt::deny_unknown`] before this to refuse them,
+    /// or use [`FilterExt::with_message`], which keeps the deltas.
+    ///
+    /// [`Block::Other`]: message::Block::Other
+    /// [`FilterExt::deny_unknown`]: stream::FilterExt::deny_unknown
+    /// [`FilterExt::with_tool_use`]: stream::FilterExt::with_tool_use
+    ///
+    /// # Resumable turns
+    /// A [`resumable`](Self::resumable) turn is one assistant message over
+    /// several streams, each counting its blocks from 0 and ending in the
+    /// token for the next, none of which a prompt can keep track of. Assemble
+    /// each response with [`FilterExt::with_message`], and give it to
+    /// [`Self::resume`], or to [`Self::seat`] once the turn is over.
     ///
     /// [`EmptyPrompt`]: ApplyEventError::EmptyPrompt
     /// [`ExpectedAssistant`]: ApplyEventError::ExpectedAssistant
     /// [`NoBlock`]: ApplyEventError::NoBlock
     /// [`UnexpectedIndex`]: ApplyEventError::UnexpectedIndex
+    /// [`ResumedTurn`]: ApplyEventError::ResumedTurn
+    /// [resumed]: Self::resume
+    /// [`FilterExt::with_message`]: stream::FilterExt::with_message
     /// [`Delta`]: ApplyEventError::Delta
     /// [`TurnOrderError`]: ApplyEventError::TurnOrderError
     // `ApplyEventError` embeds the offending message/block (~216 B), so the
@@ -1765,12 +2918,26 @@ impl Prompt {
         // Events that open the turn or don't touch it.
         let event = match event {
             Event::MessageStart { message } => {
+                let resumes = self
+                    .resumption
+                    .as_ref()
+                    .is_some_and(|r| r.token().is_some())
+                    && self.last_turn().is_some_and(|m| m.role.is_assistant());
+                if resumes {
+                    cold_path();
+                    return Err(ApplyEventError::ResumedTurn {
+                        event: Event::MessageStart { message },
+                    });
+                }
                 self.push_message(message)?;
                 return Ok(());
             }
             Event::Ping
             | Event::MessageStop
             | Event::MessageDelta { .. }
+            // Of a type this crate doesn't know, so not a block's as far as
+            // can be told.
+            | Event::Other(_)
             // Synthetic and derived from deltas already applied below; the
             // element is part of the block's text/input, not its own block.
             | Event::JsonObject { .. } => {
@@ -1805,14 +2972,35 @@ impl Prompt {
         let open = last.content.len().checked_sub(1);
 
         match event {
-            Event::ContentBlockDelta { index, delta } => match open {
+            Event::ContentBlockDelta {
+                index,
+                delta,
+                replayed,
+            } => match open {
+                // An unknown delta for a block that is only shown: the turn
+                // goes on without it. Any other block is acted on, and
+                // refuses it below.
+                Some(open)
+                    if index == open
+                        && matches!(delta, stream::Delta::Other(_))
+                        && last.content[open].is_only_shown() =>
+                {
+                    #[cfg(feature = "log")]
+                    log::warn!(
+                        "ignored an unknown content block delta: {delta:?}"
+                    );
+                }
                 Some(open) if index == open => {
                     last.content.push_delta(delta)?
                 }
                 Some(max) => {
                     cold_path();
                     return Err(ApplyEventError::UnexpectedIndex {
-                        event: Event::ContentBlockDelta { index, delta },
+                        event: Event::ContentBlockDelta {
+                            index,
+                            delta,
+                            replayed,
+                        },
                         actual: index,
                         max,
                     });
@@ -1820,7 +3008,11 @@ impl Prompt {
                 None => {
                     cold_path();
                     return Err(ApplyEventError::NoBlock {
-                        event: Event::ContentBlockDelta { index, delta },
+                        event: Event::ContentBlockDelta {
+                            index,
+                            delta,
+                            replayed,
+                        },
                     });
                 }
             },
@@ -1844,16 +3036,20 @@ impl Prompt {
                     });
                 }
             }
-            Event::ContentBlockStop { index } => match open {
-                // The last content block has the correct index. There is
-                // nothing to do here.
-                Some(open) if index == open => {}
+            Event::ContentBlockStop { index, incomplete } => match open {
+                // The last content block has the correct index. Unless it was
+                // cut short, there is nothing to do here.
+                Some(open) if index == open => {
+                    if incomplete == Some(true) {
+                        last.content.pop();
+                    }
+                }
                 // Either Anthropic screwed up or somebody mutated the prompt
                 // in between events.
                 Some(max) => {
                     cold_path();
                     return Err(ApplyEventError::UnexpectedIndex {
-                        event: Event::ContentBlockStop { index },
+                        event: Event::ContentBlockStop { index, incomplete },
                         actual: index,
                         max,
                     });
@@ -1861,57 +3057,34 @@ impl Prompt {
                 None => {
                     cold_path();
                     return Err(ApplyEventError::NoBlock {
-                        event: Event::ContentBlockStop { index },
+                        event: Event::ContentBlockStop { index, incomplete },
                     });
                 }
             },
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
             Event::Message { message } => {
                 // The complete message should be identical to the last message
                 // or there is a logic error in the caller.
                 *last = message.inner.into();
             }
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
-            Event::ToolUse { tool_use } => {
-                // The last content block of the last message should be a tool
-                // use. This is the final, assembled tool use.
-                //
-                // If `with_tool_use` and `with_message` are both on, it's
-                // possible there is already a tool use block, in that case
-                // there is nothing to do.
-                if let Some(existing) = last.tool_use() {
-                    if existing.id != tool_use.id {
-                        return Err(ApplyEventError::UnexpectedMessage {
-                            event: Event::ToolUse { tool_use },
-                            last: last.clone(),
-                        });
-                    }
-                } else {
-                    last.content.push(tool_use);
-                }
+            // An assembled call, whose raw events were swallowed.
+            Event::ToolUse { tool_use: call } => {
+                last.push_call(message::Block::ToolUse { call })
             }
-            #[cfg_attr(not(feature = "partial-eq"), allow(unused_variables))]
-            Event::ServerToolUse { tool_use } => {
-                // Like `ToolUse`, but the final block is a `ServerToolUse`. The
-                // API ran it; we just record the assembled call. Idempotent
-                // when `with_tool_use` + `with_message` both run.
-                if let Some(existing) = last.server_tool_use() {
-                    if existing.id != tool_use.id {
-                        return Err(ApplyEventError::UnexpectedMessage {
-                            event: Event::ServerToolUse { tool_use },
-                            last: last.clone(),
-                        });
-                    }
-                } else {
-                    last.content
-                        .push(message::Block::ServerToolUse { call: tool_use });
-                }
+            Event::ServerToolUse { tool_use: call } => {
+                last.push_call(message::Block::ServerToolUse { call })
+            }
+            Event::McpToolUse {
+                tool_use: call,
+                server_name,
+            } => {
+                last.push_call(message::Block::McpToolUse { call, server_name })
             }
             // Applied or ignored above, before the turn was looked up.
             Event::MessageStart { .. }
             | Event::Ping
             | Event::MessageStop
             | Event::MessageDelta { .. }
+            | Event::Other(_)
             | Event::JsonObject { .. } => {}
         }
 
@@ -1965,6 +3138,21 @@ impl Prompt {
                 None => break Ok(self),
             }
         }
+    }
+
+    /// Whether any block, in the system prompt or the messages, holds something
+    /// this crate kept without understanding: see [`Block::has_unknown`] for
+    /// what counts. A seated response keeps only its blocks, so its
+    /// [`Message::has_unknown`] can say more.
+    ///
+    /// [`Block::has_unknown`]: message::Block::has_unknown
+    /// [`Message::has_unknown`]: crate::response::Message::has_unknown
+    pub fn has_unknown(&self) -> bool {
+        let messages = self.messages.iter().map(|message| &message.content);
+        self.system
+            .iter()
+            .chain(messages)
+            .any(message::Content::has_unknown)
     }
 
     /// Initialize a [`Tool`](crate::tool::Tool) with this [`Prompt`] asynchronously.
@@ -2124,18 +3312,21 @@ pub enum ApplyEventError {
         /// The maximum index.
         max: usize,
     },
-    /// Complete message did not match the last message.
-    #[error("The complete message did not match the last message.")]
-    UnexpectedMessage {
-        /// The complete message.
-        event: stream::Event,
-        /// The last message.
-        last: Message,
-    },
     /// Event cannot be applied to an empty prompt.
     #[error("The prompt is empty and cannot accept this `Event`.")]
     EmptyPrompt {
         /// The [`Event`](stream::Event) that caused the error.
+        event: stream::Event,
+    },
+    /// This response continues a [resumed](Prompt::resume) turn, whose
+    /// earlier blocks the prompt already ends with. See
+    /// [`Prompt::handle_stream_event`].
+    #[error(
+        "A resumed turn cannot be streamed onto the prompt: assemble the \
+         response, then `resume` from it or `seat` it."
+    )]
+    ResumedTurn {
+        /// The [`MessageStart`](stream::Event::MessageStart).
         event: stream::Event,
     },
     /// The turn has no content block for this delta or block stop to apply
@@ -2268,14 +3459,26 @@ impl crate::markdown::ToMarkdown for Prompt {
             .iter()
             .flat_map(move |m| m.markdown_events_custom(options));
 
-        // The settings: the request less what is rendered elsewhere
+        // The settings: the request less what is rendered elsewhere, and the
+        // tokens somebody could spend
         let settings: Box<dyn Iterator<Item = Event<'_>>> = if options.settings
         {
             let mut rest = serde_json::to_value(self).unwrap();
             if let Some(map) = rest.as_object_mut() {
                 map.retain(|key, _| {
-                    !matches!(key.as_str(), "system" | "tools" | "messages")
+                    !matches!(
+                        key.as_str(),
+                        "system"
+                            | "tools"
+                            | "messages"
+                            | "fallback_credit_token"
+                    )
                 });
+                if let Some(resumption) =
+                    map.get_mut("resumption").and_then(|r| r.as_object_mut())
+                {
+                    resumption.retain(|key, _| key != "token");
+                }
             }
             let heading_level = options.heading_level.unwrap_or(H3);
             Box::new(
@@ -2292,7 +3495,10 @@ impl crate::markdown::ToMarkdown for Prompt {
                         pulldown_cmark::CodeBlockKind::Fenced("json".into()),
                     )),
                     Event::Text(
-                        serde_json::to_string_pretty(&rest).unwrap().into(),
+                        crate::utils::redact(
+                            &serde_json::to_string_pretty(&rest).unwrap(),
+                        )
+                        .into(),
                     ),
                     Event::End(TagEnd::CodeBlock),
                 ]
@@ -2310,7 +3516,7 @@ impl crate::markdown::ToMarkdown for Prompt {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::num::{NonZeroU16, NonZeroU32};
+    use std::num::NonZeroU16;
 
     use crate::{Id, prompt::message::Role};
 
@@ -2429,7 +3635,7 @@ mod tests {
         let request = Prompt::default();
         assert_eq!(request.model, crate::model::Model::default());
         assert!(request.messages.is_empty());
-        assert_eq!(request.max_tokens, NonZeroU32::new(4096).unwrap());
+        assert_eq!(request.max_tokens, 4096);
         assert!(request.metadata.is_empty());
         assert!(request.stop_sequences.is_none());
         assert!(request.stream.is_none());
@@ -2468,15 +3674,9 @@ mod tests {
     }
 
     fn create_test_messages() -> [Message; 2] {
-        let message = Message {
-            role: Role::User,
-            content: Content::text("Hello"),
-        };
+        let message = Message::new(Role::User, Content::text("Hello"));
 
-        let message2 = Message {
-            role: Role::Assistant,
-            content: Content::text("Hi"),
-        };
+        let message2 = Message::new(Role::Assistant, Content::text("Hi"));
 
         [message, message2]
     }
@@ -2598,6 +3798,45 @@ mod tests {
         assert!(matches!(err, TurnOrderError::BadTransition { .. }));
     }
 
+    /// An MCP call is in flight, answered and resumed as a server tool's is.
+    /// Each rule verified live (2026-12-23), on these captured blocks.
+    #[test]
+    fn test_mcp_turn_order() {
+        use crate::prompt::message::{Block, Content};
+
+        let call: Block = serde_json::from_str(include_str!(
+            "../test/data/server_tools/mcp_tool_use.json"
+        ))
+        .unwrap();
+        let result: Block = serde_json::from_str(include_str!(
+            "../test/data/server_tools/mcp_tool_result.json"
+        ))
+        .unwrap();
+        let turn = |blocks: &[&Block]| {
+            Message::from((
+                Role::Assistant,
+                Content(blocks.iter().map(|b| (*b).clone()).collect()),
+            ))
+        };
+        let user = Message::from((Role::User, "Hi."));
+        let system = Message::from((Role::System, "Be terse."));
+
+        let paused = turn(&[&call]);
+        assert_eq!(paused.tool_uses().count(), 0, "not ours to run");
+        assert!(paused.tool_use().is_none());
+        assert_eq!(paused.unfinished_server_tool_uses().count(), 1);
+        for next in [&user, &system] {
+            assert!(paused.may_precede(next).is_err());
+        }
+        paused.may_precede(&turn(&[&result])).unwrap();
+
+        let done = turn(&[&call, &result]);
+        assert_eq!(done.unfinished_server_tool_uses().count(), 0);
+        for next in [&user, &system] {
+            done.may_precede(next).unwrap();
+        }
+    }
+
     /// Offline mirror of the live `count_tokens` placement probes
     /// (`client::tests::test_count_tokens_validates_system_placement`):
     /// assistant → system is legal iff the assistant turn ends in a
@@ -2638,6 +3877,100 @@ mod tests {
                 .add_message((Role::System, "note"));
             assert_eq!(outcome.is_ok(), legal);
         }
+    }
+
+    /// A search and a client call at once (captured, 2026-12-23): the search
+    /// waits. Each case is as the API answers it on `count_tokens`.
+    #[test]
+    fn test_waiting_server_tool_use() {
+        use crate::prompt::message::{Block, Content};
+
+        let turn = |json: &str| -> Message {
+            let response: crate::response::Message =
+                crate::utils::roundtrip(json);
+            response.inner.into()
+        };
+        let mixed =
+            turn(include_str!("../test/data/waiting/mixed.response.json"));
+        let answered =
+            turn(include_str!("../test/data/waiting/answered.response.json"));
+        let id = mixed.tool_uses().next().unwrap().id.clone();
+        let search = mixed.unfinished_server_tool_uses().next().unwrap();
+        let result = || Block::from(tool::Result::new(id.clone(), "12:00"));
+        let user = |blocks: Vec<Block>| -> Message {
+            (Role::User, Content(blocks)).into()
+        };
+        let system = || Message::from((Role::System, "Be terse."));
+        let text = || Block::text("Thanks.");
+        let say = |text: &str| Message::from((Role::Assistant, text));
+
+        let refusal: crate::stream::ErrorEvent = serde_json::from_str(
+            include_str!("../test/data/waiting/text_after.error.json"),
+        )
+        .unwrap();
+        assert!(refusal.error.message().contains(search));
+
+        for (case, turns, legal) in [
+            ("results", vec![user(vec![result()])], true),
+            ("text too", vec![user(vec![result(), text()])], false),
+            ("no results", vec![user(vec![text()])], false),
+            ("a note", vec![user(vec![result()]), system()], true),
+            (
+                "its result",
+                vec![user(vec![result()]), answered.clone()],
+                true,
+            ),
+            (
+                "then the user",
+                vec![
+                    user(vec![result()]),
+                    system(),
+                    answered.clone(),
+                    user(vec![text()]),
+                ],
+                true,
+            ),
+            (
+                "no result of its own",
+                vec![user(vec![result()]), say("It is noon.")],
+                false,
+            ),
+        ] {
+            let base =
+                || Prompt::user("Go.").add_message(mixed.clone()).unwrap();
+            let mut whole = base();
+            whole.messages.extend(turns.clone());
+            assert_eq!(whole.check_turn_order().is_ok(), legal, "{case}");
+            let pushed = turns
+                .iter()
+                .cloned()
+                .try_fold(base(), |prompt, turn| prompt.add_message(turn));
+            assert_eq!(pushed.is_ok(), legal, "push: {case}");
+            let mut seated = base();
+            let outcome = turns
+                .into_iter()
+                .try_for_each(|turn| seated.seat(turn, &mut vec![]).map(drop));
+            assert_eq!(outcome.is_ok(), legal, "seat: {case}");
+        }
+
+        // `seat` would merge the text in behind the result.
+        let mut prompt = Prompt::user("Go.")
+            .add_message(mixed.clone())
+            .unwrap()
+            .add_message(user(vec![result()]))
+            .unwrap();
+        assert_eq!(prompt.unfinished_server_tool_uses(), [search]);
+        let before = prompt.clone();
+        let error = prompt.seat(user(vec![text()]), &mut vec![]).unwrap_err();
+        assert!(matches!(
+            error,
+            TurnOrderError::UnfinishedServerToolUse { unfinished, .. }
+                if unfinished == [search]
+        ));
+        assert_eq!(prompt, before);
+        prompt.seat(answered, &mut vec![]).unwrap();
+        assert!(prompt.unfinished_server_tool_uses().is_empty());
+        prompt.seat(user(vec![text()]), &mut vec![]).unwrap();
     }
 
     /// Offline mirror of the live "abandoning a paused server tool" probe
@@ -2729,16 +4062,227 @@ mod tests {
         assert!(matches!(err, TurnOrderError::BadTransition { .. }));
     }
 
+    /// The `count_tokens` probes of 2026-12-23 (Haiku 5.5): which turns the
+    /// API takes, one [`placement_turn`] letter each.
+    const SYSTEM_PLACEMENTS: [(&str, bool); 15] = [
+        ("EU", true),
+        ("UE", true),
+        ("UAE", true),
+        ("UEAU", true),
+        ("UAEEU", true),
+        ("USE", true),
+        ("UES", true),
+        ("USSAU", true),
+        ("UTER", true),
+        ("UTRES", true),
+        ("SU", false),
+        ("USU", false),
+        ("USEU", false),
+        ("UAES", false),
+        ("UTSR", false),
+    ];
+
+    /// `U`ser, `A`ssistant, `S`ystem, a system message that only sets the
+    /// `E`ffort, a client `T`ool call, or its `R`esult.
+    fn placement_turn(letter: char) -> Message {
+        match letter {
+            'U' => (Role::User, "hi").into(),
+            'A' => (Role::Assistant, "yo").into(),
+            'S' => (Role::System, "note").into(),
+            'E' => SystemMessage::effort(Effort::Low).into(),
+            'T' => tool::Use::new("f", serde_json::json!({}))
+                .with_id("t1")
+                .into(),
+            'R' => tool::Result::new("t1", "ok").into(),
+            other => panic!("no turn {other}"),
+        }
+    }
+
     #[test]
-    fn test_consecutive_system_rejected() {
-        let err = Prompt::default()
-            .add_messages([
-                (Role::User, "hi"),
-                (Role::System, "be terse"),
-                (Role::System, "and polite"),
-            ])
-            .unwrap_err();
-        assert!(matches!(err, TurnOrderError::BadTransition { .. }));
+    fn test_system_placement_matches_the_probes() {
+        for (turns, legal) in SYSTEM_PLACEMENTS {
+            let mut turns_ = turns.chars().map(placement_turn);
+            let whole = Prompt::default().messages(turns_.clone());
+            assert_eq!(whole.is_ok(), legal, "{turns}");
+            let pushed =
+                turns_.try_fold(Prompt::default(), Prompt::add_message);
+            assert_eq!(pushed.is_ok(), legal, "{turns}, one at a time");
+        }
+    }
+
+    /// Drift detector for [`SYSTEM_PLACEMENTS`].
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    #[ignore = "requires a real API key (but free: count_tokens only)"]
+    async fn test_count_tokens_agrees_on_system_placement() {
+        let client = crate::Client::new(crate::utils::load_api_key().await)
+            .unwrap()
+            .beta(crate::Beta::MidConversationOutputConfig);
+        for (turns, legal) in SYSTEM_PLACEMENTS {
+            let prompt = Prompt {
+                messages: turns.chars().map(placement_turn).collect(),
+                ..Prompt::default().model(crate::Id::Haiku55).add_tool(
+                    CustomMethodDef::builder("f")
+                        .description("f")
+                        .string_param("x", "x", true)
+                        .build()
+                        .unwrap(),
+                )
+            };
+            let counted = client.count_tokens(&prompt).await;
+            assert_eq!(counted.is_ok(), legal, "{turns}: {counted:?}");
+        }
+    }
+
+    /// Every control of this kind in one conversation, on the wire.
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    #[ignore = "This test requires a real API key."]
+    async fn test_conversation_controls_live() {
+        use crate::Beta;
+
+        let client = crate::Client::new(crate::utils::load_api_key().await)
+            .unwrap()
+            .beta(Beta::MidConversationOutputConfig)
+            .beta(Beta::MidConversationSystemClearAt)
+            .beta(Beta::TaskBudgets)
+            .beta(Beta::ThinkingBindingControls);
+        let mut prompt = Prompt::user("Which is larger, 17*69 or 19*62?")
+            .model(crate::Id::Haiku55)
+            .task_budget(20_000)
+            .thinking(
+                Thinking::adaptive()
+                    .display(ThinkingDisplay::Summarized)
+                    .block_binding(PrefixMismatchBehavior::DropBlock),
+            );
+        let mut pending = vec![];
+        let reminder = SystemMessage::from("Work it out step by step.")
+            .clear_at(ClearAt::NextUserMessage);
+        prompt.seat(reminder, &mut pending).unwrap();
+        let response = client.message(&prompt).await.unwrap();
+        assert_eq!(response.input_transformations.as_deref(), Some(&[][..]));
+
+        let thoughts = response.inner.content.thoughts().count();
+        prompt.seat(response, &mut pending).unwrap();
+        prompt
+            .seat(SystemMessage::effort(Effort::Low), &mut pending)
+            .unwrap();
+        prompt.seat((Role::User, "Say OK."), &mut pending).unwrap();
+        // The edit that breaks the thinking's prefix.
+        let prompt = prompt.system("Be brief.");
+        let response = client.message(&prompt).await.unwrap();
+        let entries = response.input_transformations.unwrap();
+        assert_eq!(entries.len(), thoughts);
+        assert!(entries.iter().all(|entry| entry.is_dropped()));
+    }
+
+    /// The bodies the API took on 2026-12-23, built with the crate.
+    #[test]
+    fn system_message_extras_match_the_captured_requests() {
+        let captured = |raw: &str| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(raw).unwrap()["messages"]
+                .take()
+        };
+        let clearing = Prompt::user("Name a color.")
+            .add_message(
+                SystemMessage::from("Answer in one word.")
+                    .clear_at(ClearAt::NextUserMessage),
+            )
+            .unwrap()
+            .add_message(
+                SystemMessage::from("Use lowercase.").clear_at(ClearAt::Never),
+            )
+            .unwrap();
+        let effort = Prompt::user("Name a color.")
+            .add_message((Role::Assistant, "Blue."))
+            .unwrap()
+            .add_message(SystemMessage::effort(Effort::Low))
+            .unwrap()
+            .add_message((Role::User, "Another one."))
+            .unwrap();
+        for (prompt, raw) in [
+            (
+                clearing,
+                include_str!("../test/data/requests/system_clear_at.json"),
+            ),
+            (
+                effort,
+                include_str!("../test/data/requests/system_effort.json"),
+            ),
+        ] {
+            let received: Prompt = serde_json::from_str(raw).unwrap();
+            assert_eq!(received.messages, prompt.messages);
+            // A string `content` is sent back as one text block.
+            let blocks = |mut messages: serde_json::Value| {
+                for message in messages.as_array_mut().unwrap() {
+                    let content = &mut message["content"];
+                    if let Some(text) = content.as_str() {
+                        *content =
+                            serde_json::json!([{"type": "text", "text": text}]);
+                    }
+                }
+                messages
+            };
+            assert_eq!(
+                blocks(serde_json::to_value(&prompt.messages).unwrap()),
+                blocks(captured(raw))
+            );
+        }
+    }
+
+    /// Notes that last differently, or set the effort, are never merged:
+    /// buffered or seated, each keeps its own settings, in order.
+    #[test]
+    fn test_seat_keeps_unlike_notes_apart() {
+        let scoped = |text: &str| {
+            SystemMessage::from(text).clear_at(ClearAt::NextUserMessage)
+        };
+        let notes = || {
+            [
+                SystemMessage::from("a"),
+                SystemMessage::from("b"),
+                scoped("c"),
+                scoped("d"),
+                SystemMessage::effort(Effort::Low),
+                SystemMessage::from("e"),
+            ]
+        };
+        let expected: Vec<Message> = [
+            ["a", "b"].into_iter().collect(),
+            ["c", "d"]
+                .into_iter()
+                .collect::<SystemMessage>()
+                .clear_at(ClearAt::NextUserMessage),
+            SystemMessage::effort(Effort::Low),
+            SystemMessage::from("e"),
+        ]
+        .map(Message::from)
+        .into();
+
+        // After a user turn they seat at once.
+        let mut pending = vec![];
+        let mut now = Prompt::user("hi");
+        let seated = notes().map(|n| now.seat(n, &mut pending).unwrap());
+        use Seated::*;
+        assert_eq!(
+            seated,
+            [Appended, Merged, Appended, Merged, Appended, Appended]
+        );
+        assert_eq!(now.messages[1..], expected);
+
+        // After an assistant turn they wait for the next user turn.
+        let mut later = Prompt::user("hi")
+            .add_message((Role::Assistant, "hello"))
+            .unwrap();
+        for note in notes() {
+            assert_eq!(later.seat(note, &mut pending).unwrap(), Buffered);
+        }
+        assert_eq!(pending.len(), 4);
+        later.seat((Role::User, "go on"), &mut pending).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(later.messages[3..], expected);
+        later.seat((Role::Assistant, "ok"), &mut pending).unwrap();
+        later.check_turn_order().unwrap();
     }
 
     #[test]
@@ -2765,7 +4309,7 @@ mod tests {
     #[test]
     fn test_seat_appends_then_merges_same_role() {
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
 
         assert_eq!(
             prompt.seat((Role::User, "hi"), &mut pending).unwrap(),
@@ -2786,7 +4330,7 @@ mod tests {
         );
         assert_eq!(prompt.messages.len(), 2);
         assert_eq!(prompt.messages[1].content.len(), 2);
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
     }
 
     #[test]
@@ -2794,7 +4338,7 @@ mod tests {
         // Tail is an assistant turn → a system turn may not follow, so the note
         // buffers instead of erroring.
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
         prompt.seat((Role::User, "hi"), &mut pending).unwrap();
         prompt
             .seat((Role::Assistant, "hello"), &mut pending)
@@ -2807,14 +4351,14 @@ mod tests {
             Seated::Buffered
         );
         assert_eq!(prompt.messages.len(), 2);
-        assert!(pending.is_some());
+        assert!(!pending.is_empty());
     }
 
     #[test]
     fn test_seat_eager_seats_system_after_user() {
         // Tail is a user turn → the note seats immediately, ending the array.
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
         prompt.seat((Role::User, "hi"), &mut pending).unwrap();
 
         assert_eq!(
@@ -2825,7 +4369,7 @@ mod tests {
         );
         assert_eq!(prompt.messages.len(), 2);
         assert_eq!(prompt.messages[1].role, Role::System);
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
         prompt.check_turn_order().unwrap();
     }
 
@@ -2834,7 +4378,7 @@ mod tests {
         // Buffered while the tail was an assistant turn, the note rides the
         // first later seat that produces a legal (user) tail.
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
         prompt.seat((Role::User, "hi"), &mut pending).unwrap();
         prompt
             .seat((Role::Assistant, "hello"), &mut pending)
@@ -2842,13 +4386,13 @@ mod tests {
         prompt
             .seat((Role::System, "be terse"), &mut pending)
             .unwrap();
-        assert!(pending.is_some());
+        assert!(!pending.is_empty());
 
         // A new user turn opens the slot; the note follows it.
         prompt
             .seat((Role::User, "still there?"), &mut pending)
             .unwrap();
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
         assert_eq!(prompt.messages.len(), 4);
         assert_eq!(prompt.messages[3].role, Role::System);
         prompt.check_turn_order().unwrap();
@@ -2859,7 +4403,7 @@ mod tests {
         // Consecutive system turns are illegal, so notes buffered across rounds
         // travel merged into a single system turn.
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
         prompt.seat((Role::User, "hi"), &mut pending).unwrap();
         prompt
             .seat((Role::Assistant, "hello"), &mut pending)
@@ -2884,7 +4428,7 @@ mod tests {
         // second joins the seated system turn rather than buffering, since
         // consecutive system turns merge into one.
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
         prompt.seat((Role::User, "hi"), &mut pending).unwrap();
         // First note seats as a fresh system turn after the user tail.
         assert_eq!(
@@ -2903,7 +4447,7 @@ mod tests {
         assert_eq!(prompt.messages.len(), 2);
         assert_eq!(prompt.messages[1].role, Role::System);
         assert_eq!(prompt.messages[1].content.len(), 2);
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
         prompt.check_turn_order().unwrap();
     }
 
@@ -2912,7 +4456,7 @@ mod tests {
         // A system note into an empty prompt stays buffered — system can never
         // be the first message.
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
         assert_eq!(
             prompt
                 .seat((Role::System, "be terse"), &mut pending)
@@ -2920,7 +4464,7 @@ mod tests {
             Seated::Buffered
         );
         assert!(prompt.messages.is_empty());
-        assert!(pending.is_some());
+        assert!(!pending.is_empty());
     }
 
     #[test]
@@ -2935,7 +4479,7 @@ mod tests {
         .unwrap();
 
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
         prompt
             .seat((Role::User, "what time is it?"), &mut pending)
             .unwrap();
@@ -2964,7 +4508,7 @@ mod tests {
         .unwrap();
 
         let mut prompt = Prompt::default();
-        let mut pending = None;
+        let mut pending = vec![];
         prompt.seat((Role::User, "fetch it"), &mut pending).unwrap();
         prompt
             .seat(
@@ -2978,7 +4522,7 @@ mod tests {
             Seated::Appended
         );
         assert_eq!(prompt.messages.last().unwrap().role, Role::System);
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
         prompt.check_turn_order().unwrap();
     }
 
@@ -2993,7 +4537,7 @@ mod tests {
         .unwrap();
 
         let mut prompt = Prompt::user("search it");
-        let mut pending = None;
+        let mut pending = vec![];
         prompt
             .seat((Role::Assistant, Content(vec![search_use])), &mut pending)
             .unwrap();
@@ -3188,25 +4732,75 @@ mod tests {
     fn test_request_params_serde() {
         let prompt = Prompt::default()
             .service_tier(ServiceTier::StandardOnly)
-            .inference_geo(InferenceGeo::Eu)
-            .container("ctr_123");
+            .inference_geo(InferenceGeo::Us)
+            .billing_policy(BillTo::UserProfile)
+            .container("ctr_123")
+            .speed(Speed::Fast)
+            .diagnostics(Diagnostics::default());
 
         let json = serde_json::to_value(&prompt).unwrap();
         assert_eq!(json["service_tier"], "standard_only");
-        assert_eq!(json["inference_geo"], "eu");
+        assert_eq!(json["inference_geo"], "us");
+        assert_eq!(
+            json["billing_policy"],
+            serde_json::json!({
+                "type": "billing_policy",
+                "bill_to": "user_profile"
+            })
+        );
         assert_eq!(json["container"], "ctr_123");
+        assert_eq!(json["speed"], "fast");
+        // An explicit `null`: opted in, nothing to compare yet.
+        assert_eq!(
+            json["diagnostics"],
+            serde_json::json!({"previous_message_id": null})
+        );
 
         // Omitted entirely when unset.
         let bare = serde_json::to_value(Prompt::default()).unwrap();
         assert!(bare.get("service_tier").is_none());
         assert!(bare.get("inference_geo").is_none());
+        assert!(bare.get("billing_policy").is_none());
         assert!(bare.get("container").is_none());
+        assert!(bare.get("speed").is_none());
+        assert!(bare.get("diagnostics").is_none());
 
         // Round-trip.
         let back: Prompt = serde_json::from_value(json).unwrap();
         assert_eq!(back.service_tier, Some(ServiceTier::StandardOnly));
-        assert_eq!(back.inference_geo, Some(InferenceGeo::Eu));
-        assert_eq!(back.container.as_deref(), Some("ctr_123"));
+        assert_eq!(back.inference_geo, Some(InferenceGeo::Us));
+        assert_eq!(back.billing_policy, Some(BillTo::UserProfile.into()));
+        assert_eq!(back.container, Some("ctr_123".into()));
+        assert_eq!(back.speed, Some(Speed::Fast));
+        assert_eq!(back.diagnostics, Some(Diagnostics::default()));
+    }
+
+    /// Each value both ways, one this crate doesn't know included. `self`
+    /// and an omitted `bill_to` were both accepted live (2026-12-23).
+    #[test]
+    fn geo_and_bill_to_round_trip() {
+        for (geo, wire) in [
+            (InferenceGeo::Global, "global"),
+            (InferenceGeo::Us, "us"),
+            (InferenceGeo::Custom("mars".into()), "mars"),
+        ] {
+            assert_eq!(serde_json::to_value(&geo).unwrap(), wire);
+            let back: InferenceGeo =
+                serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, geo);
+        }
+        for (bill_to, wire) in [
+            (BillTo::Organization, "self"),
+            (BillTo::UserProfile, "user_profile"),
+            (BillTo::Custom("mars".into()), "mars"),
+        ] {
+            assert_eq!(serde_json::to_value(&bill_to).unwrap(), wire);
+            let back: BillTo = serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, bill_to);
+        }
+        let omitted: BillingPolicy =
+            serde_json::from_str(r#"{"type":"billing_policy"}"#).unwrap();
+        assert_eq!(omitted, BillTo::Organization.into());
     }
 
     #[test]
@@ -3257,11 +4851,256 @@ mod tests {
         assert_eq!(request.messages, create_test_messages());
     }
 
+    /// A pre-warm asks for nothing, ends in a turn the API can take and
+    /// marks what the real request shares with it.
+    #[test]
+    fn prewarm() {
+        let json = |p: &Prompt| serde_json::to_value(p).unwrap();
+        let shared = Prompt::default().system("A long manual.");
+
+        // The body the capture in `test/data/prewarm` answered, but for its
+        // longer manual.
+        let warm = shared.clone().cache().prewarm().unwrap();
+        let wire: serde_json::Value = serde_json::from_str(
+            r#"{"model":"claude-haiku-4-5","max_tokens":0,"system":[
+                {"type":"text","text":"A long manual.",
+                 "cache_control":{"type":"ephemeral"}}],
+                "messages":[{"role":"user","content":[
+                    {"type":"text","text":"warmup"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(json(&warm), wire);
+        assert_eq!(json(&serde_json::from_value(wire).unwrap()), json(&warm));
+
+        // The automatic slot would land on the placeholder.
+        let auto = shared.clone().auto_cache_1h().unwrap();
+        let warm = auto.prewarm().unwrap();
+        assert_eq!(warm.cache_control, None);
+        let marked = shared.clone().cache_1h().unwrap();
+        assert_eq!(warm.system, marked.system);
+        warm.check_turn_order().unwrap();
+        warm.check_cache().unwrap();
+        assert!(auto.cache_control.is_some(), "the prompt is left alone");
+
+        // With a turn to answer, it is the request itself, less the tokens.
+        let asked = auto.add_message((Role::User, "Hi!")).unwrap().stream();
+        let warm = asked
+            .clone()
+            .fallback_credit_token("spent")
+            .resumption(ResumptionToken::from("spent"))
+            .prewarm()
+            .unwrap();
+        assert_eq!(warm.messages, asked.messages);
+        assert_eq!(warm.cache_control, asked.cache_control);
+        assert_eq!((warm.max_tokens, warm.stream), (0, None));
+        assert_eq!(warm.fallback_credit_token, None);
+        assert!(warm.is_resumable() && warm.resumption_token().is_none());
+
+        // Between turns, the last reply is the end of what is shared.
+        let answered = asked.add_message((Role::Assistant, "Hello.")).unwrap();
+        let warm = answered.prewarm().unwrap();
+        assert_eq!(warm.messages.len(), 3);
+        assert!(warm.messages[1].has_cache());
+        warm.check_turn_order().unwrap();
+
+        // A frozen prompt warms its own prefix.
+        let cached = CachedPrompt::cached(shared);
+        assert_eq!(cached.prewarm().unwrap().system, cached.system);
+    }
+
+    /// The automatic slot goes on the last block that takes a marker, however
+    /// far back.
+    #[test]
+    fn prewarm_marks_the_nearest_block_that_can_be() {
+        use message::Block;
+
+        let base = || {
+            Prompt::default()
+                .add_tool(CustomMethodDef::simple("a", "a"))
+                .system("A long manual.")
+                .auto_cache()
+                .unwrap()
+        };
+        let searched: Message = serde_json::from_str(
+            r#"{"role":"assistant","content":[
+                {"type":"text","text":"Let me look."},
+                {"type":"server_tool_use","id":"srvtoolu_1",
+                 "name":"tool_search_tool_regex","input":{"pattern":"w"}},
+                {"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1",
+                 "content":{"type":"tool_search_tool_search_result",
+                            "tool_references":[]}}]}"#,
+        )
+        .unwrap();
+        let thought: Message = serde_json::from_str(
+            r#"{"role":"assistant","content":[
+                {"type":"text","text":"Yes."},
+                {"type":"thinking","thinking":"","signature":"c2ln"}]}"#,
+        )
+        .unwrap();
+        let block = |at| Breakpoint::Block(at);
+        let after = |turn| {
+            let prompt = base().add_message((Role::User, "Hi!")).unwrap();
+            prompt.add_message(turn).unwrap()
+        };
+        let effort = SystemMessage::effort(Effort::Low);
+        let mut deferred = CustomMethodDef::simple("b", "b");
+        deferred.defer_loading = Some(true);
+        let bare = Prompt {
+            system: Some(Content(vec![])),
+            ..base().add_tool(deferred)
+        };
+
+        for (name, prompt, at) in [
+            (
+                "a server tool's result",
+                after(searched),
+                block(BlockIndex::Message((1, 2))),
+            ),
+            (
+                "trailing thinking",
+                after(thought),
+                block(BlockIndex::Message((1, 0))),
+            ),
+            (
+                "only an effort",
+                base().add_message(effort).unwrap(),
+                block(BlockIndex::System(0)),
+            ),
+            // The last tool, but for a deferred one, which takes none.
+            ("an empty system prompt", bare, Breakpoint::Tool(0)),
+        ] {
+            let warm = prompt.prewarm().unwrap();
+            assert_eq!(warm.cache_control, None, "{name}");
+            assert_eq!(warm.cache_markers(), 1, "{name}");
+            let marked = match at {
+                Breakpoint::Tool(i) => {
+                    warm.tools.as_ref().unwrap()[i].is_cached()
+                }
+                Breakpoint::Block(BlockIndex::System(i)) => {
+                    warm.system.as_ref().unwrap()[i].is_cached()
+                }
+                Breakpoint::Block(BlockIndex::Message((m, b))) => {
+                    warm.messages[m].content[b].is_cached()
+                }
+                Breakpoint::Auto => unreachable!(),
+            };
+            assert!(marked, "{name}: {at}");
+            warm.check_cache().unwrap();
+            let last: &Block = &warm.messages.last().unwrap().content[0];
+            assert_eq!(last.to_string(), "warmup");
+        }
+    }
+
+    /// What is part of the prefix, or of who pays, is what the real request
+    /// has. A call that still runs is no hindrance: `max_tokens` 0 over a
+    /// `running` result is the documented way to keep the cache through a long
+    /// wait, and the API took it (Haiku 5.5, 2026-12-23).
+    #[test]
+    fn prewarm_keeps_what_the_request_has() {
+        let prompt = Prompt::user("Run the tests.")
+            .system("A long manual.")
+            .add_tool(CustomMethodDef::simple("test", "Run the tests."))
+            .add_tool(tool::Wait::default().max_wait_seconds(600))
+            .add_mcp_server(tool::McpServer::new("w", "https://w.example/"))
+            .add_tool(tool::McpToolset::new("w"))
+            .billing_policy(BillTo::UserProfile)
+            .auto_cache()
+            .unwrap();
+        let call = tool::Use::new("test", json!({})).with_id("a");
+        let running = prompt
+            .add_message(call)
+            .unwrap()
+            .add_message(tool::Result::running("a", "Started."))
+            .unwrap();
+        let warm = running.prewarm().unwrap();
+        let expected = Prompt {
+            max_tokens: 0,
+            ..running.clone()
+        };
+        assert!(warm == expected, "{warm:?}");
+
+        // As it does once the model has answered.
+        let answered =
+            running.add_message((Role::Assistant, "It runs.")).unwrap();
+        let warm = answered.prewarm().unwrap();
+        assert_eq!(warm.messages.len(), answered.messages.len() + 1);
+        warm.check_turn_order().unwrap();
+    }
+
+    #[test]
+    fn prewarm_refuses_what_it_cannot_warm() {
+        // No breakpoint, or an automatic one with nothing to go on.
+        for prompt in [
+            Prompt::default().system("A long manual."),
+            Prompt::user("Hi!"),
+            Prompt::default().auto_cache().unwrap(),
+        ] {
+            let error = prompt.prewarm().unwrap_err();
+            assert!(matches!(error, PrewarmError::NothingToCache), "{error}");
+        }
+
+        let prompt = Prompt::user("Hi!").system("A long manual.").cache();
+        let call = tool::Use::new("n", json!({})).with_id("a");
+        let calls = prompt.clone().add_message(call).unwrap();
+        let error = calls.prewarm().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the last turn isn't over: no result yet for a"
+        );
+
+        // Nor over a call the API has yet to run: it would, and answer
+        // (probed on Haiku 5.5, 2026-12-23).
+        let mcp: message::Block = serde_json::from_str(
+            r#"{"type":"mcp_tool_use","id":"m","name":"read","input":{},
+                "server_name":"wiki"}"#,
+        )
+        .unwrap();
+        let mine =
+            message::Block::from(tool::Use::new("n", json!({})).with_id("a"));
+        let paused = prompt
+            .clone()
+            .add_message((Role::Assistant, vec![mcp.clone()]))
+            .unwrap();
+        let waiting = prompt
+            .clone()
+            .add_messages([
+                Message::from((Role::Assistant, vec![mcp, mine])),
+                tool::Result::new("a", "x").into(),
+            ])
+            .unwrap();
+        for (prompt, ids) in [
+            (paused, vec!["m"]),
+            (
+                Prompt {
+                    messages: waiting.messages[..2].to_vec(),
+                    ..waiting.clone()
+                },
+                vec!["a", "m"],
+            ),
+            (waiting, vec!["m"]),
+        ] {
+            let Err(PrewarmError::Unfinished { calls }) = prompt.prewarm()
+            else {
+                panic!("{:?}", prompt.messages);
+            };
+            assert_eq!(calls, ids);
+        }
+
+        let next = prompt
+            .add_messages([(Role::Assistant, "Hello."), (Role::User, "And?")])
+            .unwrap();
+        let on_thread = next.on_thread(Some("msg_1".into()));
+        assert!(matches!(
+            on_thread.prewarm(),
+            Err(PrewarmError::ThreadContinue)
+        ));
+        assert!(next.prewarm().is_ok());
+    }
+
     #[test]
     fn test_set_max_tokens() {
-        let max_tokens = NonZeroU32::new(1024).unwrap();
-        let request = Prompt::default().max_tokens(max_tokens);
-        assert_eq!(request.max_tokens, max_tokens);
+        let request = Prompt::default().max_tokens(1024);
+        assert_eq!(request.max_tokens, 1024);
     }
 
     #[test]
@@ -3337,6 +5176,8 @@ mod tests {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            eager_input_streaming: None,
+            input_examples: None,
             allowed_callers: None,
         });
 
@@ -3371,15 +5212,9 @@ mod tests {
 
         // Test with messages. The call to cache should affect the last message.
         let request = request
-            .add_message(Message {
-                role: Role::User,
-                content: Content::text("Hello"),
-            })
+            .add_message(Message::new(Role::User, Content::text("Hello")))
             .unwrap()
-            .add_message(Message {
-                role: Role::Assistant,
-                content: Content::text("Hi"),
-            })
+            .add_message(Message::new(Role::Assistant, Content::text("Hi")))
             .unwrap()
             .cache();
 
@@ -3421,7 +5256,7 @@ mod tests {
     #[test]
     fn test_serde_minimal_roundtrips() {
         let prompt = crate::utils::roundtrip::<Prompt>(MINIMAL);
-        assert_eq!(prompt.max_tokens.get(), 32);
+        assert_eq!(prompt.max_tokens, 32);
         assert_eq!(prompt.messages.len(), 1);
         assert!(prompt.system.is_none());
         assert!(prompt.metadata.is_empty());
@@ -3695,6 +5530,8 @@ mod tests {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            eager_input_streaming: None,
+            input_examples: None,
             allowed_callers: None,
         };
 
@@ -3817,22 +5654,15 @@ mod tests {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             }])
             .system("You are a very succinct assistant.")
             .messages([
-                Message {
-                    role: Role::User,
-                    content: Content::text("Hello"),
-                },
-                Message {
-                    role: Role::Assistant,
-                    content: Content::text("Hi"),
-                },
-                Message {
-                    role: Role::User,
-                    content: Content::text("Call a tool."),
-                },
+                Message::new(Role::User, Content::text("Hello")),
+                Message::new(Role::Assistant, Content::text("Hi")),
+                Message::new(Role::User, Content::text("Call a tool.")),
                 tool::Use::new(
                     "ping",
                     json!({
@@ -3842,10 +5672,7 @@ mod tests {
                 .with_id("abc123")
                 .into(),
                 tool::Result::new("abc123", "Pinging example.com.").into(),
-                Message {
-                    role: Role::Assistant,
-                    content: Content::text("Done."),
-                },
+                Message::new(Role::Assistant, Content::text("Done.")),
             ])
             .unwrap();
 
@@ -3919,7 +5746,7 @@ mod tests {
             matches!(
                 &error,
                 ApplyEventError::NoBlock {
-                    event: stream::Event::ContentBlockStop { index: 0 }
+                    event: stream::Event::ContentBlockStop { index: 0, .. }
                 }
             ),
             "{error:?}"
@@ -3949,6 +5776,63 @@ mod tests {
         // Nothing was applied: the one block is still empty.
         assert_eq!(prompt.messages.last().unwrap().content.len(), 1);
         assert_eq!(prompt.messages.last().unwrap().content.to_string(), "");
+    }
+
+    /// Several calls in a row, whose raw events `with_tool_use` swallows: a
+    /// computer use batch, and what the other kinds of call come as.
+    #[tokio::test]
+    async fn adjacent_assembled_calls_are_all_kept() {
+        use crate::stream::{Event, FilterExt, Stream};
+        use futures::TryStreamExt;
+
+        for (jsonl, calls) in [
+            (
+                include_str!(
+                    "../test/data/toolsets/computer_batch.sse.stream.jsonl"
+                ),
+                5,
+            ),
+            (
+                include_str!("../test/data/waiting/mixed.sse.stream.jsonl"),
+                2,
+            ),
+        ] {
+            let mut prompt = asked();
+            let mut stream =
+                std::pin::pin!(Stream::replay(jsonl).with_tool_use());
+            while let Some(event) = stream.try_next().await.unwrap() {
+                prompt.handle_stream_event(event).unwrap();
+            }
+            let turn = prompt.messages.pop().unwrap();
+            let whole = crate::stream::tests::assembled(jsonl);
+            assert_eq!(turn.content, whole.inner.content);
+            let is_call = |b: &&message::Block| {
+                b.tool_use().or(b.server_side_use()).is_some()
+            };
+            assert_eq!(turn.content.iter().filter(is_call).count(), calls);
+        }
+
+        // The same call twice is one, as when `with_message` ran as well.
+        let call = |id: &'static str| {
+            crate::tool::Use::new("search", json!({})).with_id(id)
+        };
+        let mcp = |id| Event::McpToolUse {
+            tool_use: call(id),
+            server_name: "wiki".into(),
+        };
+        let server = |id| Event::ServerToolUse { tool_use: call(id) };
+        let mut prompt = asked();
+        prompt.handle_stream_event(event(MESSAGE_START)).unwrap();
+        for event in [mcp("a"), mcp("a"), mcp("b"), server("c"), server("d")] {
+            prompt.handle_stream_event(event).unwrap();
+        }
+        let turn = prompt.messages.last().unwrap();
+        let ids: Vec<_> = turn
+            .content
+            .iter()
+            .map(|b| b.server_side_use().unwrap().id.as_ref())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
     }
 
     #[test]
@@ -4007,5 +5891,263 @@ mod tests {
             content.push_delta(stream::Delta::Text { text: "Hi".into() }),
             Err(DeltaError::NoBlock { .. })
         ));
+    }
+
+    /// [`Prompt::resume`] builds the request that was accepted live
+    /// (2026-12-23): the paused blocks in one assistant turn, and the token.
+    #[test]
+    fn resume_continues_and_then_stops() {
+        let read = |json: &str| -> crate::response::Message {
+            serde_json::from_str(json).unwrap()
+        };
+        let paused = read(include_str!(
+            "../test/data/resumption/pause_turn.response.json"
+        ));
+        let done = read(include_str!(
+            "../test/data/resumption/resumed.response.json"
+        ));
+
+        let mut prompt = Prompt::user("Fetch these.").resumable();
+        assert_eq!(
+            serde_json::to_value(&prompt).unwrap()["resumption"],
+            serde_json::json!({"type": "enabled"})
+        );
+        assert!(prompt.resume(&paused).unwrap());
+        assert_eq!(prompt.messages.len(), 2);
+        assert_eq!(prompt.messages[1].content, paused.inner.content);
+        assert_eq!(
+            serde_json::to_value(&prompt).unwrap()["resumption"],
+            serde_json::json!({"type": "enabled", "token": "TOKEN"})
+        );
+
+        // Paused again: the same turn grows.
+        assert!(prompt.resume(&paused).unwrap());
+        assert_eq!(prompt.messages.len(), 2);
+        assert_eq!(
+            prompt.messages[1].content.len(),
+            2 * paused.inner.content.len()
+        );
+
+        // Over: the token goes, the option stays, nothing is seated.
+        let before = prompt.messages.clone();
+        assert!(!prompt.resume(&done).unwrap());
+        assert_eq!(prompt.messages, before);
+        assert_eq!(prompt.resumption, Some(Resumption::enabled()));
+        assert_eq!(prompt.seat(done, &mut vec![]).unwrap(), Seated::Merged);
+
+        // No complete block: only the token is new.
+        let mut empty = paused;
+        empty.inner.content.0.clear();
+        let mut prompt = Prompt::user("Go.").resumable();
+        assert!(prompt.resume(&empty).unwrap());
+        assert_eq!(prompt.messages.len(), 1);
+    }
+
+    /// The stream of a resumed turn goes through `with_message`, then
+    /// `resume` or `seat`: applied to the prompt it is refused, rather than
+    /// pushed as a second assistant turn.
+    #[test]
+    fn a_resumed_turn_is_not_streamed_onto_the_prompt() {
+        let jsonl =
+            include_str!("../test/data/resumption/pause_turn.sse.stream.jsonl");
+        let paused = crate::stream::tests::assembled(jsonl);
+        let mut prompt = Prompt::user("Fetch these.").resumable();
+        assert!(prompt.resume(&paused).unwrap());
+
+        let mut events =
+            crate::utils::roundtrip_sse(jsonl).into_events().into_iter();
+        let start = events.next().unwrap();
+        assert!(matches!(start, stream::Event::MessageStart { .. }));
+        let before = prompt.messages.clone();
+        assert!(matches!(
+            prompt.handle_stream_event(start),
+            Err(ApplyEventError::ResumedTurn { .. })
+        ));
+        assert_eq!(prompt.messages, before);
+
+        // Paused again, assembled: the one assistant turn grows.
+        assert!(prompt.resume(&paused).unwrap());
+        assert_eq!(prompt.messages.len(), 2);
+    }
+
+    /// Only the container's id may change on a resuming request, so the
+    /// skills stay as they were asked for: not at the versions they resolved
+    /// to, and not gone.
+    #[test]
+    fn resume_keeps_the_requested_skills() {
+        let mut paused: crate::response::Message = serde_json::from_str(
+            include_str!("../test/data/resumption/pause_turn.response.json"),
+        )
+        .unwrap();
+        let ran: crate::response::Message = serde_json::from_str(include_str!(
+            "../test/data/fields/container_skills.response.json"
+        ))
+        .unwrap();
+        paused.container = ran.container;
+        let id = paused.container.as_ref().unwrap().id.clone();
+
+        let mut prompt = Prompt::user("Make a sheet.")
+            .container(Skill::anthropic("xlsx"))
+            .resumable();
+        assert!(prompt.resume(&paused).unwrap());
+        assert_eq!(
+            prompt.container,
+            Some(Container::new(id).add_skill(Skill::anthropic("xlsx")))
+        );
+    }
+
+    #[test]
+    fn debug_hides_the_resumption_token() {
+        let prompt =
+            Prompt::user("Hi.").resumption(ResumptionToken::from("c2VjcmV0"));
+        let debug = format!("{prompt:?}");
+        assert!(!debug.contains("c2VjcmV0"), "{debug}");
+        assert!(debug.contains("<8 bytes>"), "{debug}");
+    }
+
+    /// The model that continues a paused turn can decline it: what it left
+    /// seated goes too, or is reported if nothing takes it out.
+    #[test]
+    fn seat_drops_what_a_declining_model_left_in_a_paused_turn() {
+        let turn = |content: &str| -> AssistantMessage {
+            let content = format!(r#"{{"role":"assistant",{content}}}"#);
+            serde_json::from_str(&content).unwrap()
+        };
+        let paused = turn(
+            r#""content":[
+                {"type":"thinking","thinking":"A","signature":"sigA"},
+                {"type":"text","text":"Searching."},
+                {"type":"server_tool_use","id":"srv1","name":"web_search",
+                 "input":{}}]"#,
+        );
+        let fell_back = turn(
+            r#""content":[
+                {"type":"fallback","from":{"model":"claude-opus-5-6"},
+                 "to":{"model":"claude-opus-5"},
+                 "trigger":{"type":"refusal","category":"cyber"}},
+                {"type":"thinking","thinking":"B","signature":"sigB"},
+                {"type":"text","text":"answer"}]"#,
+        );
+
+        let mut prompt = Prompt::user("q");
+        prompt.seat(paused.clone(), &mut vec![]).unwrap();
+        let merged = prompt.seat(fell_back.clone(), &mut vec![]).unwrap();
+        assert_eq!(merged, Seated::Merged);
+        let blocks = &prompt.messages[1].content;
+        assert_eq!(
+            blocks
+                .iter()
+                .map(message::BlockKind::from)
+                .collect::<Vec<_>>(),
+            [
+                message::BlockKind::Text,
+                message::BlockKind::Fallback,
+                message::BlockKind::Thought,
+                message::BlockKind::Text,
+            ]
+        );
+        prompt.push_message((Role::User, "next")).unwrap();
+
+        // Pushed as they are, nothing takes the call out: it is reported
+        // here, not by the API. A resumable prompt keeps it, and may.
+        let mut whole = paused;
+        whole.content.extend(fell_back.content);
+        for resumable in [false, true] {
+            let mut prompt = Prompt::user("q");
+            if resumable {
+                prompt = prompt.resumable();
+            }
+            prompt.push_message(whole.clone()).unwrap();
+            let next = prompt.push_message((Role::User, "next"));
+            match next.map(drop) {
+                Ok(()) => assert!(resumable),
+                Err(error) => {
+                    assert!(!resumable);
+                    assert!(matches!(
+                        error,
+                        TurnOrderError::UnfinishedServerToolUse { unfinished, .. }
+                            if unfinished == ["srv1"]
+                    ));
+                }
+            }
+        }
+    }
+
+    /// A turn that fell back midway through a stream, seated by the docs'
+    /// "Send the turn back" table, and whole when it is resumable.
+    #[test]
+    fn seat_drops_what_a_declining_model_left() {
+        use message::Block;
+
+        let call = |id: &'static str| {
+            tool::Use::new("f", serde_json::json!({})).with_id(id)
+        };
+        let fallback = Block::Fallback {
+            from: FallbackInfo::new(crate::Id::Opus56),
+            to: FallbackInfo::new(crate::Id::Opus5),
+            trigger: FallbackTrigger::Refusal { category: None },
+        };
+        let thought = Block::Thought {
+            thought: "hm".into(),
+            signature: "sig".into(),
+        };
+        let result = Block::WebFetchToolResult {
+            tool_use_id: "srv_done".into(),
+            content: serde_json::from_str(
+                r#"{"type":"web_fetch_tool_result_error",
+                    "error_code":"unavailable"}"#,
+            )
+            .unwrap(),
+            caller: None,
+            cache_control: None,
+        };
+        let done = Block::ServerToolUse {
+            call: call("srv_done"),
+        };
+        let open = Block::ServerToolUse {
+            call: call("srv_open"),
+        };
+        let turn: Content = [
+            thought.clone(),
+            Block::from("One."),
+            done.clone(),
+            result.clone(),
+            call("skipped").into(),
+            open,
+            fallback.clone(),
+            thought.clone(),
+            call("live").into(),
+        ]
+        .into_iter()
+        .collect();
+        // Only the answering model's calls are there to run.
+        let ids: Vec<_> = turn.tool_uses().map(|c| c.id.as_ref()).collect();
+        assert_eq!(ids, ["live"]);
+
+        let answer = || -> Message {
+            let result = tool::Result::new("live", "ok");
+            (message::Role::User, [Block::from(result)]).into()
+        };
+        let turn: Message = (message::Role::Assistant, turn).into();
+
+        let mut prompt = Prompt::user("Go.");
+        prompt.seat(turn.clone(), &mut vec![]).unwrap();
+        assert_eq!(
+            prompt.messages[1].content.0,
+            [
+                Block::from("One."),
+                done,
+                result,
+                fallback,
+                thought,
+                call("live").into()
+            ]
+        );
+        prompt.seat(answer(), &mut vec![]).unwrap();
+
+        let mut prompt = Prompt::user("Go.").resumable();
+        prompt.seat(turn.clone(), &mut vec![]).unwrap();
+        assert_eq!(prompt.messages[1], turn);
+        prompt.seat(answer(), &mut vec![]).unwrap();
     }
 }

@@ -161,6 +161,7 @@ the methods compose by chaining.
 | `.with_message_ip(&mut Option<Message>)` | `Stream<Result<Event, Error>>` | Same, but assembles *in place* so you can break early and keep the partial message. |
 | `.with_tool_use()` | `Stream<Result<Event, Error>>` | Assembles complete `tool::Use` from JSON deltas and yields it as `Event::ToolUse` (skips raw `input_json_delta` events). Fires *before* the stop reason — display only; dispatch from `Event::Message` (below). |
 | `.with_json()` | `Stream<Result<Event, Error>>` | Incrementally scans text / tool-input JSON and yields each completed element of the outermost array as `Event::JsonObject`, as its bytes arrive. Apply *upstream* of `with_tool_use` / `with_message`. |
+| `.deny_unknown()` | `Stream<Result<Event, Error>>` | Ends the stream with `Error::Unknown` at the first thing this crate would keep without understanding. Put it *before* `with_message`. |
 | `.json_items::<T>()` | `Stream<Result<T, Error>>` | Typed `with_json`: each element deserialized to `T`. Pair with `structured_output::<Items<T>>()`. |
 
 ### Chaining
@@ -178,6 +179,29 @@ let text_stream = stream.text();
 # fn f(stream: impl misanthropic::stream::FilterExt) {
 // Assembled tool-use events (for display — see "Streaming with tool use"):
 let events = stream.with_tool_use();
+# }
+```
+
+Errors pass through every combinator.
+
+### Types newer than the crate
+
+Anthropic may add event, delta and block types at any time, so an unknown one
+is an ordinary item, never an error: `Event::Other`, `Delta::Other`, or a
+`ContentBlockStart` with a `Block::Other`, each holding the JSON as it came.
+`with_message()` keeps what it can't place, and `message.has_unknown()` says
+so. But an unknown delta for a tool call is an `Err` item, and the call is not
+in the message: its input can't be known. An unknown block that was streamed
+in pieces is its opening plus the raw deltas (`UnknownBlock::is_unassembled`):
+it can be saved, but a `Prompt` refuses it (`TurnOrderError::Unassembled`).
+`.text()` leaves out the text of an unknown block.
+
+To refuse them instead, say so where you read the stream:
+
+```rust
+# use misanthropic::stream::FilterExt;
+# fn f(stream: impl misanthropic::stream::FilterExt) {
+let events = stream.deny_unknown().with_message();
 # }
 ```
 
@@ -219,7 +243,7 @@ let events = Stream::replay(include_str!(
 
 Every `Event` variant, shown as a `match`. `Event` is `#[non_exhaustive]`, so
 outside the crate a `_` arm is required; the **drift guard** is the unit test
-`skills::tests`, which fails when an `Event` variant (a new server event, say)
+`skill_docs::tests`, which fails when an `Event` variant (a new server event, say)
 isn't named in this list.
 
 ```rust
@@ -231,15 +255,17 @@ match event {
     Event::Ping => {}                                  // periodic keep-alive
     Event::MessageStart { message } => {}              // response::Message, empty content
     Event::ContentBlockStart { index, content_block } => {}
-    Event::ContentBlockDelta { index, delta } => {}    // delta: stream::Delta
-    Event::ContentBlockStop { index } => {}
-    Event::MessageDelta { delta, usage } => {}         // usage: Option<Usage>
+    Event::ContentBlockDelta { index, delta, .. } => {}    // delta: stream::Delta
+    Event::ContentBlockStop { index, .. } => {}
+    Event::MessageDelta { delta, usage, .. } => {}         // usage: Option<Usage>
     Event::MessageStop => {}
     // Synthetic — assembled by FilterExt, never sent by the API:
     Event::Message { message } => {}                   // via with_message()
     Event::ToolUse { tool_use } => {}                  // via with_tool_use(); display only
     Event::ServerToolUse { tool_use } => {}            // via with_tool_use(); server tool (e.g. web_search)
+    Event::McpToolUse { tool_use, server_name, .. } => {}  // via with_tool_use(); a remote MCP server's tool, run by the API
     Event::JsonObject { index, value } => {}           // via with_json(); element of the outermost array
+    Event::Other(unknown) => {}                        // a type newer than the crate: unknown.kind()
     _ => {}                                            // #[non_exhaustive]
 }
 # }
@@ -248,7 +274,7 @@ match event {
 ## Delta types (`stream::Delta`)
 
 A `match` over every `Delta` kind (`#[non_exhaustive]`, hence the `_` arm) —
-also drift-guarded by `skills::tests`, so a new delta kind (Anthropic adds
+also drift-guarded by `skill_docs::tests`, so a new delta kind (Anthropic adds
 these over time) fails the tests until it is documented here.
 
 ```rust
@@ -259,10 +285,14 @@ use misanthropic::stream::Delta;
 match delta {
     Delta::Text { text } => {}                    // text content
     Delta::Json { partial_json } => {}            // tool input JSON fragment
-    Delta::Thought { thinking, signature } => {}  // extended thinking (Sonnet 3.7+)
+    // Extended thinking (Sonnet 3.7+). With `Beta::ThinkingTokenCount`,
+    // `delta.estimated_tokens()` shows progress while there is no text.
+    Delta::Thought { thinking, signature, .. } => {}
     Delta::RedactedThought { signature } => {}
     Delta::Signature { signature } => {}          // signature of a complete thought
     Delta::CitationsDelta { citation } => {}      // when document citations are enabled
+    Delta::Compaction { content, .. } => {}       // a whole summary (threshold compaction)
+    Delta::Other(unknown) => {}                   // a type newer than the crate: unknown.kind()
     _ => {}                                       // #[non_exhaustive]
 }
 # }
@@ -271,7 +301,7 @@ match delta {
 ## Stream error types (`stream::Error`)
 
 Errors carry the offending SSE event for context where applicable. Every
-variant, as a `match` (`#[non_exhaustive]`, hence the `_` arm; `skills::tests`
+variant, as a `match` (`#[non_exhaustive]`, hence the `_` arm; `skill_docs::tests`
 fails until a new variant is named here):
 
 ```rust
@@ -286,6 +316,7 @@ match error {
     Error::MessageAssembly { message, delta } => {} // e.g. a delta before MessageStart
     Error::Delta { error } => {}                    // a delta could not be applied
     Error::JsonAssembly { message, index } => {}    // with_json(): bad element or truncated block
+    Error::Unknown { error } => {}                  // deny_unknown(): what it was, by name
     _ => {}                                         // #[non_exhaustive]
 }
 # }

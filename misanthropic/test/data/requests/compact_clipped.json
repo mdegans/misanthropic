@@ -1,0 +1,13 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 10,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Tell me three facts about lamps."
+    }
+  ],
+  "compaction": {
+    "type": "summarize"
+  }
+}

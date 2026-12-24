@@ -9,9 +9,12 @@ use std::borrow::Cow;
 use base64::engine::{Engine as _, general_purpose};
 use serde::{Deserialize, Serialize};
 
+pub use super::browser_state::{BrowserChange, BrowserState, BrowserTab};
+
 use crate::{
-    prompt::Citation,
-    response,
+    FileId,
+    prompt::{Citation, Effort},
+    response::{self, UnknownBlock, UnknownError, unknown::tagged_or_other},
     stream::{ContentMismatch, Delta, DeltaError},
     tool,
     utils::cold_path,
@@ -45,7 +48,9 @@ pub enum Role {
     /// after the cached prefix — does not bust the prompt cache.
     ///
     /// Placement is constrained; see [turn order]. Available on
-    /// [Opus 4.8](crate::model::Id::Opus48) and later.
+    /// [Opus 4.8](crate::model::Id::Opus48) and later. A [`SystemMessage`]
+    /// can also last for one turn only ([`clear_at`]) or change the effort
+    /// level ([`effort`]). See [mid-conversation system messages].
     ///
     /// Never place untrusted content (raw tool output, retrieved documents,
     /// web content) in a system turn — keep it in [`tool::Result`] blocks.
@@ -54,6 +59,9 @@ pub enum Role {
     /// [`Prompt::system`]: crate::Prompt::system
     /// [`tool::Result`]: crate::tool::Result
     /// [turn order]: crate::prompt::TurnOrderError
+    /// [`clear_at`]: SystemMessage::clear_at
+    /// [`effort`]: SystemMessage::effort
+    /// [mid-conversation system messages]: <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages>
     System,
 }
 
@@ -243,6 +251,7 @@ pub mod markers {
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "{R}Message"))]
+#[non_exhaustive]
 pub struct RoleMessage<R> {
     /// Who is the message from.
     pub role: R,
@@ -250,6 +259,14 @@ pub struct RoleMessage<R> {
     #[deref]
     #[deref_mut]
     pub content: Content,
+    /// How long the model sees this message. Only a [`System`](Role::System)
+    /// message takes it — see [`SystemMessage::clear_at`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_at: Option<ClearAt>,
+    /// Output settings from this point on. Only a [`System`](Role::System)
+    /// message takes them — see [`SystemMessage::effort`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<MessageOutputConfig>,
 }
 
 /// A message whose [`Role`] is only known at runtime.
@@ -263,7 +280,116 @@ pub type AssistantMessage = RoleMessage<markers::Assistant>;
 
 /// A message guaranteed to be a mid-conversation system turn. See
 /// [`Role::System`] for semantics and placement rules.
+///
+/// Three extras go with the role, each behind a [`Beta`](crate::Beta) flag:
+/// [`clear_at`](SystemMessage::clear_at), [`effort`](SystemMessage::effort)
+/// and tool changes ([`add_tool`](SystemMessage::add_tool),
+/// [`remove_tool`](SystemMessage::remove_tool)).
+///
+/// ```
+/// use misanthropic::{
+///     Prompt,
+///     prompt::{Effort, SystemMessage, message::{ClearAt, Role}},
+/// };
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let prompt = Prompt::user("Draft a status update on the migration.")
+///     // Seen for this turn only, then costs nothing.
+///     .add_message(
+///         SystemMessage::from("The reader is on call: under 50 words.")
+///             .clear_at(ClearAt::NextUserMessage),
+///     )?
+///     .add_message((Role::Assistant, "Migration done; no action needed."))?
+///     // From the next user turn on, spend less.
+///     .add_message(SystemMessage::effort(Effort::Low))?
+///     .add_message((Role::User, "Thanks. Now one for the changelog."))?;
+/// # assert_eq!(prompt.messages.len(), 5);
+/// # Ok(())
+/// # }
+/// ```
 pub type SystemMessage = RoleMessage<markers::System>;
+
+/// How long a [`SystemMessage`] stays in front of the model, set with
+/// [`SystemMessage::clear_at`].
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum ClearAt {
+    /// On every request that includes it. The API default.
+    #[default]
+    Never,
+    /// Until a later [`User`](Role::User) message exists (one of only
+    /// [`tool::Result`]s counts): a [turn-scoped] message. Then it stays in
+    /// the history at no token cost.
+    ///
+    /// [turn-scoped]: <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#turn-scoped-system-messages>
+    NextUserMessage,
+}
+
+/// Output settings a [`SystemMessage`] changes partway through a
+/// conversation: [`OutputConfig`]'s per-message counterpart, which takes only
+/// the effort. Needs [`Beta::MidConversationOutputConfig`].
+///
+/// [`OutputConfig`]: crate::prompt::OutputConfig
+/// [`Beta::MidConversationOutputConfig`]: crate::Beta::MidConversationOutputConfig
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
+)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct MessageOutputConfig {
+    /// The new [`Effort`] level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+}
+
+impl From<Effort> for MessageOutputConfig {
+    fn from(effort: Effort) -> Self {
+        Self {
+            effort: Some(effort),
+        }
+    }
+}
+
+impl SystemMessage {
+    /// A message with no content that sets a new [`Effort`] level for the
+    /// turns after it, keeping the cached prefix that changing
+    /// [`Prompt::effort`] would lose. The level starts at the next user turn
+    /// with new input, or at the reply when it directly follows such a turn.
+    ///
+    /// The API takes it at any position (see [turn order]). Needs
+    /// [`Beta::MidConversationOutputConfig`]. See [per-message effort].
+    ///
+    /// [`Prompt::effort`]: crate::Prompt::effort
+    /// [turn order]: crate::prompt::TurnOrderError
+    /// [`Beta::MidConversationOutputConfig`]: crate::Beta::MidConversationOutputConfig
+    /// [per-message effort]: <https://platform.claude.com/docs/en/build-with-claude/effort-per-message>
+    pub fn effort(effort: Effort) -> Self {
+        Self::from(Content(vec![])).with_effort(effort)
+    }
+
+    /// Set a new [`Effort`] level along with the content — see
+    /// [`Self::effort`]. The API rejects it on a message that
+    /// [clears](Self::clear_at).
+    pub fn with_effort(mut self, effort: Effort) -> Self {
+        self.output_config = Some(effort.into());
+        self
+    }
+
+    /// Set how long the model sees this message, e.g. a reminder for one
+    /// turn. A cleared message must stay in the history as it was sent, takes
+    /// only text, and takes no [`cache_control`](CacheControl). Needs
+    /// [`Beta::MidConversationSystemClearAt`]. See [turn-scoped messages].
+    ///
+    /// [`Beta::MidConversationSystemClearAt`]: crate::Beta::MidConversationSystemClearAt
+    /// [turn-scoped messages]: <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#turn-scoped-system-messages>
+    pub fn clear_at(mut self, clear_at: ClearAt) -> Self {
+        self.clear_at = Some(clear_at);
+        self
+    }
+}
 
 #[cfg(not(feature = "markdown"))]
 impl<R> std::fmt::Display for RoleMessage<R>
@@ -288,6 +414,22 @@ impl<R> RoleMessage<R> {
     /// [`Display`]: std::fmt::Display
     #[cfg(not(feature = "markdown"))]
     pub const HEADING: &'static str = "### ";
+
+    /// A message of `content` from `role`.
+    pub fn new(role: R, content: impl Into<Content>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            clear_at: None,
+            output_config: None,
+        }
+    }
+
+    /// Whether this message is [`ClearAt::NextUserMessage`]: shown to the
+    /// model for one turn.
+    pub fn is_turn_scoped(&self) -> bool {
+        self.clear_at == Some(ClearAt::NextUserMessage)
+    }
 
     /// Returns Some([`tool::Use`]) if the final [`Content`] [`Block`] is a
     /// [`Block::ToolUse`].
@@ -314,16 +456,15 @@ impl<R> RoleMessage<R> {
         }
     }
 
-    /// Whether any [`Content`] [`Block`] is a
-    /// [`ServerToolUse`](Block::ServerToolUse).
+    /// Whether any [`Content`] [`Block`] is a call the API runs (see
+    /// [`Block::server_side_use`]).
     fn has_server_tool_use(&self) -> bool {
-        self.content
-            .iter()
-            .any(|b| matches!(b, Block::ServerToolUse { .. }))
+        self.content.iter().any(|b| b.server_side_use().is_some())
     }
 
     /// Ids of this turn's in-flight [`ServerToolUse`](Block::ServerToolUse)
-    /// calls: answered by no server-tool result in the turn, and not waiting
+    /// and [`McpToolUse`](Block::McpToolUse) calls: answered by no
+    /// server-tool result in the turn, and not waiting
     /// on a client [`ToolUse`](Block::ToolUse) they made ([programmatic tool
     /// calling], by its [`caller`](crate::tool::Use::caller)). Non-empty on a
     /// paused turn — which only an assistant continuation may follow (see
@@ -331,6 +472,17 @@ impl<R> RoleMessage<R> {
     ///
     /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     pub fn unfinished_server_tool_uses(&self) -> impl Iterator<Item = &str> {
+        // The API skips the calls of a model that declined.
+        self.without_result(self.content.after_fallback())
+    }
+
+    /// Ids of the [`ServerToolUse`](Block::ServerToolUse) calls in `blocks`,
+    /// some of this turn's, that are answered by nothing in the turn and
+    /// wait on no client call they made.
+    fn without_result<'a>(
+        &'a self,
+        blocks: &'a [Block],
+    ) -> impl Iterator<Item = &'a str> {
         let settled: std::collections::BTreeSet<&str> = self
             .content
             .iter()
@@ -340,13 +492,19 @@ impl<R> RoleMessage<R> {
                     .or_else(|| block.tool_use()?.caller.as_ref()?.tool_id())
             })
             .collect();
-        self.content
+        // `blocks` ends the content.
+        let start = self.content.len() - blocks.len();
+        blocks
             .iter()
-            .filter_map(|block| match block {
-                Block::ServerToolUse { call } => Some(call.id.as_ref()),
-                _ => None,
+            .enumerate()
+            .filter_map(move |(i, block)| {
+                Some((start + i, block.server_side_use()?.id.as_ref()))
             })
-            .filter(move |id| !settled.contains(id))
+            .filter(move |(i, id)| {
+                !settled.contains(id)
+                    && !answered_by_unknown(&self.content[i + 1..], id)
+            })
+            .map(|(_, id)| id)
     }
 
     /// Whether the final [`Content`] [`Block`] is a server-tool *result* —
@@ -379,6 +537,29 @@ where
         Content::text(text).into()
     }
 
+    /// Whether this is a [`System`](Role::System) message with no content
+    /// that only changes settings ([`SystemMessage::effort`]). The API takes
+    /// one at any position, so [turn order](crate::prompt::TurnOrderError)
+    /// looks through it.
+    pub fn is_directive(&self) -> bool {
+        self.role.role().is_system()
+            && self.content.is_empty()
+            && self
+                .output_config
+                .as_ref()
+                .is_some_and(|config| config.effort.is_some())
+    }
+
+    /// Whether `next`'s content can join this message: both are
+    /// [`System`](Role::System) turns that last as long, and neither changes
+    /// the effort.
+    pub(crate) fn absorbs(&self, next: &SystemMessage) -> bool {
+        self.role.role().is_system()
+            && self.is_turn_scoped() == next.is_turn_scoped()
+            && self.output_config.is_none()
+            && next.output_config.is_none()
+    }
+
     /// A convenience method to fix an incomplete [`Block::Thought`] in the case
     /// of interruption in a streaming context.
     ///
@@ -409,14 +590,22 @@ impl Message {
     /// first violation. (There is no `bool` coercion in Rust — call
     /// [`is_ok`](Result::is_ok) for a predicate, or `?` to propagate.)
     ///
+    /// A [directive](Self::is_directive) may stand anywhere, so either side
+    /// being one is `Ok`: what it stands between is for
+    /// [`Prompt::check_turn_order`](crate::Prompt::check_turn_order), which
+    /// looks through it.
+    ///
     /// Enforces, in order:
     ///
+    /// - neither turn holds an unknown block that was streamed in pieces, an
+    ///   [`Unassembled`] otherwise.
     /// - the user/assistant role alternation plus the mid-conversation
-    ///   [`System`](Role::System) placement rules, with two content-sensitive
+    ///   [`System`](Role::System) placement rules, with content-sensitive
     ///   exceptions on an [`Assistant`](Role::Assistant) tail — a
     ///   [`BadTransition`] otherwise:
     ///   - two adjacent `Assistant` turns when the first carries a
-    ///     [`ServerToolUse`](Block::ServerToolUse) block (a paused turn and its
+    ///     [`ServerToolUse`](Block::ServerToolUse) or
+    ///     [`McpToolUse`](Block::McpToolUse) block (a paused turn and its
     ///     continuation);
     ///   - `Assistant` → `System` when the first
     ///     [ends in a server-tool *result*](Self::ends_in_server_tool_result).
@@ -424,41 +613,82 @@ impl Message {
     ///     (2026-06-12, pinned by the `count_tokens` placement probes): the
     ///     docs' "ending in server tool use" is wrong, so a *paused* turn
     ///     (ending in the in-flight use) is **not** a legal predecessor.
+    ///   - a [`Compaction`](Block::Compaction) block: `Assistant` →
+    ///     `Assistant` when the first ends in one, and `Assistant` →
+    ///     `System` when the first is nothing else (`[text, compaction]` →
+    ///     `system` is a 400; probed on `count_tokens`, 2026-12-23).
     /// - only an `Assistant` continuation may follow a turn with a server
     ///   tool [still in flight](Self::unfinished_server_tool_uses) — an
-    ///   [`UnfinishedServerToolUse`] otherwise. A `server_tool_use` left
-    ///   without its result 400s once any other turn follows (verified live);
-    ///   a programmatic call awaiting client results is not in flight.
+    ///   [`UnfinishedServerToolUse`] otherwise. A `server_tool_use` or
+    ///   `mcp_tool_use` left without its result 400s once any other turn
+    ///   follows, with one exception (both verified live): the model called
+    ///   client tools beside it, and `next` is their results and [nothing
+    ///   else]. The API then runs the [waiting] call, and the next assistant
+    ///   turn has its result
+    ///   ([`check_turn_order`](crate::Prompt::check_turn_order) sees to it).
+    ///   A programmatic call awaiting client results is not in flight. One that a model made before it
+    ///   [declined](Block::Fallback) counts too: take it out with
+    ///   [`Content::drop_declined`], unless the prompt is
+    ///   [`resumable`](crate::Prompt::resumable), whose
+    ///   [`check_turn_order`](crate::Prompt::check_turn_order) allows it.
     /// - every client [`ToolUse`](Block::ToolUse) in this turn is answered by
     ///   a matching leading [`ToolResult`](Block::ToolResult) in `next` — an
-    ///   [`UnansweredToolUse`] otherwise (#102).
+    ///   [`UnansweredToolUse`] otherwise (#102). A
+    ///   [`running`](tool::Result::running) one answers it.
+    /// - no [tool change](Block::ToolAddition) right after an `Assistant`
+    ///   turn ending in a server-tool result — a [`ToolChangeAfterPause`]
+    ///   otherwise. Nor with only `System` turns between, which
+    ///   [`check_turn_order`](crate::Prompt::check_turn_order) sees.
     ///
     /// The within-message "results lead" rule is *not* pairwise and is checked
     /// per message by [`Prompt::check_turn_order`](crate::Prompt::check_turn_order).
     ///
+    /// [waiting]: <https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#when-a-server-tool-is-still-waiting>
+    /// [nothing else]: Block::ToolResult
     /// [`TurnOrderError`]: crate::prompt::TurnOrderError
     /// [`BadTransition`]: crate::prompt::TurnOrderError::BadTransition
+    /// [`Unassembled`]: crate::prompt::TurnOrderError::Unassembled
     /// [`UnansweredToolUse`]: crate::prompt::TurnOrderError::UnansweredToolUse
+    /// [`ToolChangeAfterPause`]: crate::prompt::TurnOrderError::ToolChangeAfterPause
     /// [`UnfinishedServerToolUse`]: super::TurnOrderError::UnfinishedServerToolUse
     pub fn may_precede(
         &self,
         next: &Self,
     ) -> Result<(), crate::prompt::TurnOrderError> {
+        self.may_precede_if(next, false)
+    }
+
+    /// [`Self::may_precede`], in a [resumable](crate::Prompt::resumable)
+    /// prompt or not: only there does the API skip the unanswered calls of a
+    /// model that declined.
+    pub(crate) fn may_precede_if(
+        &self,
+        next: &Self,
+        resumable: bool,
+    ) -> Result<(), crate::prompt::TurnOrderError> {
         use crate::prompt::TurnOrderError;
         use Role::{Assistant, System, User};
+
+        self.check_assembled()?;
+        next.check_assembled()?;
+        if self.is_directive() || next.is_directive() {
+            return Ok(());
+        }
 
         let role_ok = matches!(
             (self.role, next.role),
             (User, Assistant)
                 | (Assistant, User)
                 | (User, System)
+                | (System, System)
                 | (System, Assistant)
         ) || (self.role == Assistant
             && next.role == Assistant
-            && self.has_server_tool_use())
+            && (self.has_server_tool_use() || self.ends_in_compaction()))
             || (self.role == Assistant
                 && next.role == System
-                && self.ends_in_server_tool_result());
+                && (self.ends_in_server_tool_result()
+                    || self.is_only_compaction()));
         if !role_ok {
             return Err(TurnOrderError::BadTransition {
                 first: self.clone(),
@@ -466,12 +696,20 @@ impl Message {
             });
         }
 
-        // An in-flight server tool admits only its continuation.
-        if next.role != Assistant {
-            let unfinished: Vec<String> = self
-                .unfinished_server_tool_uses()
-                .map(String::from)
-                .collect();
+        if self.ends_in_server_tool_result() && next.changes_tools() {
+            return Err(TurnOrderError::ToolChangeAfterPause {
+                message: next.clone(),
+            });
+        }
+
+        // An in-flight server tool admits only its continuation, or the
+        // results of the client calls made beside it.
+        let answers = next.role == User
+            && next.has_only_tool_results()
+            && self.client_tool_use_ids().next().is_some();
+        if next.role != Assistant && !answers {
+            let unfinished: Vec<String> =
+                self.in_flight(resumable).map(String::from).collect();
             if !unfinished.is_empty() {
                 return Err(TurnOrderError::UnfinishedServerToolUse {
                     message: self.clone(),
@@ -501,6 +739,99 @@ impl Message {
         Ok(())
     }
 
+    /// [`Self::unfinished_server_tool_uses`], in a
+    /// [resumable](crate::Prompt::resumable) prompt or not: there the API
+    /// skips those of a model that declined.
+    pub(crate) fn in_flight(
+        &self,
+        resumable: bool,
+    ) -> impl Iterator<Item = &str> {
+        self.without_result(match resumable {
+            true => self.content.after_fallback(),
+            false => &self.content,
+        })
+    }
+
+    /// Add a whole `call`, one of the three kinds of tool use, unless it is
+    /// here already.
+    pub(crate) fn push_call(&mut self, call: Block) {
+        fn id(block: &Block) -> Option<&str> {
+            let call = block.tool_use().or(block.server_side_use())?;
+            Some(&call.id)
+        }
+        if !self.content.iter().any(|block| id(block) == id(&call)) {
+            self.content.push(call);
+        }
+    }
+
+    /// Whether this holds [`ToolResult`](Block::ToolResult)s and nothing else.
+    pub(crate) fn has_only_tool_results(&self) -> bool {
+        !self.content.is_empty()
+            && self.content.iter().all(Block::is_tool_result)
+    }
+
+    /// Whether this offers or withdraws a tool.
+    pub(crate) fn changes_tools(&self) -> bool {
+        self.content.iter().any(Block::is_tool_change)
+    }
+
+    /// An error if the turn holds an unknown block in pieces, here or in a
+    /// tool result: see [`TurnOrderError::Unassembled`].
+    ///
+    /// [`TurnOrderError::Unassembled`]: crate::prompt::TurnOrderError::Unassembled
+    pub(crate) fn check_assembled(
+        &self,
+    ) -> Result<(), crate::prompt::TurnOrderError> {
+        let block = self.content.unknown_blocks();
+        match block.into_iter().find(|block| block.is_unassembled()) {
+            Some(block) => Err(crate::prompt::TurnOrderError::Unassembled {
+                message: self.clone(),
+                kind: block.kind().to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this turn may be the first: a user turn, or an assistant turn
+    /// whose [`Compaction`](Block::Compaction) block stands in for the
+    /// messages before it.
+    pub(crate) fn may_open(&self) -> bool {
+        match self.role {
+            Role::User => true,
+            Role::Assistant => self.content.iter().any(Block::is_compaction),
+            Role::System => false,
+        }
+    }
+
+    /// Whether the last block is a [`Compaction`](Block::Compaction), so
+    /// that the reply to it is still to come.
+    fn ends_in_compaction(&self) -> bool {
+        self.content.last().is_some_and(Block::is_compaction)
+    }
+
+    /// Whether this is a turn paused after a [`Compact`] edit's summary, so
+    /// that the model is yet to answer. Not an on-demand summary, which
+    /// (alone) is signed: that one opens a conversation, whose next turn is
+    /// the user's.
+    ///
+    /// [`Compact`]: crate::prompt::Compact
+    #[cfg(feature = "chat")]
+    pub(crate) fn paused_on_compaction(&self) -> bool {
+        matches!(
+            self.content.last(),
+            Some(Block::Compaction {
+                signature: None,
+                ..
+            })
+        )
+    }
+
+    /// Whether this turn is a [`Compaction`](Block::Compaction) block and
+    /// nothing else.
+    fn is_only_compaction(&self) -> bool {
+        matches!(self.content.as_slice(), [block] if block.is_compaction())
+    }
+
     /// Whether every [`Block::ToolResult`] in this turn *leads* — i.e. the
     /// results form a contiguous prefix, with no result after a non-result
     /// block. The wire requires `tool_result` blocks to lead their user
@@ -517,11 +848,17 @@ impl Message {
 
     /// Ids of the *client* [`Block::ToolUse`] calls in this turn — the ones
     /// the caller must answer with a `tool_result` in the next turn.
-    /// [`ServerToolUse`](Block::ServerToolUse) is excluded: the API answers
-    /// those itself.
+    /// [`ServerToolUse`](Block::ServerToolUse) and
+    /// [`McpToolUse`](Block::McpToolUse) are excluded: the API answers those
+    /// itself.
     pub(crate) fn client_tool_use_ids(&self) -> impl Iterator<Item = &str> {
+        self.content.tool_uses().map(|call| call.id.as_ref())
+    }
+
+    /// Every client [`Block::ToolResult`]'s result in this turn.
+    pub(crate) fn tool_results(&self) -> impl Iterator<Item = &tool::Result> {
         self.content.iter().filter_map(|b| match b {
-            Block::ToolUse { call } => Some(call.id.as_ref()),
+            Block::ToolResult { result } => Some(result),
             _ => None,
         })
     }
@@ -548,10 +885,7 @@ where
     R: Default,
 {
     fn from(content: Content) -> Self {
-        Self {
-            role: R::default(),
-            content,
-        }
+        Self::new(R::default(), content)
     }
 }
 
@@ -601,6 +935,8 @@ macro_rules! marker_conversions {
                 Self {
                     role: Role::$marker,
                     content: message.content,
+                    clear_at: message.clear_at,
+                    output_config: message.output_config,
                 }
             }
         }
@@ -619,6 +955,8 @@ macro_rules! marker_conversions {
                     Ok(Self {
                         role: markers::$marker,
                         content: message.content,
+                        clear_at: message.clear_at,
+                        output_config: message.output_config,
                     })
                 } else {
                     Err(WrongRole {
@@ -670,28 +1008,19 @@ where
     T: Into<Content>,
 {
     fn from((role, content): (Role, T)) -> Self {
-        Self {
-            role,
-            content: content.into(),
-        }
+        Self::new(role, content)
     }
 }
 
 impl From<tool::Use> for Message {
     fn from(call: tool::Use) -> Self {
-        Message {
-            role: Role::Assistant,
-            content: call.into(),
-        }
+        Message::new(Role::Assistant, call)
     }
 }
 
 impl From<tool::Result> for Message {
     fn from(result: tool::Result) -> Self {
-        Message {
-            role: Role::User,
-            content: result.into(),
-        }
+        Message::new(Role::User, result)
     }
 }
 
@@ -713,16 +1042,14 @@ where
 
         let content = self.content.markdown_events_custom(options);
         let role = match self.content.last() {
-            Some(Block::ToolResult {
-                result: tool::Result { is_error, .. },
-            }) => {
+            Some(Block::ToolResult { result }) => {
                 if !options.tool_results {
                     return Box::new(std::iter::empty());
                 }
 
                 // Readable results say each one's error themselves, so a
                 // message of several is not headed by its last one's
-                if *is_error && !options.readable_tools {
+                if result.is_error() && !options.readable_tools {
                     "Error"
                 } else {
                     "Tool"
@@ -814,24 +1141,19 @@ impl<'de> Deserialize<'de> for Content {
     where
         D: serde::Deserializer<'de>,
     {
-        // Mirror the API's "content may be a bare string or an array of blocks"
-        // wire form with the untagged derive, then normalize to blocks. A
-        // hand-written visitor would be more code and harder to reason about.
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Text(crate::CowStr),
-            Blocks(Vec<Block>),
-        }
+        use serde::de::Error;
 
-        Ok(Content(match Wire::deserialize(deserializer)? {
-            Wire::Text(text) => vec![Block::Text {
-                text,
-                citations: None,
-                cache_control: None,
-            }],
-            Wire::Blocks(blocks) => blocks,
-        }))
+        // The API's "content may be a bare string or an array of blocks",
+        // normalized to blocks. By hand, as the untagged derive would lose
+        // what is wrong with a block.
+        let blocks = match serde_json::Value::deserialize(deserializer)? {
+            text @ serde_json::Value::String(_) => {
+                crate::CowStr::deserialize(text)
+                    .map(|text| vec![Block::text(text)])
+            }
+            blocks => Vec::deserialize(blocks),
+        };
+        blocks.map(Self).map_err(D::Error::custom)
     }
 }
 
@@ -917,23 +1239,168 @@ impl Content {
         self.0.iter().any(|b| b.is_cached())
     }
 
+    /// Whether a breakpoint covers the content up to where an automatic one
+    /// would go: see [`auto_cache_index`](Self::auto_cache_index).
+    pub(crate) fn is_cached_at_end(&self) -> bool {
+        self.auto_cache_index()
+            .is_some_and(|end| self[end..].iter().any(Block::is_cached))
+    }
+
+    /// Whether any breakpoint lasts less than an hour.
+    pub(crate) fn has_short_cache(&self) -> bool {
+        self.iter()
+            .filter_map(Block::cache_control)
+            .any(|marker| !matches!(marker.ttl(), CacheTtl::OneHour))
+    }
+
     /// Every client [`tool::Use`] ([`Block::ToolUse`]), in order. Server tool
-    /// calls ([`Block::ServerToolUse`]) are not included — the API runs those.
+    /// calls ([`Block::ServerToolUse`], [`Block::McpToolUse`]) are not
+    /// included — the API runs those. Nor are the calls of a model that
+    /// declined (before a [`Block::Fallback`]): they are never to be run.
     /// Raw: a response's [`tool_uses`] is the stop-reason-gated view, the one
     /// to dispatch from.
     ///
     /// [`tool_uses`]: crate::response::Message::tool_uses
     pub fn tool_uses(&self) -> impl Iterator<Item = &tool::Use> {
-        self.0.iter().filter_map(Block::tool_use)
+        self.after_fallback().iter().filter_map(Block::tool_use)
+    }
+
+    /// Whether any block holds something this crate kept without
+    /// understanding: see [`Block::has_unknown`] for what counts.
+    pub fn has_unknown(&self) -> bool {
+        self.unknown().is_some()
+    }
+
+    /// Every [`Block::Other`], here or in a tool result.
+    pub(crate) fn unknown_blocks(&self) -> Vec<&UnknownBlock> {
+        self.iter()
+            .flat_map(|block| match block {
+                Block::Other(block) => vec![block],
+                Block::ToolResult { result } => result.content.unknown_blocks(),
+                Block::McpToolResult {
+                    content: McpToolResultContent::Blocks(content),
+                    ..
+                } => content.unknown_blocks(),
+                _ => vec![],
+            })
+            .collect()
+    }
+
+    /// The first thing [`has_unknown`](Self::has_unknown) means.
+    pub(crate) fn unknown(&self) -> Option<UnknownError> {
+        self.iter().find_map(Block::unknown)
+    }
+
+    /// The block an automatic breakpoint meant for the end goes on: the last
+    /// one, or none if it takes no marker. But an [`Other`](Block::Other)
+    /// is passed over, for the nearest block before it that takes one.
+    pub(crate) fn auto_cache_index(&self) -> Option<usize> {
+        match self.last()? {
+            Block::Other(_) => self.iter().rposition(Block::takes_auto_cache),
+            last => last.takes_auto_cache().then(|| self.len() - 1),
+        }
+    }
+
+    /// Index of the last [`Block::Fallback`].
+    fn last_fallback(&self) -> Option<usize> {
+        self.0.iter().rposition(Block::is_fallback)
+    }
+
+    /// The blocks of the model that produced the turn: those after the last
+    /// [`Block::Fallback`], or all of them if there is none.
+    pub fn after_fallback(&self) -> &[Block] {
+        &self.0[self.last_fallback().map_or(0, |i| i + 1)..]
+    }
+
+    /// Remove, and return, what a model that declined midway through a
+    /// stream left before the last [`Block::Fallback`] that the API [won't
+    /// take back]: its thinking, its client calls, server calls without a
+    /// result, and `connector_text` (a [`Block::Other`]). Its text stays, as
+    /// the next model continued from it.
+    ///
+    /// A cache breakpoint on one of them moves back to the nearest kept block
+    /// that can hold it. With none before it, it goes with its block.
+    ///
+    /// [`Prompt::seat`] does this. Don't, for a [resumable] turn: that goes
+    /// back whole.
+    ///
+    /// [won't take back]: <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/responses#send-the-turn-back>
+    /// [`Prompt::seat`]: crate::Prompt::seat
+    /// [resumable]: crate::Prompt::resumable
+    pub fn drop_declined(&mut self) -> Vec<Block> {
+        let Some(end) = self.last_fallback() else {
+            return Vec::new();
+        };
+        let answered: std::collections::BTreeSet<String> = self
+            .iter()
+            .filter_map(Block::server_tool_result_id)
+            .map(String::from)
+            .collect();
+        // Each server call an unknown block after it answers, too.
+        let settled: Vec<bool> = self
+            .iter()
+            .enumerate()
+            .map(|(i, block)| {
+                block.server_side_use().is_some_and(|call| {
+                    answered.contains(call.id.as_ref())
+                        || answered_by_unknown(&self[i + 1..], &call.id)
+                })
+            })
+            .collect();
+        let keep = |i: usize, block: &Block| match block {
+            Block::Thought { .. }
+            | Block::RedactedThought { .. }
+            | Block::ToolUse { .. } => false,
+            // The one unknown block the API is known to refuse here. Any
+            // other stays.
+            Block::Other(block) => block.kind() != "connector_text",
+            block => block.server_side_use().is_none() || settled[i],
+        };
+        let mut kept: Vec<Block> = Vec::with_capacity(self.len());
+        let mut dropped = Vec::new();
+        for (i, block) in self.0.drain(..end).enumerate() {
+            if keep(i, &block) {
+                kept.push(block);
+                continue;
+            }
+            // A breakpoint isn't lost with its block.
+            if let Some(marker) = block.cache_control()
+                && let Some(holder) =
+                    kept.iter_mut().rfind(|b| b.takes_auto_cache())
+                && !holder.is_cached()
+            {
+                holder.cache_with(marker.clone());
+            }
+            dropped.push(block);
+        }
+        self.0.splice(0..0, kept);
+        dropped
+    }
+
+    /// Every [`Block::McpToolListing`], in order: one for each MCP server the
+    /// API asked for its tools. Use it to [`pin`] a list.
+    ///
+    /// [`pin`]: crate::tool::McpToolset::pin
+    pub fn mcp_tool_listings(
+        &self,
+    ) -> impl Iterator<Item = &tool::McpToolListing> {
+        self.0.iter().filter_map(|block| match block {
+            Block::McpToolListing { listing } => Some(listing),
+            _ => None,
+        })
     }
 
     /// Push a [`Delta`] into the final [`Block`]. The types must be compatible
     /// or this will return a [`ContentMismatch`] error.
     ///
     /// It is an error to try to merge a single json delta into a content block,
-    /// or to push a delta onto empty content ([`DeltaError::NoBlock`]).
+    /// or to push a delta onto empty content ([`DeltaError::NoBlock`]). A
+    /// [`Block::Other`] keeps any delta.
     pub fn push_delta(&mut self, delta: Delta) -> Result<(), DeltaError> {
-        if let Delta::Json { .. } = &delta {
+        let keeps_any = self.last().is_some_and(Block::is_other);
+        if let Delta::Json { .. } = &delta
+            && !keeps_any
+        {
             // It isn't possible to merge a single json delta into a content
             // block because ToolUse::input is a serde_json::Value and not a
             // string. Instead. FilterExt::with_tool_use should be used to
@@ -957,6 +1424,17 @@ impl Content {
     pub fn drain(&mut self) -> impl Iterator<Item = Block> + '_ {
         self.0.drain(..)
     }
+}
+
+/// Whether an [`Other`](Block::Other) block among the `later` ones answers the
+/// server call `id`, by its `tool_use_id`. It may be the result of a server
+/// tool newer than this crate, without which the call would look unanswered
+/// for good and block the conversation. One *before* the call can't be.
+pub(super) fn answered_by_unknown(later: &[Block], id: &str) -> bool {
+    later.iter().any(|block| match block {
+        Block::Other(block) => block.tool_use_id() == Some(id),
+        _ => false,
+    })
 }
 
 impl IntoIterator for Content {
@@ -1165,6 +1643,15 @@ impl TryFrom<Block> for Thought {
 }
 
 impl Content {
+    /// The latest summary among the [`Compaction`](Block::Compaction)
+    /// blocks; `None` when there is no such block, or none with a summary.
+    pub fn compaction_summary(&self) -> Option<&str> {
+        self.iter().rev().find_map(|block| match block {
+            Block::Compaction { content, .. } => content.as_deref(),
+            _ => None,
+        })
+    }
+
     /// The thinking blocks, in order
     pub fn thoughts(&self) -> impl Iterator<Item = Thought> + '_ {
         self.iter()
@@ -1172,9 +1659,10 @@ impl Content {
     }
 }
 
+tagged_or_other! {
 /// A [`Content`] [`Block`] of a [`Message`].
 #[derive(
-    Clone, Debug, Serialize, Deserialize, Hash, derive_more::IsVariant,
+    Clone, Debug, Serialize, Hash, derive_more::IsVariant,
 )]
 #[cfg_attr(not(feature = "markdown"), derive(derive_more::Display))]
 #[serde(rename_all = "snake_case")]
@@ -1246,12 +1734,62 @@ pub enum Block {
         #[serde(rename = "data")]
         signature: Cow<'static, str>,
     },
+    /// The API's summary of the conversation before it, from a [`Compact`]
+    /// edit (unsigned) or a [`Compaction`] request (signed). Send it back
+    /// exactly as it came: the edit's after the messages it summarizes, which
+    /// the API then ignores, and the request's *first, in place of* them.
+    ///
+    /// Not shown by default, as it can repeat what the system prompt says to
+    /// keep from the user. See [compaction].
+    ///
+    /// [`Compact`]: crate::prompt::Compact
+    /// [`Compaction`]: crate::prompt::Compaction
+    /// [compaction]: <https://platform.claude.com/docs/en/build-with-claude/compaction>
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    Compaction {
+        /// The summary; `None` when the API could not write one, and then it
+        /// ignores the block, so keep the messages.
+        ///
+        /// # Security
+        ///
+        /// As with a [`Thought`](Block::Thought), the `langsan` feature does
+        /// not apply here: the signature covers this text.
+        #[serde(default)]
+        content: Option<Cow<'static, str>>,
+        /// Opaque metadata of the API's, kept to be sent back.
+        #[serde(default)]
+        encrypted_content: Option<Cow<'static, str>>,
+        /// Signature over the summary, on a block from a [`Compaction`]
+        /// request.
+        ///
+        /// [`Compaction`]: crate::prompt::Compaction
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<Cow<'static, str>>,
+        /// The [`ToolAddition`](Block::ToolAddition) and
+        /// [`ToolRemoval`](Block::ToolRemoval) blocks that take
+        /// [`Prompt::tools`] to the tools at the end of the summarized
+        /// messages. The signature covers them: send them back as they came,
+        /// with [`Beta::InlineTools`].
+        ///
+        /// [`Prompt::tools`]: crate::Prompt::tools
+        /// [`Beta::InlineTools`]: crate::Beta::InlineTools
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_changes: Option<Vec<super::ToolChange>>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     /// Image content.
     #[cfg_attr(not(feature = "markdown"), display("{}", image))]
     Image {
         #[serde(rename = "source")]
-        /// An base64 encoded image.
+        /// The image: embedded, or a reference to one.
         image: Image,
+        /// What the API may do to the image before the model sees it. See
+        /// [`Block::image_with`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transformations: Option<ImageTransformations>,
         /// Use prompt caching. See [`Block::cache`] for more information.
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
@@ -1278,6 +1816,32 @@ pub enum Block {
         citations: Option<CitationsConfig>,
         /// Use prompt caching. See [`Block::cache`] for more information.
         #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// A [search result] to cite from, in a user message or a
+    /// [`tool::Result`]. See [`SearchResult`].
+    ///
+    /// [search result]: <https://platform.claude.com/docs/en/build-with-claude/search-results>
+    #[cfg_attr(not(feature = "markdown"), display("{}", result))]
+    SearchResult {
+        /// The search result.
+        #[serde(flatten)]
+        result: SearchResult,
+    },
+    /// A [file](crate::files) to place in the [code execution] container's
+    /// input directory (`$INPUT_DIR`), for data the model should compute on
+    /// rather than read. See [`Block::container_upload`].
+    ///
+    /// [code execution]: crate::tool::ServerMethodDef::code_execution
+    #[cfg_attr(
+        not(feature = "markdown"),
+        display("[Container upload (file:{file_id})]")
+    )]
+    ContainerUpload {
+        /// The uploaded file.
+        file_id: FileId,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
     /// [`Tool`] call. This should only be used with the [`Assistant`] role.
@@ -1330,6 +1894,9 @@ pub enum Block {
         /// [`Direct`](tool::KnownCaller::Direct)), omitted on the input side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<tool::Caller>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     /// Result of a [`web_fetch`] server tool call (`web_fetch_tool_result`),
     /// appearing in the assistant turn right after its
@@ -1348,6 +1915,9 @@ pub enum Block {
         /// [`Direct`](tool::KnownCaller::Direct)), omitted on the input side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<tool::Caller>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     /// Result of a [tool-search] server tool call (`tool_search_tool_result`),
     /// appearing in the assistant turn right after its
@@ -1367,6 +1937,9 @@ pub enum Block {
         /// [`Direct`](tool::KnownCaller::Direct)), omitted on the input side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<tool::Caller>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     /// A `tool_reference` block naming a [`defer_loading`] tool to expand. Used
     /// to implement [custom client-side tool search]: a custom tool returns
@@ -1383,6 +1956,9 @@ pub enum Block {
     ToolReference {
         /// The [`name`](crate::tool::MethodDef::name) of the tool to expand.
         tool_name: Cow<'static, str>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     /// Result of a [code execution] server tool call
     /// (`code_execution_tool_result`) — the captured `stdout`/`stderr`/exit
@@ -1398,11 +1974,14 @@ pub enum Block {
         /// [`ServerToolUse`](Block::ServerToolUse) this answers.
         tool_use_id: Cow<'static, str>,
         /// The execution outcome.
-        content: CodeExecutionResult,
+        content: CodeExecutionResultContent,
         /// Who invoked the execution — set by the API on responses, omitted on
         /// the input side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<tool::Caller>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     /// Result of the `bash_code_execution` sub-tool
     /// (`bash_code_execution_tool_result`) — the captured `stdout`/`stderr`/exit
@@ -1424,6 +2003,9 @@ pub enum Block {
         /// the input side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<tool::Caller>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     /// Result of the `text_editor_code_execution` sub-tool
     /// (`text_editor_code_execution_tool_result`) — a
@@ -1447,40 +2029,321 @@ pub enum Block {
         /// the input side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<tool::Caller>,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// Where one model declined and another took over, with
+    /// [`Prompt::fallbacks`]: the blocks after it are the second model's.
+    /// Send it back where it was, with [`Beta::ServerSideFallback`].
+    ///
+    /// Each model that ran and declined leaves one, so there is none when the
+    /// API went straight to the fallback model: see
+    /// [`response::Message::used_fallback`] for which kind answered.
+    ///
+    /// [`Prompt::fallbacks`]: crate::Prompt::fallbacks
+    /// [`Beta::ServerSideFallback`]: crate::Beta::ServerSideFallback
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    Fallback {
+        /// The model that declined.
+        from: super::FallbackInfo,
+        /// The model that took over.
+        to: super::FallbackInfo,
+        /// Why.
+        trigger: super::FallbackTrigger,
+    },
+    /// A call the API made to a tool of an [`McpServer`] (`mcp_tool_use`).
+    /// Like [`ServerToolUse`](Block::ServerToolUse), it is not yours to
+    /// answer: its [`McpToolResult`](Block::McpToolResult) follows in the same
+    /// assistant turn. The [`id`](tool::Use::id) has an `mcptoolu_` prefix.
+    ///
+    /// [`McpServer`]: crate::tool::McpServer
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    McpToolUse {
+        /// The call, its [`name`](tool::Use::name) as the server lists it.
+        #[serde(flatten)]
+        call: tool::Use,
+        /// The [`McpServer::name`](crate::tool::McpServer::name) called.
+        server_name: Cow<'static, str>,
+    },
+    /// Result of an [`McpToolUse`](Block::McpToolUse) (`mcp_tool_result`),
+    /// after it in the assistant turn. Third-party content: don't trust it.
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    McpToolResult {
+        /// The [`id`](tool::Use::id) of the
+        /// [`McpToolUse`](Block::McpToolUse) this answers.
+        tool_use_id: Cow<'static, str>,
+        /// Whether the tool reported an error. The model sees it, and the
+        /// turn goes on.
+        #[serde(default)]
+        is_error: bool,
+        /// What the tool returned.
+        #[serde(default)]
+        content: McpToolResultContent,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// The tools an [`McpServer`] had when the API asked for them
+    /// (`mcp_tool_listing`), which starts a response under
+    /// [`Beta::McpClient20260915`] or later. So the first block of a response
+    /// is not always the model's. Send it back unchanged.
+    ///
+    /// [`McpServer`]: crate::tool::McpServer
+    /// [`Beta::McpClient20260915`]: crate::Beta::McpClient20260915
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    McpToolListing {
+        /// The server and its tools.
+        #[serde(flatten)]
+        listing: tool::McpToolListing,
+    },
+    /// Advice from the [`Advisor`](crate::tool::Advisor)
+    /// (`advisor_tool_result`), in the assistant turn right after its
+    /// [`ServerToolUse`](Block::ServerToolUse) block.
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    AdvisorToolResult {
+        /// The [`id`](tool::Use::id) of the
+        /// [`ServerToolUse`](Block::ServerToolUse) this answers.
+        tool_use_id: Cow<'static, str>,
+        /// The advice, or an error.
+        content: AdvisorToolResultContent,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// The browser's tabs after a call, in the content of a browser
+    /// toolset's [`tool::Result`] and nowhere else. See [`BrowserState`].
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    BrowserState {
+        /// The tabs, and what changed.
+        #[serde(flatten)]
+        state: BrowserState,
+    },
+    /// Offers the model a tool from here on, in a [`System`](Role::System)
+    /// message only. See [`SystemMessage::add_tool`], which makes one. Needs
+    /// [`Beta::InlineTools`].
+    ///
+    /// [`Beta::InlineTools`]: crate::Beta::InlineTools
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    ToolAddition {
+        /// The tool: its definition, or the name of one there already.
+        tool: super::ToolOffer,
+        /// Use prompt caching. See [`Block::cache`] for more information. A
+        /// marker in the definition counts too, but only one may be set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// Withdraws a tool from here on, in a [`System`](Role::System) message
+    /// only. See [`SystemMessage::remove_tool`], which makes one. Needs
+    /// [`Beta::InlineTools`].
+    ///
+    /// [`Beta::InlineTools`]: crate::Beta::InlineTools
+    #[cfg_attr(not(feature = "markdown"), display(""))]
+    #[non_exhaustive]
+    ToolRemoval {
+        /// The tool.
+        tool: super::ToolTarget,
+        /// Use prompt caching. See [`Block::cache`] for more information.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
 }
 
-/// The `content` of a [`Block::CodeExecutionToolResult`]: the captured output
-/// of the container run (the `code_execution_result` object). A failure is
-/// reported in-band via [`return_code`](Self::return_code) / `stderr` /
-/// [`abort_reason`](Self::abort_reason) rather than a separate error shape.
+/// A block of a `type` this crate doesn't know, from the API: kept as it
+/// came, and sent back so. Nothing in the crate acts on it: a tool call
+/// among them is never run. See [`UnknownBlock`], and
+/// [`Content::has_unknown`] to find them.
+///
+/// Only a *new* type is one. A known type with something wrong in it does
+/// not deserialize.
+#[cfg_attr(not(feature = "markdown"), display(""))]
+Other(UnknownBlock)
+
+#[cfg_attr(not(feature = "markdown"), derive(derive_more::Display))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+as TaggedBlock, "Block"
+}
+
+/// The `content` of a [`Block::McpToolResult`].
 #[derive(Clone, Debug, Serialize, Deserialize, Hash)]
-#[serde(tag = "type", rename = "code_execution_result")]
+#[serde(untagged)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum McpToolResultContent {
+    /// [`Text`](Block::Text) blocks and, with [`Beta::McpClient20261121`],
+    /// base64 [`Image`](Block::Image)s. An image the API [leaves out] becomes
+    /// a text block that says so.
+    ///
+    /// [`Beta::McpClient20261121`]: crate::Beta::McpClient20261121
+    /// [leaves out]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector#handle-images-that-the-api-leaves-out>
+    Blocks(Content),
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    Other(serde_json::Value),
+}
+
+impl Default for McpToolResultContent {
+    /// No blocks.
+    fn default() -> Self {
+        Self::Blocks(Content(Vec::new()))
+    }
+}
+
+impl<T> From<T> for McpToolResultContent
+where
+    T: Into<Content>,
+{
+    fn from(content: T) -> Self {
+        Self::Blocks(content.into())
+    }
+}
+
+/// The `content` of a [`Block::CodeExecutionToolResult`]: the captured output
+/// of the container run, or a tool-level error. Code that *ran* but failed is
+/// still a [`Result`](Self::Result), with the failure reported in-band via
+/// [`return_code`](Self::Result::return_code) / `stderr` /
+/// [`abort_reason`](Self::Result::abort_reason).
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[serde(tag = "type")]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum CodeExecutionResultContent {
+    /// The code ran.
+    #[serde(rename = "code_execution_result")]
+    #[non_exhaustive]
+    Result {
+        /// Captured standard output.
+        stdout: Cow<'static, str>,
+        /// Captured standard error (a Python traceback, `TimeoutError`, …).
+        stderr: Cow<'static, str>,
+        /// Process exit code — `0` on success.
+        return_code: i64,
+        /// Files the code wrote to the sandbox's `$OUTPUT_DIR`.
+        #[serde(default)]
+        content: Vec<CodeExecutionOutput>,
+        /// Why the run aborted, if it did. Undocumented but always present on
+        /// the wire (explicit `null` when it ran to completion), so it is
+        /// serialized even when [`None`] to round-trip the captured bytes.
+        #[serde(default)]
+        abort_reason: Option<Cow<'static, str>>,
+    },
+    /// The code ran and called [`web_search`](crate::tool::WebSearch) ([dynamic
+    /// filtering]), so its output is encrypted like a search result's: the
+    /// model reads it, you pass it back verbatim.
+    ///
+    /// [dynamic filtering]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering>
+    #[serde(rename = "encrypted_code_execution_result")]
+    #[non_exhaustive]
+    Encrypted {
+        /// Captured standard output, encrypted.
+        encrypted_stdout: Cow<'static, str>,
+        /// Captured standard error, in the clear.
+        stderr: Cow<'static, str>,
+        /// Process exit code — `0` on success.
+        return_code: i64,
+        /// Files the code wrote to the sandbox's `$OUTPUT_DIR`.
+        #[serde(default)]
+        content: Vec<CodeExecutionOutput>,
+    },
+    /// The tool itself failed before (or instead of) running the code.
+    #[serde(rename = "code_execution_tool_result_error")]
+    #[non_exhaustive]
+    Error {
+        /// The error code (e.g. `unavailable`, `execution_time_exceeded`,
+        /// `too_many_requests`, `invalid_tool_input`).
+        error_code: Cow<'static, str>,
+        /// A human-readable message, when there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<Cow<'static, str>>,
+    },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl CodeExecutionResultContent {
+    /// A [`Result`](Self::Result): the code ran, to completion unless there
+    /// is an `abort_reason`.
+    pub fn result(
+        stdout: impl Into<Cow<'static, str>>,
+        stderr: impl Into<Cow<'static, str>>,
+        return_code: i64,
+        content: Vec<CodeExecutionOutput>,
+        abort_reason: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Result {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            return_code,
+            content,
+            abort_reason,
+        }
+    }
+
+    /// An [`Encrypted`](Self::Encrypted) result. Made-up output does for a
+    /// test, but the API refuses it.
+    pub fn encrypted(
+        encrypted_stdout: impl Into<Cow<'static, str>>,
+        stderr: impl Into<Cow<'static, str>>,
+        return_code: i64,
+        content: Vec<CodeExecutionOutput>,
+    ) -> Self {
+        Self::Encrypted {
+            encrypted_stdout: encrypted_stdout.into(),
+            stderr: stderr.into(),
+            return_code,
+            content,
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(
+        error_code: impl Into<Cow<'static, str>>,
+        error_message: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+            error_message,
+        }
+    }
+}
+
+/// A file code emitted into the sandbox's `$OUTPUT_DIR` (the
+/// `code_execution_output` object), as [`BashCodeExecutionOutput`] is for a
+/// bash command.
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[serde(tag = "type", rename = "code_execution_output")]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "json-schema",
     schemars(
-        rename = "CodeExecutionResult",
-        transform = crate::json_schema::Tag("code_execution_result")
+        rename = "CodeExecutionOutput",
+        transform = crate::json_schema::Tag("code_execution_output")
     )
 )]
-pub struct CodeExecutionResult {
-    /// Captured standard output.
-    pub stdout: Cow<'static, str>,
-    /// Captured standard error (a Python traceback, `TimeoutError`, …).
-    pub stderr: Cow<'static, str>,
-    /// Process exit code — `0` on success.
-    pub return_code: i64,
-    /// Rich outputs the run produced (e.g. files). Empty for plain
-    /// `stdout`/`stderr` runs; left as raw JSON pending a captured shape.
-    #[serde(default)]
-    pub content: Vec<serde_json::Value>,
-    /// Why the run aborted, if it did. Undocumented but always present on the
-    /// wire (explicit `null` when it ran to completion), so it is serialized
-    /// even when [`None`] to round-trip the captured bytes.
-    #[serde(default)]
-    pub abort_reason: Option<Cow<'static, str>>,
+#[non_exhaustive]
+pub struct CodeExecutionOutput {
+    /// The [Files API](crate::files) id of the emitted file.
+    pub file_id: FileId,
+}
+
+impl CodeExecutionOutput {
+    /// An output file, by its Files API id.
+    pub fn new(file_id: impl Into<FileId>) -> Self {
+        Self {
+            file_id: file_id.into(),
+        }
+    }
 }
 
 /// The `content` of a [`Block::BashCodeExecutionToolResult`]: the captured
@@ -1497,6 +2360,7 @@ pub struct CodeExecutionResult {
 pub enum BashCodeExecutionResultContent {
     /// The command ran (its own exit code is in [`return_code`](Self::Result::return_code)).
     #[serde(rename = "bash_code_execution_result")]
+    #[non_exhaustive]
     Result {
         /// Captured standard output.
         stdout: Cow<'static, str>,
@@ -1505,15 +2369,17 @@ pub enum BashCodeExecutionResultContent {
         /// Process exit code — `0` on success.
         return_code: i64,
         /// Files the command wrote to the sandbox's `$OUTPUT_DIR`, each a
-        /// [`file_id`](BashCodeExecutionOutput::file_id) to fetch via the Files
-        /// API (#32). Empty for plain `stdout`/`stderr` runs — a file only
-        /// surfaces here when the command places it in `$OUTPUT_DIR` (writing
-        /// to `/tmp` or the cwd does *not* register it).
+        /// [`file_id`](BashCodeExecutionOutput::file_id) to fetch with
+        /// [`Client::download_file`](crate::Client). Empty for plain
+        /// `stdout`/`stderr` runs — a file only surfaces here when the
+        /// command places it in `$OUTPUT_DIR` (writing to `/tmp` or the cwd
+        /// does *not* register it).
         #[serde(default)]
         content: Vec<BashCodeExecutionOutput>,
     },
     /// The sub-tool itself failed before (or instead of) running the command.
     #[serde(rename = "bash_code_execution_tool_result_error")]
+    #[non_exhaustive]
     Error {
         /// The error code (e.g. `unavailable`, `execution_time_exceeded`,
         /// `output_file_too_large`, `too_many_requests`, `container_expired`).
@@ -1523,11 +2389,45 @@ pub enum BashCodeExecutionResultContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_message: Option<Cow<'static, str>>,
     },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl BashCodeExecutionResultContent {
+    /// A [`Result`](Self::Result): the command ran.
+    pub fn result(
+        stdout: impl Into<Cow<'static, str>>,
+        stderr: impl Into<Cow<'static, str>>,
+        return_code: i64,
+        content: Vec<BashCodeExecutionOutput>,
+    ) -> Self {
+        Self::Result {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            return_code,
+            content,
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(
+        error_code: impl Into<Cow<'static, str>>,
+        error_message: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+            error_message,
+        }
+    }
 }
 
 /// A file a `bash_code_execution` command emitted into the sandbox's
 /// `$OUTPUT_DIR` (the `bash_code_execution_output` object), referenced by
-/// [`file_id`](Self::file_id). Fetch its bytes via the Files API (#32).
+/// [`file_id`](Self::file_id). Fetch its bytes with
+/// [`Client::download_file`](crate::Client).
 ///
 /// The container only registers a file here when the command writes it under
 /// `$OUTPUT_DIR`; files left in `/tmp` or the working directory do not appear.
@@ -1542,9 +2442,19 @@ pub enum BashCodeExecutionResultContent {
         transform = crate::json_schema::Tag("bash_code_execution_output")
     )
 )]
+#[non_exhaustive]
 pub struct BashCodeExecutionOutput {
-    /// The Files API id (`file_…`) of the emitted file.
-    pub file_id: Cow<'static, str>,
+    /// The [Files API](crate::files) id of the emitted file.
+    pub file_id: FileId,
+}
+
+impl BashCodeExecutionOutput {
+    /// An output file, by its Files API id.
+    pub fn new(file_id: impl Into<FileId>) -> Self {
+        Self {
+            file_id: file_id.into(),
+        }
+    }
 }
 
 /// The `content` of a [`Block::TextEditorCodeExecutionToolResult`]: the outcome
@@ -1559,44 +2469,55 @@ pub struct BashCodeExecutionOutput {
 pub enum TextEditorCodeExecutionResultContent {
     /// A `view` of a file's contents.
     #[serde(rename = "text_editor_code_execution_view_result")]
+    #[non_exhaustive]
     View {
-        /// The kind of file viewed (e.g. `text`).
+        /// The kind of file viewed: `text`, `image` or `pdf`.
         file_type: Cow<'static, str>,
-        /// The file contents shown.
+        /// The file contents shown, in base64 for an image.
         content: Cow<'static, str>,
-        /// Number of lines returned.
-        num_lines: i64,
+        /// Number of lines returned. This and the next two are an explicit
+        /// `null` on the wire for a file without lines (an image).
+        #[serde(default)]
+        num_lines: Option<i64>,
         /// The 1-based line the view starts at.
-        start_line: i64,
+        #[serde(default)]
+        start_line: Option<i64>,
         /// Total number of lines in the file.
-        total_lines: i64,
+        #[serde(default)]
+        total_lines: Option<i64>,
     },
     /// A `create` outcome.
     #[serde(rename = "text_editor_code_execution_create_result")]
+    #[non_exhaustive]
     Create {
         /// Whether the file already existed (an overwrite rather than a new
         /// file).
         is_file_update: bool,
     },
     /// A `str_replace` outcome — the unified-diff hunk of the edit. Field names
-    /// are the wire's snake_case (`old_start` …), *not* the camelCase the docs
-    /// show.
+    /// are the wire's snake_case (`old_start` …).
     #[serde(rename = "text_editor_code_execution_str_replace_result")]
+    #[non_exhaustive]
     StrReplace {
         /// The 1-based start line of the replaced region.
-        old_start: i64,
+        #[serde(default)]
+        old_start: Option<i64>,
         /// The number of lines replaced.
-        old_lines: i64,
+        #[serde(default)]
+        old_lines: Option<i64>,
         /// The 1-based start line of the new region.
-        new_start: i64,
+        #[serde(default)]
+        new_start: Option<i64>,
         /// The number of new lines.
-        new_lines: i64,
+        #[serde(default)]
+        new_lines: Option<i64>,
         /// The diff lines (`-`/`+` prefixed, plus `\ No newline …` markers).
         #[serde(default)]
-        lines: Vec<Cow<'static, str>>,
+        lines: Option<Vec<Cow<'static, str>>>,
     },
     /// The sub-tool failed (e.g. `file_not_found`, `string_not_found`).
     #[serde(rename = "text_editor_code_execution_tool_result_error")]
+    #[non_exhaustive]
     Error {
         /// The error code (e.g. `file_not_found`, `string_not_found`,
         /// `unavailable`).
@@ -1606,6 +2527,68 @@ pub enum TextEditorCodeExecutionResultContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_message: Option<Cow<'static, str>>,
     },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl TextEditorCodeExecutionResultContent {
+    /// A [`View`](Self::View) of a file. The three line numbers are `None`
+    /// for a file without lines (an image).
+    pub fn view(
+        file_type: impl Into<Cow<'static, str>>,
+        content: impl Into<Cow<'static, str>>,
+        num_lines: Option<i64>,
+        start_line: Option<i64>,
+        total_lines: Option<i64>,
+    ) -> Self {
+        Self::View {
+            file_type: file_type.into(),
+            content: content.into(),
+            num_lines,
+            start_line,
+            total_lines,
+        }
+    }
+
+    /// A [`Create`](Self::Create) outcome.
+    pub fn create(is_file_update: bool) -> Self {
+        Self::Create { is_file_update }
+    }
+
+    /// A [`StrReplace`](Self::StrReplace) outcome: the `(start, lines)` of
+    /// the old region and of the new, as in a diff's hunk header, and the
+    /// diff's lines.
+    pub fn str_replace<L>(
+        (old_start, old_lines): (i64, i64),
+        (new_start, new_lines): (i64, i64),
+        lines: L,
+    ) -> Self
+    where
+        L: IntoIterator,
+        L::Item: Into<Cow<'static, str>>,
+    {
+        Self::StrReplace {
+            old_start: Some(old_start),
+            old_lines: Some(old_lines),
+            new_start: Some(new_start),
+            new_lines: Some(new_lines),
+            lines: Some(lines.into_iter().map(Into::into).collect()),
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(
+        error_code: impl Into<Cow<'static, str>>,
+        error_message: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+            error_message,
+        }
+    }
 }
 
 /// The `content` of a [`Block::WebSearchToolResult`]: either the search results
@@ -1620,6 +2603,9 @@ pub enum WebSearchToolResultContent {
     Results(Vec<WebSearchResult>),
     /// The search failed.
     Error(WebSearchToolError),
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    Other(serde_json::Value),
 }
 
 /// A single result in a [`Block::WebSearchToolResult`], cited on the model's
@@ -1636,6 +2622,7 @@ pub enum WebSearchToolResultContent {
         transform = crate::json_schema::Tag("web_search_result")
     )
 )]
+#[non_exhaustive]
 pub struct WebSearchResult {
     /// The result URL.
     pub url: Cow<'static, str>,
@@ -1665,17 +2652,46 @@ pub struct WebSearchResult {
         transform = crate::json_schema::Tag("web_search_tool_result_error")
     )
 )]
+#[non_exhaustive]
 pub struct WebSearchToolError {
     /// The error code, e.g. `"max_uses_exceeded"`, `"too_many_requests"`,
-    /// `"query_too_long"`, `"invalid_input"`, or `"unavailable"`.
+    /// `"query_too_long"`, `"request_too_large"`, `"invalid_tool_input"`, or
+    /// `"unavailable"`.
     pub error_code: Cow<'static, str>,
 }
 
-impl WebSearchToolResultContent {}
+impl WebSearchResult {
+    /// A result with no [`page_age`](Self::page_age). A made-up
+    /// [`encrypted_content`](Self::encrypted_content) does for a test, but the
+    /// API refuses it.
+    pub fn new(
+        url: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+        encrypted_content: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            title: title.into(),
+            encrypted_content: encrypted_content.into(),
+            page_age: None,
+        }
+    }
 
-impl WebSearchResult {}
+    /// Set the approximate [age of the page](Self::page_age).
+    pub fn page_age(mut self, page_age: impl Into<Cow<'static, str>>) -> Self {
+        self.page_age = Some(page_age.into());
+        self
+    }
+}
 
-impl WebSearchToolError {}
+impl WebSearchToolError {
+    /// An error, by its code.
+    pub fn new(error_code: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            error_code: error_code.into(),
+        }
+    }
+}
 
 /// The `content` of a [`Block::WebFetchToolResult`]: either the fetched
 /// document or an error. Tagged on `type` (both arms carry one).
@@ -1687,27 +2703,57 @@ impl WebSearchToolError {}
 pub enum WebFetchToolResultContent {
     /// The fetch succeeded.
     #[serde(rename = "web_fetch_result")]
+    #[non_exhaustive]
     Result {
         /// The URL that was fetched.
         url: Cow<'static, str>,
         /// The fetched content as a document block.
         content: FetchedDocument,
         /// ISO-8601 timestamp of when the content was retrieved, e.g.
-        /// `"2025-08-25T10:30:00Z"`.
-        retrieved_at: Cow<'static, str>,
+        /// `"2025-08-25T10:30:00Z"`; documented as nullable.
+        #[serde(default)]
+        retrieved_at: Option<Cow<'static, str>>,
     },
     /// The fetch failed.
     #[serde(rename = "web_fetch_tool_result_error")]
+    #[non_exhaustive]
     Error {
         /// The error code, e.g. `"url_not_accessible"`, `"url_not_allowed"`,
         /// `"url_too_long"`, `"url_not_in_prior_context"` (see
         /// [`WebFetch::url_sources`]), `"too_many_requests"`,
-        /// `"unsupported_content_type"`, `"max_uses_exceeded"`,
-        /// `"invalid_input"`, or `"unavailable"`.
+        /// `"unsupported_content_type"`, `"content_too_large"`,
+        /// `"max_uses_exceeded"`, `"invalid_tool_input"`, or `"unavailable"`.
         ///
         /// [`WebFetch::url_sources`]: crate::tool::WebFetch::url_sources
         error_code: Cow<'static, str>,
     },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl WebFetchToolResultContent {
+    /// A [`Result`](Self::Result): the page was fetched.
+    pub fn result(
+        url: impl Into<Cow<'static, str>>,
+        content: FetchedDocument,
+        retrieved_at: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Result {
+            url: url.into(),
+            content,
+            retrieved_at,
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(error_code: impl Into<Cow<'static, str>>) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+        }
+    }
 }
 
 /// The `document` block nested in a successful [`Block::WebFetchToolResult`].
@@ -1726,6 +2772,7 @@ pub enum WebFetchToolResultContent {
         transform = crate::json_schema::Tag("document")
     )
 )]
+#[non_exhaustive]
 pub struct FetchedDocument {
     /// The fetched content: [`text/plain`] for web pages, base64
     /// [`application/pdf`] for PDFs.
@@ -1745,9 +2792,28 @@ pub struct FetchedDocument {
     pub citations: Option<CitationsConfig>,
 }
 
-impl WebFetchToolResultContent {}
+impl FetchedDocument {
+    /// A fetched document with no title or citations config.
+    pub fn new(source: DocumentSource) -> Self {
+        Self {
+            source,
+            title: None,
+            citations: None,
+        }
+    }
 
-impl FetchedDocument {}
+    /// Set the document [`title`](Self::title).
+    pub fn title(mut self, title: impl Into<Cow<'static, str>>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Set whether [`citations`](Self::citations) are enabled.
+    pub fn citations(mut self, enabled: bool) -> Self {
+        self.citations = Some(CitationsConfig { enabled });
+        self
+    }
+}
 
 /// The `content` of a [`Block::ToolSearchToolResult`]: either the discovered
 /// tool references or an error. Tagged on `type` (unlike the untagged
@@ -1763,17 +2829,138 @@ pub enum ToolSearchToolResultContent {
     /// [`ToolReference`] into the matching deferred tool's full definition
     /// before the model sees it.
     #[serde(rename = "tool_search_tool_search_result")]
+    #[non_exhaustive]
     Results {
         /// The discovered references, in relevance order (3–5 per search).
         tool_references: Vec<ToolReference>,
     },
     /// The search failed.
     #[serde(rename = "tool_search_tool_result_error")]
+    #[non_exhaustive]
     Error {
-        /// The error code, e.g. `"too_many_requests"`, `"invalid_pattern"`,
-        /// `"pattern_too_long"`, or `"unavailable"`.
+        /// The error code, e.g. `"invalid_tool_input"` (a bad pattern),
+        /// `"too_many_requests"`, or `"unavailable"`.
+        error_code: Cow<'static, str>,
+        /// A human-readable message, when there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<Cow<'static, str>>,
+    },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl ToolSearchToolResultContent {
+    /// The [`Results`](Self::Results) of a search, in relevance order.
+    pub fn results(
+        tool_references: impl IntoIterator<Item = ToolReference>,
+    ) -> Self {
+        Self::Results {
+            tool_references: tool_references.into_iter().collect(),
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(
+        error_code: impl Into<Cow<'static, str>>,
+        error_message: Option<Cow<'static, str>>,
+    ) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+            error_message,
+        }
+    }
+}
+
+/// The `content` of a [`Block::AdvisorToolResult`]. Which of the first two it
+/// is [depends on the advisor]: Claude Opus 4.6 to 4.8, Sonnet 4.6 and
+/// Sonnet 5 advise in the open, and the rest encrypted.
+///
+/// [depends on the advisor]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#result-variants>
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[serde(tag = "type")]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum AdvisorToolResultContent {
+    /// Advice to read.
+    #[serde(rename = "advisor_result")]
+    #[non_exhaustive]
+    Result {
+        /// The advice.
+        text: Cow<'static, str>,
+        /// Why the advisor stopped. Only sent when the tool sets
+        /// [`max_tokens`](crate::tool::Advisor::max_tokens).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<response::StopReason>,
+    },
+    /// Advice only the model that asked can read.
+    #[serde(rename = "advisor_redacted_result")]
+    #[non_exhaustive]
+    Redacted {
+        /// The advice, encrypted. Send it back unchanged.
+        encrypted_content: Cow<'static, str>,
+        /// Why the advisor stopped. Only sent when the tool sets
+        /// [`max_tokens`](crate::tool::Advisor::max_tokens).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<response::StopReason>,
+    },
+    /// The advisor could not be consulted, and the turn went on without.
+    #[serde(rename = "advisor_tool_result_error")]
+    #[non_exhaustive]
+    Error {
+        /// The error code: `"max_uses_exceeded"`, `"prompt_too_long"`,
+        /// `"too_many_requests"`, `"overloaded"`, `"model_not_found"`,
+        /// `"execution_time_exceeded"`, or `"unavailable"`.
         error_code: Cow<'static, str>,
     },
+    /// A shape this crate doesn't model yet, preserved verbatim so it
+    /// round-trips.
+    #[serde(untagged)]
+    Other(serde_json::Value),
+}
+
+/// Each modeled variant has a constructor, for mocks and providers.
+impl AdvisorToolResultContent {
+    /// A [`Result`](Self::Result): advice in the open.
+    pub fn result(
+        text: impl Into<Cow<'static, str>>,
+        stop_reason: Option<response::StopReason>,
+    ) -> Self {
+        Self::Result {
+            text: text.into(),
+            stop_reason,
+        }
+    }
+
+    /// A [`Redacted`](Self::Redacted) result. Made-up content does for a
+    /// test, but the API refuses it.
+    pub fn redacted(
+        encrypted_content: impl Into<Cow<'static, str>>,
+        stop_reason: Option<response::StopReason>,
+    ) -> Self {
+        Self::Redacted {
+            encrypted_content: encrypted_content.into(),
+            stop_reason,
+        }
+    }
+
+    /// An [`Error`](Self::Error), by its code.
+    pub fn error(error_code: impl Into<Cow<'static, str>>) -> Self {
+        Self::Error {
+            error_code: error_code.into(),
+        }
+    }
+
+    /// The advice, if it is in the open.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Result { text, .. } => Some(text),
+            _ => None,
+        }
+    }
 }
 
 /// A pointer to a deferred tool discovered by the [tool-search
@@ -1792,14 +2979,20 @@ pub enum ToolSearchToolResultContent {
         transform = crate::json_schema::Tag("tool_reference")
     )
 )]
+#[non_exhaustive]
 pub struct ToolReference {
     /// The [`name`](crate::tool::MethodDef::name) of the discovered tool.
     pub tool_name: Cow<'static, str>,
 }
 
-impl ToolSearchToolResultContent {}
-
-impl ToolReference {}
+impl ToolReference {
+    /// A reference to a deferred tool, by name.
+    pub fn new(tool_name: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+        }
+    }
+}
 
 #[cfg(feature = "markdown")]
 impl std::fmt::Display for Block {
@@ -1807,6 +3000,15 @@ impl std::fmt::Display for Block {
         use crate::markdown::ToMarkdown;
 
         self.write_markdown(f)
+    }
+}
+
+#[cfg(test)]
+impl Block {
+    /// Whether every shape in the block is one this crate models, not one an
+    /// `Other` variant caught.
+    pub(crate) fn is_modeled(&self) -> bool {
+        !self.has_unknown()
     }
 }
 
@@ -1849,17 +3051,42 @@ impl Block {
     {
         Self::ToolReference {
             tool_name: tool_name.into(),
+            cache_control: None,
         }
     }
 
-    /// [`Document`] content block. Use [`document_with_citations`] to enable
-    /// [`Citation`]s.
+    /// [`Image`] content block with [`ImageTransformations`]. For the
+    /// defaults, an [`Image`] converts into a [`Block`] by itself.
+    ///
+    /// ```rust
+    /// use misanthropic::prompt::message::{Block, Image, OversizedImage};
+    ///
+    /// let screenshot = Image::from_url("https://example.com/screen.png");
+    /// let block = Block::image_with(screenshot, OversizedImage::Error);
+    /// ```
+    pub fn image_with(
+        image: impl Into<Image>,
+        transformations: impl Into<ImageTransformations>,
+    ) -> Self {
+        Self::Image {
+            image: image.into(),
+            transformations: Some(transformations.into()),
+            cache_control: None,
+        }
+    }
+
+    /// [`Document`] content block, from a [`DocumentSource`] or an uploaded
+    /// [`File`]. Use [`document_with_citations`] to enable [`Citation`]s.
     ///
     /// [`Document`]: Block::Document
     /// [`document_with_citations`]: Block::document_with_citations
-    pub fn document(source: DocumentSource) -> Self {
+    /// [`File`]: crate::files::File
+    pub fn document<S>(source: S) -> Self
+    where
+        S: Into<DocumentSource>,
+    {
         Self::Document {
-            source,
+            source: source.into(),
             title: None,
             context: None,
             citations: None,
@@ -1872,12 +3099,97 @@ impl Block {
     ///
     /// [`Document`]: Block::Document
     /// [`Text`]: Block::Text
-    pub fn document_with_citations(source: DocumentSource) -> Self {
+    pub fn document_with_citations<S>(source: S) -> Self
+    where
+        S: Into<DocumentSource>,
+    {
         Self::Document {
-            source,
+            source: source.into(),
             title: None,
             context: None,
             citations: Some(CitationsConfig { enabled: true }),
+            cache_control: None,
+        }
+    }
+
+    /// A [`ContainerUpload`](Block::ContainerUpload) block, which gives an
+    /// uploaded [file](crate::files) to the [code execution] container.
+    ///
+    /// [code execution]: crate::tool::ServerMethodDef::code_execution
+    pub fn container_upload<F>(file: F) -> Self
+    where
+        F: Into<FileId>,
+    {
+        Self::ContainerUpload {
+            file_id: file.into(),
+            cache_control: None,
+        }
+    }
+
+    /// An unsigned [`Compaction`](Block::Compaction), as a
+    /// [`Compact`](crate::prompt::Compact) edit writes it. (The API makes
+    /// these: this is for providers and tests.)
+    pub fn compaction(summary: impl Into<Cow<'static, str>>) -> Self {
+        Self::Compaction {
+            content: Some(summary.into()),
+            encrypted_content: None,
+            signature: None,
+            tool_changes: None,
+            cache_control: None,
+        }
+    }
+
+    /// A [`Fallback`](Block::Fallback), where the model `from` declined and
+    /// `to` took over.
+    pub fn fallback(
+        from: impl Into<crate::model::Model>,
+        to: impl Into<crate::model::Model>,
+        trigger: super::FallbackTrigger,
+    ) -> Self {
+        Self::Fallback {
+            from: super::FallbackInfo::new(from),
+            to: super::FallbackInfo::new(to),
+            trigger,
+        }
+    }
+
+    /// An [`McpToolUse`](Block::McpToolUse): `call`, to a tool of the MCP
+    /// server `server_name`. (The API makes these and their results, and the
+    /// advisor's: the constructors are for providers and tests.)
+    pub fn mcp_tool_use(
+        call: tool::Use,
+        server_name: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::McpToolUse {
+            call,
+            server_name: server_name.into(),
+        }
+    }
+
+    /// An [`McpToolResult`](Block::McpToolResult) for the call
+    /// `tool_use_id`, an error or not.
+    pub fn mcp_tool_result(
+        tool_use_id: impl Into<Cow<'static, str>>,
+        content: impl Into<McpToolResultContent>,
+        is_error: bool,
+    ) -> Self {
+        Self::McpToolResult {
+            tool_use_id: tool_use_id.into(),
+            is_error,
+            content: content.into(),
+            cache_control: None,
+        }
+    }
+
+    /// An [`AdvisorToolResult`](Block::AdvisorToolResult) for the call
+    /// `tool_use_id`.
+    pub fn advisor_tool_result(
+        tool_use_id: impl Into<Cow<'static, str>>,
+        content: AdvisorToolResultContent,
+    ) -> Self {
+        Self::AdvisorToolResult {
+            tool_use_id: tool_use_id.into(),
+            content,
             cache_control: None,
         }
     }
@@ -1890,14 +3202,28 @@ impl Block {
     }
 
     /// Is a server-tool *result* block (the output half of a
-    /// [`ServerToolUse`](Self::ServerToolUse), any server tool) — see
+    /// [`ServerToolUse`](Self::ServerToolUse), any server tool, or an
+    /// [`McpToolUse`](Self::McpToolUse)) — see
     /// [`server_tool_result_id`](Self::server_tool_result_id).
     pub fn is_server_tool_result(&self) -> bool {
         self.server_tool_result_id().is_some()
     }
 
-    /// The [`ServerToolUse`](Self::ServerToolUse) id a server-tool result
-    /// block answers; `None` for any other block. Exhaustive on purpose: a new
+    /// The call, if it is one the API runs itself: a
+    /// [`ServerToolUse`](Self::ServerToolUse) or an
+    /// [`McpToolUse`](Self::McpToolUse).
+    pub fn server_side_use(&self) -> Option<&tool::Use> {
+        match self {
+            Self::ServerToolUse { call } | Self::McpToolUse { call, .. } => {
+                Some(call)
+            }
+            _ => None,
+        }
+    }
+
+    /// The [`ServerToolUse`](Self::ServerToolUse) or
+    /// [`McpToolUse`](Self::McpToolUse) id a server-tool result block
+    /// answers; `None` for any other block. Exhaustive on purpose: a new
     /// [`Block`] variant fails to compile until it's classified result /
     /// not-result, because turn-order legality (a [`System`](Role::System)
     /// turn may follow an assistant turn ending in one of these; only a
@@ -1909,29 +3235,192 @@ impl Block {
             | Self::ToolSearchToolResult { tool_use_id, .. }
             | Self::CodeExecutionToolResult { tool_use_id, .. }
             | Self::BashCodeExecutionToolResult { tool_use_id, .. }
-            | Self::TextEditorCodeExecutionToolResult { tool_use_id, .. } => {
-                Some(tool_use_id)
-            }
+            | Self::TextEditorCodeExecutionToolResult { tool_use_id, .. }
+            | Self::McpToolResult { tool_use_id, .. }
+            | Self::AdvisorToolResult { tool_use_id, .. } => Some(tool_use_id),
             Self::Text { .. }
             | Self::Thought { .. }
             | Self::RedactedThought { .. }
+            | Self::Compaction { .. }
             | Self::Image { .. }
             | Self::Document { .. }
+            | Self::SearchResult { .. }
+            | Self::ContainerUpload { .. }
             | Self::ToolUse { .. }
             | Self::ToolResult { .. }
             | Self::ServerToolUse { .. }
-            | Self::ToolReference { .. } => None,
+            | Self::McpToolUse { .. }
+            | Self::McpToolListing { .. }
+            | Self::ToolReference { .. }
+            | Self::BrowserState { .. }
+            | Self::Fallback { .. }
+            | Self::ToolAddition { .. }
+            | Self::ToolRemoval { .. }
+            // It may be one, but nothing says so.
+            | Self::Other(_) => None,
         }
+    }
+
+    /// Whether the block is only shown: text or thinking. What a delta this
+    /// crate doesn't know adds to one can be missing, where it would make a
+    /// block that is acted on (a call, a summary) wrong.
+    pub(crate) fn is_only_shown(&self) -> bool {
+        matches!(
+            self,
+            Self::Text { .. }
+                | Self::Thought { .. }
+                | Self::RedactedThought { .. }
+        )
+    }
+
+    /// Whether the block holds anything this crate kept without understanding:
+    ///
+    /// - it is an [`Other`](Self::Other) block, or a tool result (yours or an
+    ///   MCP server's) that holds one of these;
+    /// - it is the result of a server tool, with `content` in none of the
+    ///   shapes modeled (its `Other`);
+    /// - one of its citations is a [`Citation::Other`];
+    /// - its caller is a [`Caller::Other`](tool::Caller::Other);
+    /// - it offers or withdraws a tool, or is a compaction that quotes such a
+    ///   [change](super::ToolChange), in a way or with a tool this crate
+    ///   doesn't know. One only kept raw so as not to alter it doesn't count.
+    ///
+    /// Not covered: a [`FallbackTrigger::Other`], a tool result's
+    /// [`Status::Other`](tool::Status::Other), and a `file_type` or
+    /// `error_code` new to you, which are plain strings.
+    ///
+    /// [`FallbackTrigger::Other`]: crate::prompt::FallbackTrigger::Other
+    pub fn has_unknown(&self) -> bool {
+        self.unknown().is_some()
+    }
+
+    /// The first thing [`has_unknown`](Self::has_unknown) means. Exhaustive on
+    /// purpose: a block that holds others, or an `Other`, has to look there.
+    pub(crate) fn unknown(&self) -> Option<UnknownError> {
+        use crate::response::unknown::kind_of;
+
+        let content =
+            |raw| Some(UnknownError::ToolResult { kind: kind_of(raw) });
+        let (content, caller) = match self {
+            Self::Other(block) => {
+                return Some(UnknownError::Block {
+                    kind: block.kind().to_owned(),
+                });
+            }
+            Self::ToolResult { result } => return result.content.unknown(),
+            Self::Text { citations, .. } => {
+                return citations.iter().flatten().find_map(Citation::unknown);
+            }
+            Self::ToolUse { call }
+            | Self::ServerToolUse { call }
+            | Self::McpToolUse { call, .. } => (None, &call.caller),
+            Self::McpToolResult { content: c, .. } => {
+                return match c {
+                    McpToolResultContent::Blocks(blocks) => blocks.unknown(),
+                    McpToolResultContent::Other(raw) => content(raw),
+                };
+            }
+            Self::AdvisorToolResult { content: c, .. } => {
+                return match c {
+                    AdvisorToolResultContent::Other(raw) => content(raw),
+                    _ => None,
+                };
+            }
+            Self::Compaction { tool_changes, .. } => {
+                return tool_changes
+                    .iter()
+                    .flatten()
+                    .find_map(super::ToolChange::unknown);
+            }
+            Self::ToolAddition { tool, .. } => return tool.unknown(),
+            Self::ToolRemoval { tool, .. } => return tool.unknown(),
+            Self::WebSearchToolResult {
+                content: c, caller, ..
+            } => (
+                match c {
+                    WebSearchToolResultContent::Other(raw) => content(raw),
+                    _ => None,
+                },
+                caller,
+            ),
+            Self::WebFetchToolResult {
+                content: c, caller, ..
+            } => (
+                match c {
+                    WebFetchToolResultContent::Other(raw) => content(raw),
+                    _ => None,
+                },
+                caller,
+            ),
+            Self::ToolSearchToolResult {
+                content: c, caller, ..
+            } => (
+                match c {
+                    ToolSearchToolResultContent::Other(raw) => content(raw),
+                    _ => None,
+                },
+                caller,
+            ),
+            Self::CodeExecutionToolResult {
+                content: c, caller, ..
+            } => (
+                match c {
+                    CodeExecutionResultContent::Other(raw) => content(raw),
+                    _ => None,
+                },
+                caller,
+            ),
+            Self::BashCodeExecutionToolResult {
+                content: c, caller, ..
+            } => (
+                match c {
+                    BashCodeExecutionResultContent::Other(raw) => content(raw),
+                    _ => None,
+                },
+                caller,
+            ),
+            Self::TextEditorCodeExecutionToolResult {
+                content: c,
+                caller,
+                ..
+            } => (
+                match c {
+                    TextEditorCodeExecutionResultContent::Other(raw) => {
+                        content(raw)
+                    }
+                    _ => None,
+                },
+                caller,
+            ),
+            Self::Thought { .. }
+            | Self::RedactedThought { .. }
+            | Self::Image { .. }
+            | Self::Document { .. }
+            | Self::SearchResult { .. }
+            | Self::ContainerUpload { .. }
+            | Self::ToolReference { .. }
+            | Self::Fallback { .. }
+            | Self::McpToolListing { .. }
+            | Self::BrowserState { .. } => return None,
+        };
+        content.or_else(|| caller.as_ref()?.unknown())
     }
 
     /// Merge [`Delta`]s into a [`Block`]. The types must be compatible or this
     /// will return a [`ContentMismatch`] error. In the case of a
     /// [`ToolUse`](Block::ToolUse) block, the deltas, together, must form a
-    /// complete json object.
+    /// complete json object. An [`Other`](Block::Other) block takes any, and
+    /// keeps them apart (see [`UnknownBlock::deltas`]).
     pub fn merge_deltas<Ds>(&mut self, deltas: Ds) -> Result<(), DeltaError>
     where
         Ds: IntoIterator<Item = Delta>,
     {
+        // Nothing says how they combine, so none is merged or lost.
+        if let Self::Other(block) = self {
+            block.extend(deltas);
+            return Ok(());
+        }
+
         let mut it = deltas.into_iter();
 
         // Get the first delta so we can try to fold the rest into it.
@@ -1963,6 +3452,10 @@ impl Block {
                 }
                 | Block::ServerToolUse {
                     call: tool::Use { input, .. },
+                }
+                | Block::McpToolUse {
+                    call: tool::Use { input, .. },
+                    ..
                 },
                 Delta::Json { partial_json },
             ) => {
@@ -1987,6 +3480,7 @@ impl Block {
                 Delta::Thought {
                     thinking: delta_thinking,
                     signature: delta_signature,
+                    ..
                 },
             ) => {
                 if let Some(delta_signature) = delta_signature {
@@ -2001,6 +3495,15 @@ impl Block {
                     thought.to_mut().push_str(&delta_thinking);
                 }
             }
+            // Only an estimate of the tokens: nothing for the block.
+            (
+                Block::RedactedThought { .. },
+                Delta::Thought {
+                    thinking,
+                    signature: None,
+                    ..
+                },
+            ) if thinking.is_empty() => {}
             (
                 Block::RedactedThought { signature },
                 Delta::RedactedThought {
@@ -2045,6 +3548,22 @@ impl Block {
                 // Lhs is empty, so we just assign. Thought is now complete.
                 *signature = delta_signature;
             }
+            // The whole summary arrives in one delta. (On demand, it arrives
+            // in the block's start instead.)
+            (
+                Block::Compaction {
+                    content,
+                    encrypted_content,
+                    ..
+                },
+                Delta::Compaction {
+                    content: delta_content,
+                    encrypted_content: delta_encrypted,
+                },
+            ) if content.is_none() => {
+                *content = delta_content;
+                *encrypted_content = delta_encrypted;
+            }
             // A citations delta appends a single citation to a text block.
             (
                 Block::Text { citations, .. },
@@ -2059,6 +3578,7 @@ impl Block {
                     Block::RedactedThought { .. } => {
                         stringify!(Block::RedactedThinking)
                     }
+                    Block::Compaction { .. } => stringify!(Block::Compaction),
                     Block::ToolUse { .. } => stringify!(Block::ToolUse),
                     Block::ToolResult { .. } => stringify!(Block::ToolResult),
                     Block::ServerToolUse { .. } => {
@@ -2082,11 +3602,39 @@ impl Block {
                     Block::TextEditorCodeExecutionToolResult { .. } => {
                         stringify!(Block::TextEditorCodeExecutionToolResult)
                     }
+                    Block::McpToolUse { .. } => {
+                        stringify!(Block::McpToolUse)
+                    }
+                    Block::McpToolResult { .. } => {
+                        stringify!(Block::McpToolResult)
+                    }
+                    Block::McpToolListing { .. } => {
+                        stringify!(Block::McpToolListing)
+                    }
+                    Block::AdvisorToolResult { .. } => {
+                        stringify!(Block::AdvisorToolResult)
+                    }
+                    Block::BrowserState { .. } => {
+                        stringify!(Block::BrowserState)
+                    }
                     Block::ToolReference { .. } => {
                         stringify!(Block::ToolReference)
                     }
+                    Block::Fallback { .. } => stringify!(Block::Fallback),
+                    Block::ToolAddition { .. } => {
+                        stringify!(Block::ToolAddition)
+                    }
+                    Block::ToolRemoval { .. } => stringify!(Block::ToolRemoval),
+                    // Took them all, above.
+                    Block::Other(_) => stringify!(Block::Other),
                     Block::Image { .. } => stringify!(Block::Image),
                     Block::Document { .. } => stringify!(Block::Document),
+                    Block::SearchResult { .. } => {
+                        stringify!(Block::SearchResult)
+                    }
+                    Block::ContainerUpload { .. } => {
+                        stringify!(Block::ContainerUpload)
+                    }
                 };
 
                 return Err(ContentMismatch {
@@ -2127,11 +3675,25 @@ impl Block {
     /// false for thought blocks (which are automatically cached) and the
     /// others that carry no `cache_control`.
     ///
-    /// On a [`ToolResult`](Block::ToolResult) it replaces any marker inside
-    /// the result's content: Anthropic takes one per tool result, on it or
-    /// on one of its content blocks (see
-    /// [`CacheError::Nested`](crate::prompt::CacheError::Nested)).
+    /// On a [`ToolResult`](Block::ToolResult), an
+    /// [`McpToolResult`](Block::McpToolResult), or a
+    /// [`Document`](Block::Document) of [`DocumentChunk`]s, it replaces any
+    /// marker inside the content: Anthropic takes one per tool result or
+    /// document, on it or on one of its content blocks (see
+    /// [`CacheError::Nested`](crate::prompt::CacheError::Nested)). Likewise
+    /// the marker of a [`ToolAddition`](Block::ToolAddition)'s definition,
+    /// which can't be marked if it is deferred.
     pub fn cache_with(&mut self, cache_control: CacheControl) -> bool {
+        if !self.takes_cache() {
+            return false;
+        }
+        // Marked in the JSON it came as. Whether the block takes a marker is
+        // the caller's call, so automatic placement never gets here: see
+        // `takes_auto_cache`.
+        if let Self::Other(block) = self {
+            block.cache_with(cache_control);
+            return true;
+        }
         // These are automatically cached or carry no cache_control.
         // https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking#using-extended-thinking-with-prompt-caching
         let Some(slot) = self.cache_slot_mut() else {
@@ -2142,66 +3704,159 @@ impl Block {
         true
     }
 
-    /// Remove the cache breakpoint from this block — on a tool result, any
-    /// inside its content too. Returns `true` if a breakpoint was removed.
+    /// Remove the cache breakpoint from this block — on a tool result or a
+    /// document, any inside its content too. Returns `true` if a breakpoint was removed.
     pub fn uncache(&mut self) -> bool {
+        if let Self::Other(block) = self {
+            return block.uncache();
+        }
         let inner = self.uncache_content();
         let own = self.cache_slot_mut().and_then(Option::take).is_some();
         own || inner
     }
 
-    /// Remove the markers inside a tool result's content, returning whether
-    /// there were any.
+    /// Whether this can be marked: it has a slot, and isn't a deferred tool.
+    pub(crate) fn takes_cache(&self) -> bool {
+        self.cache_slot().is_some()
+            && !matches!(
+                self,
+                Self::ToolAddition { tool, .. } if tool.is_deferred()
+            )
+    }
+
+    /// Remove the markers inside a tool result's or document's content or an
+    /// offered tool's definition, returning whether there were any.
     fn uncache_content(&mut self) -> bool {
-        let Self::ToolResult { result } = self else {
-            return false;
-        };
-        let cached = result.content.has_cache();
-        result.content.uncache();
+        let cached = !self.content_cache_controls().is_empty();
+        match self {
+            Self::ToolAddition { tool, .. } => return tool.uncache(),
+            Self::ToolResult { result } => {
+                result.content.uncache();
+            }
+            Self::McpToolResult {
+                content: McpToolResultContent::Blocks(content),
+                ..
+            } => {
+                content.uncache();
+            }
+            Self::Document {
+                source:
+                    DocumentSource::Content {
+                        content: DocumentContent::Chunks(chunks),
+                    },
+                ..
+            } => chunks.iter_mut().for_each(|chunk| {
+                chunk.uncache();
+            }),
+            _ => {}
+        }
         cached
     }
 
-    /// This block's cache breakpoint, if it carries one. A tool result's may
-    /// sit on one of its content blocks instead, which Anthropic reads as
-    /// the result's own (probed on `count_tokens`, 2026-09-30).
+    /// This block's cache breakpoint, if it carries one. A tool result's or
+    /// a document's may sit on one of its content blocks instead, which
+    /// Anthropic reads as its own (probed on `count_tokens`, 2026-09-30 and
+    /// 2026-12-23), and an offered tool's in its definition.
     pub fn cache_control(&self) -> Option<&CacheControl> {
         match self.cache_slot()? {
             Some(cache_control) => Some(cache_control),
-            None => self.content_cache_controls().next().map(|(_, cc)| cc),
+            None => self
+                .content_cache_controls()
+                .first()
+                .map(|(_, cc)| *cc)
+                .or_else(|| self.definition_cache_control()),
         }
     }
 
-    /// The markers on a tool result's content blocks, by index.
-    pub(crate) fn content_cache_controls(
-        &self,
-    ) -> impl Iterator<Item = (usize, &CacheControl)> {
-        let content: &[Block] = match self {
-            Self::ToolResult { result } => &result.content,
-            _ => &[],
-        };
-        content
-            .iter()
-            .enumerate()
-            .filter_map(|(i, block)| Some((i, block.cache_slot()?.as_ref()?)))
+    /// The marker in the definition of a [`ToolAddition`](Self::ToolAddition).
+    pub(crate) fn definition_cache_control(&self) -> Option<&CacheControl> {
+        match self {
+            Self::ToolAddition { tool, .. } => tool.cache_control(),
+            _ => None,
+        }
+    }
+
+    /// The markers inside a tool result's or a document's content, by index
+    /// of the content block. A document in a tool result has all of its at
+    /// its own index.
+    pub(crate) fn content_cache_controls(&self) -> Vec<(usize, &CacheControl)> {
+        match self {
+            Self::ToolResult {
+                result: tool::Result { content, .. },
+            }
+            | Self::McpToolResult {
+                content: McpToolResultContent::Blocks(content),
+                ..
+            } => content
+                .iter()
+                .enumerate()
+                .flat_map(|(i, block)| {
+                    let own = block.cache_slot().and_then(Option::as_ref);
+                    let inner = block.content_cache_controls();
+                    own.into_iter()
+                        .chain(inner.into_iter().map(|(_, cc)| cc))
+                        .map(move |cc| (i, cc))
+                })
+                .collect(),
+            Self::Document {
+                source:
+                    DocumentSource::Content {
+                        content: DocumentContent::Chunks(chunks),
+                    },
+                ..
+            } => chunks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, chunk)| {
+                    Some((i, chunk.cache_slot().as_ref()?))
+                })
+                .collect(),
+            _ => vec![],
+        }
     }
 
     /// Returns true if the block has a `cache_control` breakpoint — on a
-    /// tool result, on it or on one of its content blocks.
+    /// tool result or a document, on it or on one of its content blocks. (For
+    /// one in the definition of an offered tool, see
+    /// [`Self::cache_control`].)
     pub const fn is_cached(&self) -> bool {
         if let Some(Some(_)) = self.cache_slot() {
             return true;
         }
-        let Self::ToolResult { result } = self else {
-            return false;
-        };
-        // A loop, not an iterator: this is a `const fn`.
-        let content = result.content.0.as_slice();
+        // Loops, not iterators: this is a `const fn`.
         let mut i = 0;
-        while i < content.len() {
-            if let Some(Some(_)) = content[i].cache_slot() {
-                return true;
+        match self {
+            Self::ToolResult {
+                result: crate::tool::Result { content, .. },
             }
-            i += 1;
+            | Self::McpToolResult {
+                content: McpToolResultContent::Blocks(content),
+                ..
+            } => {
+                let content = content.0.as_slice();
+                while i < content.len() {
+                    if content[i].is_cached() {
+                        return true;
+                    }
+                    i += 1;
+                }
+            }
+            Self::Document {
+                source:
+                    DocumentSource::Content {
+                        content: DocumentContent::Chunks(chunks),
+                    },
+                ..
+            } => {
+                let chunks = chunks.as_slice();
+                while i < chunks.len() {
+                    if chunks[i].cache_slot().is_some() {
+                        return true;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
         }
         false
     }
@@ -2213,8 +3868,25 @@ impl Block {
 
         match self {
             Self::Text { cache_control, .. }
+            | Self::Compaction { cache_control, .. }
             | Self::Image { cache_control, .. }
             | Self::Document { cache_control, .. }
+            | Self::SearchResult {
+                result: SearchResult { cache_control, .. },
+            }
+            | Self::ContainerUpload { cache_control, .. }
+            | Self::ToolAddition { cache_control, .. }
+            | Self::ToolRemoval { cache_control, .. }
+            | Self::WebSearchToolResult { cache_control, .. }
+            | Self::WebFetchToolResult { cache_control, .. }
+            | Self::ToolSearchToolResult { cache_control, .. }
+            | Self::CodeExecutionToolResult { cache_control, .. }
+            | Self::BashCodeExecutionToolResult { cache_control, .. }
+            | Self::TextEditorCodeExecutionToolResult {
+                cache_control, ..
+            }
+            | Self::AdvisorToolResult { cache_control, .. }
+            | Self::ToolReference { cache_control, .. }
             | Self::ToolUse {
                 call: tool::Use { cache_control, .. },
             }
@@ -2223,27 +3895,57 @@ impl Block {
             }
             | Self::ServerToolUse {
                 call: tool::Use { cache_control, .. },
-            } => Some(cache_control),
+            }
+            | Self::McpToolUse {
+                call: tool::Use { cache_control, .. },
+                ..
+            }
+            | Self::BrowserState {
+                state: BrowserState { cache_control, .. },
+            }
+            | Self::McpToolResult { cache_control, .. } => Some(cache_control),
+            // A marker it came with counts like any other.
+            Self::Other(block) => Some(block.cache_slot()),
             Self::Thought { .. }
             | Self::RedactedThought { .. }
-            | Self::WebSearchToolResult { .. }
-            | Self::WebFetchToolResult { .. }
-            | Self::ToolSearchToolResult { .. }
-            | Self::CodeExecutionToolResult { .. }
-            | Self::BashCodeExecutionToolResult { .. }
-            | Self::TextEditorCodeExecutionToolResult { .. }
-            | Self::ToolReference { .. } => None,
+            | Self::McpToolListing { .. }
+            | Self::Fallback { .. } => None,
         }
     }
 
-    /// [`cache_slot`](Block::cache_slot), mutably.
+    /// Whether the crate may choose this block for a marker the caller did
+    /// not place on it: any that [can be marked](Self::takes_cache) but an
+    /// [`Other`](Self::Other), which might not take one.
+    pub(crate) fn takes_auto_cache(&self) -> bool {
+        !self.is_other() && self.takes_cache()
+    }
+
+    /// [`cache_slot`](Block::cache_slot), mutably. `None` for an
+    /// [`Other`](Self::Other) block, whose marker is in its JSON too.
     const fn cache_slot_mut(&mut self) -> Option<&mut Option<CacheControl>> {
         use crate::tool;
 
         match self {
             Self::Text { cache_control, .. }
+            | Self::Compaction { cache_control, .. }
             | Self::Image { cache_control, .. }
             | Self::Document { cache_control, .. }
+            | Self::SearchResult {
+                result: SearchResult { cache_control, .. },
+            }
+            | Self::ContainerUpload { cache_control, .. }
+            | Self::ToolAddition { cache_control, .. }
+            | Self::ToolRemoval { cache_control, .. }
+            | Self::WebSearchToolResult { cache_control, .. }
+            | Self::WebFetchToolResult { cache_control, .. }
+            | Self::ToolSearchToolResult { cache_control, .. }
+            | Self::CodeExecutionToolResult { cache_control, .. }
+            | Self::BashCodeExecutionToolResult { cache_control, .. }
+            | Self::TextEditorCodeExecutionToolResult {
+                cache_control, ..
+            }
+            | Self::AdvisorToolResult { cache_control, .. }
+            | Self::ToolReference { cache_control, .. }
             | Self::ToolUse {
                 call: tool::Use { cache_control, .. },
             }
@@ -2252,16 +3954,20 @@ impl Block {
             }
             | Self::ServerToolUse {
                 call: tool::Use { cache_control, .. },
-            } => Some(cache_control),
+            }
+            | Self::McpToolUse {
+                call: tool::Use { cache_control, .. },
+                ..
+            }
+            | Self::BrowserState {
+                state: BrowserState { cache_control, .. },
+            }
+            | Self::McpToolResult { cache_control, .. } => Some(cache_control),
             Self::Thought { .. }
             | Self::RedactedThought { .. }
-            | Self::WebSearchToolResult { .. }
-            | Self::WebFetchToolResult { .. }
-            | Self::ToolSearchToolResult { .. }
-            | Self::CodeExecutionToolResult { .. }
-            | Self::BashCodeExecutionToolResult { .. }
-            | Self::TextEditorCodeExecutionToolResult { .. }
-            | Self::ToolReference { .. } => None,
+            | Self::McpToolListing { .. }
+            | Self::Fallback { .. }
+            | Self::Other(_) => None,
         }
     }
 
@@ -2283,8 +3989,13 @@ impl Block {
             Self::Thought {
                 thought: thinking, ..
             } => thinking.len(),
+            Self::Compaction { content, .. } => {
+                content.as_deref().map_or(0, str::len)
+            }
             Self::Image { image, .. } => image.len(),
             Self::Document { source, .. } => source.len(),
+            Self::SearchResult { result } => result.len(),
+            Self::ContainerUpload { file_id, .. } => file_id.as_str().len(),
             Self::RedactedThought { .. }
             | Self::ToolUse { .. }
             | Self::ToolResult { .. }
@@ -2295,7 +4006,17 @@ impl Block {
             | Self::CodeExecutionToolResult { .. }
             | Self::BashCodeExecutionToolResult { .. }
             | Self::TextEditorCodeExecutionToolResult { .. }
-            | Self::ToolReference { .. } => 0,
+            | Self::AdvisorToolResult { .. }
+            | Self::BrowserState { .. }
+            | Self::McpToolUse { .. }
+            | Self::McpToolResult { .. }
+            | Self::McpToolListing { .. }
+            | Self::ToolReference { .. }
+            | Self::Fallback { .. }
+            | Self::ToolAddition { .. }
+            | Self::ToolRemoval { .. }
+            // What in it is content isn't known.
+            | Self::Other(_) => 0,
         }
     }
 }
@@ -2331,7 +4052,9 @@ impl crate::markdown::ToMarkdown for Block {
             Block::ToolUse { call } if options.readable_tools => {
                 call.markdown_events_custom(options)
             }
-            Block::ToolUse { .. } | Block::ServerToolUse { .. } => {
+            Block::ToolUse { .. }
+            | Block::ServerToolUse { .. }
+            | Block::McpToolUse { .. } => {
                 if options.tool_use {
                     Box::new(
                         [
@@ -2391,8 +4114,73 @@ impl crate::markdown::ToMarkdown for Block {
                     " (redacted)",
                 ))
             }
-            Block::RedactedThought { .. } | Block::ToolReference { .. } => {
+            // Labelled, as it may be all a message holds.
+            Block::ToolAddition { tool, .. } if options.tools => {
+                let label = crate::markdown::label_events(
+                    "Tool added",
+                    format!(" ({tool})"),
+                );
+                let definition = tool.definition().map(|definition| {
+                    [
+                        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
+                            "json".into(),
+                        ))),
+                        Event::Text(
+                            serde_json::to_string_pretty(definition)
+                                .unwrap()
+                                .into(),
+                        ),
+                        Event::End(TagEnd::CodeBlock),
+                    ]
+                });
+                Box::new(label.chain(definition.into_iter().flatten()))
+            }
+            Block::ToolRemoval { tool, .. } if options.tools => {
+                Box::new(crate::markdown::label_events(
+                    "Tool removed",
+                    format!(" ({tool})"),
+                ))
+            }
+            Block::ToolAddition { .. } | Block::ToolRemoval { .. } => {
                 Box::new(std::iter::empty())
+            }
+            // Nor is a handover: which model answered is metadata. An
+            // `mcp_tool_listing` repeats definitions.
+            Block::RedactedThought { .. }
+            | Block::ToolReference { .. }
+            | Block::McpToolListing { .. }
+            | Block::Fallback { .. } => Box::new(std::iter::empty()),
+            // Never rendered, but a transcript says that it is there.
+            Block::Other(block) if options.unknown => {
+                Box::new(crate::markdown::label_events(
+                    "Unknown block",
+                    format!(" ({})", block.kind()),
+                ))
+            }
+            Block::Other(_) => Box::new(std::iter::empty()),
+            Block::Compaction { .. } if !options.compaction => {
+                Box::new(std::iter::empty())
+            }
+            // Always labelled: a summary is nobody's turn.
+            Block::Compaction { content: None, .. } => Box::new(
+                crate::markdown::label_events("Compaction", " (no summary)"),
+            ),
+            Block::Compaction {
+                content: Some(summary),
+                ..
+            } => {
+                let body: Box<dyn Iterator<Item = Event<'_>>> =
+                    if options.verbatim {
+                        Box::new(crate::markdown::verbatim_events(summary))
+                    } else {
+                        Box::new(pulldown_cmark::Parser::new_ext(
+                            summary,
+                            options.inner,
+                        ))
+                    };
+                Box::new(
+                    crate::markdown::label_events("Compaction", "").chain(body),
+                )
             }
             // Readable: the result's own renderer, as for a call
             Block::ToolResult { result } if options.readable_tools => {
@@ -2404,7 +4192,10 @@ impl crate::markdown::ToMarkdown for Block {
             | Block::ToolSearchToolResult { .. }
             | Block::CodeExecutionToolResult { .. }
             | Block::BashCodeExecutionToolResult { .. }
-            | Block::TextEditorCodeExecutionToolResult { .. } => {
+            | Block::TextEditorCodeExecutionToolResult { .. }
+            | Block::McpToolResult { .. }
+            | Block::AdvisorToolResult { .. }
+            | Block::BrowserState { .. } => {
                 if options.tool_results {
                     Box::new(
                         [
@@ -2425,6 +4216,15 @@ impl crate::markdown::ToMarkdown for Block {
             Block::Document { source, .. } => {
                 Box::new([Event::Text(source.to_string().into())].into_iter())
             }
+            Block::SearchResult { result } => {
+                Box::new([Event::Text(result.to_string().into())].into_iter())
+            }
+            Block::ContainerUpload { file_id, .. } => Box::new(
+                [Event::Text(
+                    format!("[Container upload (file:{file_id})]").into(),
+                )]
+                .into_iter(),
+            ),
         };
 
         it
@@ -2457,10 +4257,17 @@ impl From<crate::CowStr> for Block {
     }
 }
 
+impl From<UnknownBlock> for Block {
+    fn from(block: UnknownBlock) -> Self {
+        Self::Other(block)
+    }
+}
+
 impl From<Image> for Block {
     fn from(image: Image) -> Self {
         Self::Image {
             image,
+            transformations: None,
             cache_control: None,
         }
     }
@@ -2469,6 +4276,24 @@ impl From<Image> for Block {
 impl From<DocumentSource> for Block {
     fn from(source: DocumentSource) -> Self {
         Self::document(source)
+    }
+}
+
+impl From<SearchResult> for Block {
+    fn from(result: SearchResult) -> Self {
+        Self::SearchResult { result }
+    }
+}
+
+impl From<tool::McpToolListing> for Block {
+    fn from(listing: tool::McpToolListing) -> Self {
+        Self::McpToolListing { listing }
+    }
+}
+
+impl From<BrowserState> for Block {
+    fn from(state: BrowserState) -> Self {
+        Self::BrowserState { state }
     }
 }
 
@@ -2508,8 +4333,7 @@ impl From<image::DynamicImage> for Block {
 }
 
 /// Time-to-live for prompt cache entries.
-#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
-#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Hash)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum CacheTtl {
@@ -2532,8 +4356,7 @@ impl std::fmt::Display for CacheTtl {
 }
 
 /// Cache control for prompt caching.
-#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
-#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Hash)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -2636,7 +4459,8 @@ impl std::fmt::Display for PlainTextMediaType {
     }
 }
 
-/// A text chunk for a custom-content [`DocumentSource`].
+/// A text chunk of a [`SearchResult`] or custom-content [`DocumentSource`]:
+/// the smallest unit a [`Citation`] of either covers. Converts from a string.
 #[derive(Clone, Debug, Serialize, Deserialize, Hash)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(tag = "type", rename = "text")]
@@ -2648,12 +4472,264 @@ impl std::fmt::Display for PlainTextMediaType {
         transform = crate::json_schema::Tag("text")
     )
 )]
+#[non_exhaustive]
 pub struct ContentText {
     /// The text content of this chunk.
     pub text: Cow<'static, str>,
+    /// Kept, but in a [`SearchResult`] it does nothing: the API takes any
+    /// number of them there and neither counts nor orders them (probed
+    /// 2026-12-23). Mark the [`SearchResult`] itself. In a
+    /// [`DocumentChunk`] it is the document's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
 }
 
-impl ContentText {}
+impl<T> From<T> for ContentText
+where
+    T: Into<Cow<'static, str>>,
+{
+    fn from(text: T) -> Self {
+        Self {
+            text: text.into(),
+            cache_control: None,
+        }
+    }
+}
+
+/// A chunk of a custom-content [`DocumentSource`]. Converts from a string, a
+/// [`ContentText`] or an [`Image`].
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[serde(rename_all = "snake_case", tag = "type")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum DocumentChunk {
+    /// Text, cited as a whole. Built from a string.
+    #[non_exhaustive]
+    Text {
+        /// The text of this chunk.
+        text: Cow<'static, str>,
+        /// The document's marker, which may stand here instead: see
+        /// [`Block::cache_with`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// An image. The model sees it but cannot cite it; it still counts in
+    /// the block indices of [`Citation::ContentBlockLocation`]. Built from
+    /// an [`Image`].
+    #[non_exhaustive]
+    Image {
+        /// The image.
+        #[serde(rename = "source")]
+        image: Image,
+        /// What the API may do to the image before the model sees it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transformations: Option<ImageTransformations>,
+        /// The document's marker, which may stand here instead: see
+        /// [`Block::cache_with`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+}
+
+impl DocumentChunk {
+    /// Returns the number of bytes in the chunk. See [`Block::len`].
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text { text, .. } => text.len(),
+            Self::Image { image, .. } => image.len(),
+        }
+    }
+
+    /// The marker on this chunk, which is the document's.
+    const fn cache_slot(&self) -> &Option<CacheControl> {
+        match self {
+            Self::Text { cache_control, .. }
+            | Self::Image { cache_control, .. } => cache_control,
+        }
+    }
+
+    /// Take the marker off, returning it.
+    fn uncache(&mut self) -> Option<CacheControl> {
+        match self {
+            Self::Text { cache_control, .. }
+            | Self::Image { cache_control, .. } => cache_control.take(),
+        }
+    }
+}
+
+impl<T> From<T> for DocumentChunk
+where
+    T: Into<ContentText>,
+{
+    fn from(text: T) -> Self {
+        let ContentText {
+            text,
+            cache_control,
+        } = text.into();
+        Self::Text {
+            text,
+            cache_control,
+        }
+    }
+}
+
+impl From<Image> for DocumentChunk {
+    fn from(image: Image) -> Self {
+        Self::Image {
+            image,
+            transformations: None,
+            cache_control: None,
+        }
+    }
+}
+
+/// A [search result] of your own for the model to cite, as it cites web
+/// search results: a [`Block::SearchResult`], in a user message or as the
+/// only kind of block in a [`tool::Result`].
+///
+/// ```rust
+/// use misanthropic::prompt::message::SearchResult;
+///
+/// let result = SearchResult::new(
+///     "kb://article-1234",
+///     "Rate limits",
+///     ["1000 requests per hour.", "10000 on the premium tier."],
+/// )
+/// .with_citations();
+/// ```
+///
+/// [search result]: <https://platform.claude.com/docs/en/build-with-claude/search-results>
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct SearchResult {
+    /// Where the content came from: a URL, or any stable identifier.
+    pub source: Cow<'static, str>,
+    /// A descriptive title.
+    pub title: Cow<'static, str>,
+    /// The content. Each chunk is cited as a whole, so smaller chunks give
+    /// finer [`Citation::SearchResultLocation`]s.
+    pub content: Vec<ContentText>,
+    /// Enable citations, off by default. The API refuses a request whose
+    /// search results don't all agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<CitationsConfig>,
+    /// Use prompt caching. See [`Block::cache`] for more information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
+}
+
+impl SearchResult {
+    /// A search result, without citations.
+    pub fn new<S, T, C>(source: S, title: T, content: C) -> Self
+    where
+        S: Into<Cow<'static, str>>,
+        T: Into<Cow<'static, str>>,
+        C: IntoIterator,
+        C::Item: Into<ContentText>,
+    {
+        Self {
+            source: source.into(),
+            title: title.into(),
+            content: content.into_iter().map(Into::into).collect(),
+            citations: None,
+            cache_control: None,
+        }
+    }
+
+    /// Have the model return [`Citation::SearchResultLocation`]s for what it
+    /// takes from this result.
+    pub fn with_citations(mut self) -> Self {
+        self.citations = Some(CitationsConfig { enabled: true });
+        self
+    }
+
+    /// Returns the number of bytes in the content.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.content.iter().map(|chunk| chunk.text.len()).sum()
+    }
+}
+
+impl std::fmt::Display for SearchResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "[Search result: {} ({})]", self.title, self.source)
+    }
+}
+
+/// Content of a custom-content [`DocumentSource`]: one string, or
+/// [`DocumentChunk`]s that each can be cited. The API cites a string as a
+/// single chunk. Converts from a string, or a `Vec` or array of chunks;
+/// collect any other iterator.
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[serde(untagged)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum DocumentContent {
+    /// The whole content as one string.
+    Text(Cow<'static, str>),
+    /// Chunks of text, citable one by one, and images.
+    Chunks(Vec<DocumentChunk>),
+}
+
+impl From<&'static str> for DocumentContent {
+    fn from(text: &'static str) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+impl From<String> for DocumentContent {
+    fn from(text: String) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+impl<T> From<Vec<T>> for DocumentContent
+where
+    T: Into<DocumentChunk>,
+{
+    fn from(chunks: Vec<T>) -> Self {
+        chunks.into_iter().collect()
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for DocumentContent
+where
+    T: Into<DocumentChunk>,
+{
+    fn from(chunks: [T; N]) -> Self {
+        chunks.into_iter().collect()
+    }
+}
+
+/// [`Chunks`](DocumentContent::Chunks): strings, [`ContentText`]s,
+/// [`Image`]s or [`DocumentChunk`]s.
+impl<T> FromIterator<T> for DocumentContent
+where
+    T: Into<DocumentChunk>,
+{
+    fn from_iter<I>(chunks: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+    {
+        Self::Chunks(chunks.into_iter().map(Into::into).collect())
+    }
+}
+
+impl DocumentContent {
+    /// Returns the number of bytes in the content. See [`Block::len`].
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Chunks(chunks) => chunks.iter().map(DocumentChunk::len).sum(),
+        }
+    }
+}
 
 /// Source of a [`Document`] content block. Analogous to [`Image`] for image
 /// content.
@@ -2687,13 +4763,14 @@ pub enum DocumentSource {
     },
     /// Custom content blocks (the caller controls citation granularity).
     Content {
-        /// The content blocks.
-        content: Vec<ContentText>,
+        /// The content.
+        content: DocumentContent,
     },
-    /// Reference to a file uploaded via the Files API.
+    /// Reference to a PDF or plain text file uploaded with the
+    /// [Files API](crate::files).
     File {
-        /// The file ID.
-        file_id: Cow<'static, str>,
+        /// The uploaded file.
+        file_id: FileId,
     },
 }
 
@@ -2719,13 +4796,16 @@ impl DocumentSource {
         }
     }
 
-    /// Create a custom content document source from text chunks.
-    pub fn from_content(blocks: Vec<ContentText>) -> Self {
-        Self::Content { content: blocks }
+    /// Create a custom content document source from a string, or from chunks:
+    /// strings, [`Image`]s or [`DocumentChunk`]s.
+    pub fn from_content(content: impl Into<DocumentContent>) -> Self {
+        Self::Content {
+            content: content.into(),
+        }
     }
 
-    /// Create a Files API reference document source.
-    pub fn from_file_id(id: impl Into<Cow<'static, str>>) -> Self {
+    /// Create a [Files API](crate::files) reference document source.
+    pub fn from_file_id(id: impl Into<FileId>) -> Self {
         Self::File { file_id: id.into() }
     }
 
@@ -2749,10 +4829,8 @@ impl DocumentSource {
                 data.len()
             }
             Self::Url { url } => url.len(),
-            Self::Content { content } => {
-                content.iter().map(|c| c.text.len()).sum()
-            }
-            Self::File { file_id } => file_id.len(),
+            Self::Content { content } => content.len(),
+            Self::File { file_id } => file_id.as_str().len(),
         }
     }
 }
@@ -2769,8 +4847,15 @@ impl std::fmt::Display for DocumentSource {
             Self::PlainText { .. } => {
                 write!(f, "[Document (text/plain)]")
             }
-            Self::Content { content } => {
-                write!(f, "[Document ({} blocks)]", content.len())
+            Self::Content {
+                content: DocumentContent::Text(_),
+            } => {
+                write!(f, "[Document (text)]")
+            }
+            Self::Content {
+                content: DocumentContent::Chunks(chunks),
+            } => {
+                write!(f, "[Document ({} blocks)]", chunks.len())
             }
             Self::File { file_id } => {
                 write!(f, "[Document (file:{file_id})]")
@@ -2803,6 +4888,12 @@ pub enum Image {
         /// The image URL.
         url: Cow<'static, str>,
     },
+    /// Reference to an image uploaded with the [Files API](crate::files).
+    #[display("[Image (file:{file_id})]")]
+    File {
+        /// The uploaded file.
+        file_id: FileId,
+    },
 }
 
 impl Image {
@@ -2816,6 +4907,11 @@ impl Image {
     /// crate never downloads it.
     pub fn from_url(url: impl Into<Cow<'static, str>>) -> Self {
         Self::Url { url: url.into() }
+    }
+
+    /// From an image uploaded with the [Files API](crate::files).
+    pub fn from_file_id(id: impl Into<FileId>) -> Self {
+        Self::File { file_id: id.into() }
     }
 
     /// Encode from compressed image data (not base64 encoded). This cannot fail
@@ -2861,6 +4957,7 @@ impl Image {
                 Ok(image::load_from_memory(&data)?.to_rgba8())
             }
             Self::Url { .. } => Err(ImageDecodeError::Url),
+            Self::File { .. } => Err(ImageDecodeError::File),
         }
     }
 
@@ -2871,8 +4968,47 @@ impl Image {
         match self {
             Self::Base64 { data, .. } => data.len(),
             Self::Url { url } => url.len(),
+            Self::File { file_id } => file_id.as_str().len(),
         }
     }
+}
+
+/// What the API may do to an [`Image`] before the model sees it, set with
+/// [`Block::image_with`]. An omitted setting keeps its default.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct ImageTransformations {
+    /// What to do with an image over the model's maximum size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversized_image: Option<OversizedImage>,
+}
+
+impl From<OversizedImage> for ImageTransformations {
+    fn from(oversized_image: OversizedImage) -> Self {
+        Self {
+            oversized_image: Some(oversized_image),
+        }
+    }
+}
+
+/// What the API does with an [`Image`] over the model's [maximum size].
+///
+/// [maximum size]: <https://platform.claude.com/docs/en/build-with-claude/vision#evaluate-image-size>
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq, Eq))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum OversizedImage {
+    /// Scale it down to fit, without telling you: the default.
+    Downsize,
+    /// Refuse the request with a `400` that names the largest size that
+    /// fits, so that [coordinates] always refer to the image you sent.
+    ///
+    /// [coordinates]: <https://platform.claude.com/docs/en/build-with-claude/vision-coordinates>
+    Error,
 }
 
 /// Errors that can occur when decoding an [`Image`].
@@ -2889,6 +5025,10 @@ pub enum ImageDecodeError {
     /// The source is a URL, not embedded data — fetch the URL yourself first.
     #[error("cannot decode a URL image source; fetch the URL first")]
     Url,
+    /// The source is an uploaded [file](crate::files), not embedded data.
+    /// An uploaded file cannot be downloaded again.
+    #[error("cannot decode an image source that refers to an uploaded file")]
+    File,
 }
 
 #[cfg(feature = "image")]
@@ -3102,9 +5242,11 @@ pub(crate) mod tests {
     /// the captured fixtures.
     pub(crate) fn every_block() -> Vec<Block> {
         let synthetic = [
+            json!({"type": "connector_text", "connector_text": "Hi."}),
             json!({ "type": "text", "text": "<thinking>hmm</thinking>Hi!" }),
             json!({ "type": "thinking", "thinking": "hmm", "signature": "s" }),
             json!({ "type": "redacted_thinking", "data": "r" }),
+            json!({ "type": "compaction", "content": null }),
             json!({ "type": "image", "source": {
                 "type": "base64", "media_type": "image/png", "data": "AAAA"
             }}),
@@ -3129,10 +5271,30 @@ pub(crate) mod tests {
                 "tool_use_id": "srvtoolu_1",
                 "content": { "type": "bash_code_execution_tool_result_error",
                     "error_code": "unavailable" } }),
+            json!({ "type": "search_result", "source": "kb://1",
+                "title": "Facts", "content": [
+                    { "type": "text", "text": "A chunk." }] }),
+            json!({ "type": "container_upload", "file_id": "file_123" }),
+            json!({ "type": "fallback",
+                "from": { "model": "claude-fable-5" },
+                "to": { "model": "claude-opus-4-8" },
+                "trigger": { "type": "refusal", "category": "cyber" } }),
+            json!({ "type": "tool_addition", "tool": {
+                "type": "tool_definition", "definition": {
+                    "name": "ping", "description": "Ping it.",
+                    "input_schema": { "type": "object" } } } }),
+            json!({ "type": "tool_addition", "tool": {
+                "type": "tool_reference", "name": "ping" } }),
+            json!({ "type": "tool_removal", "tool": {
+                "type": "tool_reference", "name": "ping" } }),
+            json!({ "type": "browser_state", "tabs": [{
+                "tab_id": "tab-1", "title": "A page", "active": true,
+                "url": "https://example.com/" }] }),
         ]
         .into_iter()
         .map(|value| serde_json::from_value(value).unwrap());
         let fixtures = [
+            include_str!("../../test/data/context/compaction.json"),
             include_str!("../../test/data/server_tools/server_tool_use.json"),
             include_str!(
                 "../../test/data/server_tools/web_search_result.json"
@@ -3157,10 +5319,33 @@ pub(crate) mod tests {
             include_str!(
                 "../../test/data/server_tools/text_editor_code_execution_error.json"
             ),
+            include_str!("../../test/data/server_tools/advisor_result.json"),
+            include_str!("../../test/data/server_tools/advisor_error.json"),
+            include_str!("../../test/data/server_tools/computer_tool_use.json"),
+            include_str!("../../test/data/server_tools/mcp_tool_use.json"),
+            include_str!("../../test/data/server_tools/mcp_tool_result.json"),
+            include_str!(
+                "../../test/data/server_tools/mcp_tool_result_error.json"
+            ),
+            include_str!("../../test/data/server_tools/mcp_tool_listing.json"),
         ]
         .into_iter()
         .map(|json| serde_json::from_str(json).unwrap());
         synthetic.chain(fixtures).collect()
+    }
+
+    /// So that a new variant can't miss the tests that go by it.
+    #[test]
+    fn every_block_is_of_every_kind() {
+        use strum::IntoEnumIterator;
+
+        let blocks = every_block();
+        for kind in BlockKind::iter() {
+            assert!(
+                blocks.iter().any(|block| BlockKind::from(block) == kind),
+                "{kind:?}"
+            );
+        }
     }
 
     use serde_json::json;
@@ -3186,9 +5371,92 @@ pub(crate) mod tests {
         }
     }
 
+    /// Where a compaction block may stand, as the API has it (probed on
+    /// `count_tokens`, 2026-12-23).
+    #[test]
+    fn a_compaction_block_relaxes_turn_order() {
+        use crate::Prompt;
+
+        let summary: Block = serde_json::from_str(include_str!(
+            "../../test/data/context/compaction.json"
+        ))
+        .unwrap();
+        let alone = || Message::from((Role::Assistant, summary.clone()));
+        let after_text = || {
+            Message::from((
+                Role::Assistant,
+                vec![Block::text("Hm."), summary.clone()],
+            ))
+        };
+        let user = || Message::from((Role::User, "Hi"));
+        let assistant = || Message::from((Role::Assistant, "Hello."));
+        let system = || Message::from((Role::System, "Be brief."));
+
+        for (turns, legal) in [
+            (vec![alone(), user()], true),
+            // The reply that came while the summary was being written.
+            (vec![alone(), assistant(), user()], true),
+            (vec![alone(), system()], true),
+            (vec![user(), alone(), assistant()], true),
+            (vec![after_text(), user()], true),
+            (vec![user(), after_text(), system()], false),
+            (vec![user(), assistant(), system()], false),
+            (vec![user(), assistant(), assistant()], false),
+            (vec![assistant(), user()], false),
+        ] {
+            let checked = Prompt::default().messages(turns.clone());
+            assert_eq!(checked.is_ok(), legal, "{turns:?}");
+            let pushed = turns
+                .into_iter()
+                .try_fold(Prompt::default(), Prompt::add_message);
+            assert_eq!(pushed.is_ok(), legal);
+        }
+    }
+
+    #[test]
+    fn compaction_summary_is_the_latest() {
+        let block = |content: Option<&'static str>| Block::Compaction {
+            content: content.map(Into::into),
+            encrypted_content: None,
+            signature: None,
+            tool_changes: None,
+            cache_control: None,
+        };
+        let content = |blocks: Vec<Block>| Content::from(blocks);
+        assert_eq!(content(vec!["a".into()]).compaction_summary(), None);
+        assert_eq!(content(vec![block(None)]).compaction_summary(), None);
+        assert_eq!(
+            content(vec![block(Some("a")), block(Some("b")), "c".into()])
+                .compaction_summary(),
+            Some("b")
+        );
+        assert_eq!(block(Some("abc")).len(), 3);
+        assert_eq!(block(None).len(), 0);
+    }
+
+    /// The whole summary is one delta: a second does not append.
+    #[test]
+    fn a_compaction_block_takes_one_delta() {
+        let mut block: Block =
+            serde_json::from_value(json!({ "type": "compaction" })).unwrap();
+        let delta = || Delta::Compaction {
+            content: Some("Lamps.".into()),
+            encrypted_content: Some("x".into()),
+        };
+        block.merge_deltas([delta()]).unwrap();
+        assert!(matches!(
+            &block,
+            Block::Compaction { content: Some(c), encrypted_content: Some(e), .. }
+                if c == "Lamps." && e == "x"
+        ));
+        assert!(block.merge_deltas([delta()]).is_err());
+        assert!(delta().merge(delta()).is_err());
+    }
+
     #[test]
     fn merge_deltas_names_the_mismatched_block() {
-        for mut block in every_block() {
+        // An unknown block keeps any delta.
+        for mut block in every_block().into_iter().filter(|b| !b.is_other()) {
             // A delta no variant accepts from this block: text for all but
             // text itself, which refuses a signature.
             let delta = match block {
@@ -3257,12 +5525,7 @@ pub(crate) mod tests {
             json!({ "type": "thinking", "thinking": "a", "signature": "" }),
         )
         .unwrap();
-        thought
-            .merge_deltas([Delta::Thought {
-                thinking: "b".into(),
-                signature: None,
-            }])
-            .unwrap();
+        thought.merge_deltas([Delta::thought("b")]).unwrap();
         assert!(!thought.is_complete_thought());
         thought
             .merge_deltas([Delta::Signature {
@@ -3281,6 +5544,7 @@ pub(crate) mod tests {
             .merge_deltas([Delta::Thought {
                 thinking: "whole".into(),
                 signature: Some("new".into()),
+                estimated_tokens: None,
             }])
             .unwrap();
         assert!(matches!(
@@ -3334,10 +5598,10 @@ pub(crate) mod tests {
     #[test]
     fn message_accessors_and_conversions() {
         let call = crate::tool::Use::new("python", json!({})).with_id("t");
-        let asked = Message {
-            role: Role::Assistant,
-            content: vec![Block::text("Running."), call.clone().into()].into(),
-        };
+        let asked = Message::new(
+            Role::Assistant,
+            vec![Block::text("Running."), call.clone().into()],
+        );
         assert_eq!(asked.tool_use().unwrap().id, "t");
         assert!(asked.server_tool_use().is_none());
         assert!(asked.tool_result().is_none());
@@ -3346,10 +5610,7 @@ pub(crate) mod tests {
             "../../test/data/server_tools/server_tool_use.json"
         ))
         .unwrap();
-        let searched = Message {
-            role: Role::Assistant,
-            content: server.into(),
-        };
+        let searched = Message::new(Role::Assistant, server);
         assert!(searched.server_tool_use().is_some());
         assert!(searched.tool_use().is_none());
 
@@ -3385,6 +5646,149 @@ pub(crate) mod tests {
         assert_eq!(parts.len(), 2);
     }
 
+    /// Each request captured 2026-12-23, built with the crate's own API: a
+    /// file in a document, an image and a container upload, a search result,
+    /// and custom content with an image in it.
+    #[test]
+    fn captured_requests_are_what_we_build() {
+        fn blocks(request: &str) -> Vec<Block> {
+            let prompt: crate::Prompt = crate::utils::roundtrip(request);
+            prompt.messages[0].content.to_vec()
+        }
+
+        let document =
+            blocks(include_str!("../../test/data/requests/file_document.json"));
+        assert_eq!(
+            document[0],
+            Block::Document {
+                source: DocumentSource::from_file_id(
+                    "file_01MFPKZ7xm9g7JUdzV7HuHQH"
+                ),
+                title: Some("Zorblax facts".into()),
+                context: Some("A synthetic test document.".into()),
+                citations: Some(CitationsConfig { enabled: true }),
+                cache_control: None,
+            }
+        );
+
+        let image =
+            blocks(include_str!("../../test/data/requests/file_image.json"));
+        assert_eq!(
+            image[0],
+            Image::from_file_id("file_012XEGvdi1eRzTm87DsyjVbt").into()
+        );
+
+        let upload = blocks(include_str!(
+            "../../test/data/requests/container_upload.json"
+        ));
+        assert_eq!(
+            upload[0],
+            Block::container_upload("file_01Y598Veox7CdQqPqqnPr8kW")
+        );
+
+        let search =
+            blocks(include_str!("../../test/data/requests/search_result.json"));
+        assert_eq!(
+            search[0],
+            SearchResult::new(
+                "kb://zorblax",
+                "Zorblax facts",
+                [
+                    "The sky on planet Zorblax is purple.",
+                    "The ground on planet Zorblax is orange.",
+                ],
+            )
+            .with_citations()
+            .into()
+        );
+
+        let content = blocks(include_str!(
+            "../../test/data/requests/content_with_image.json"
+        ));
+        let Block::Document {
+            source:
+                DocumentSource::Content {
+                    content: DocumentContent::Chunks(chunks),
+                },
+            ..
+        } = &content[0]
+        else {
+            panic!("expected custom content");
+        };
+        assert!(matches!(
+            chunks[..],
+            [
+                DocumentChunk::Text { .. },
+                DocumentChunk::Image { .. },
+                DocumentChunk::Text { .. },
+            ]
+        ));
+    }
+
+    /// Captured live 2026-12-23: a file uploaded into the code execution
+    /// container, and the file a command made of it, both ways.
+    #[test]
+    fn a_container_upload_yields_an_output_file() {
+        let message: crate::response::Message =
+            crate::utils::roundtrip(include_str!(
+                "../../test/data/files/container_upload.response.json"
+            ));
+        let streamed = crate::stream::tests::assembled_sse(include_str!(
+            "../../test/data/files/container_upload.sse.stream.txt"
+        ));
+        for message in [message, streamed] {
+            let outputs: Vec<&FileId> = message
+                .inner
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    Block::BashCodeExecutionToolResult {
+                        content:
+                            BashCodeExecutionResultContent::Result {
+                                content, ..
+                            },
+                        ..
+                    } => Some(content.iter().map(|output| &output.file_id)),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(outputs.len(), 1, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_we_send_can_be_cached_and_displayed() {
+        for (mut block, display, len) in [
+            (
+                Block::container_upload("file_1"),
+                "[Container upload (file:file_1)]",
+                6,
+            ),
+            (
+                SearchResult::new("kb://1", "Facts", ["ab", "c"]).into(),
+                "[Search result: Facts (kb://1)]",
+                3,
+            ),
+            (
+                Image::from_file_id("file_1").into(),
+                "[Image (file:file_1)]",
+                6,
+            ),
+        ] {
+            assert_eq!(block.len(), len);
+            assert!(block.server_tool_result_id().is_none());
+            assert!(block.cache());
+            assert!(block.is_cached());
+            let wire = serde_json::to_string(&block).unwrap();
+            assert_eq!(serde_json::from_str::<Block>(&wire).unwrap(), block);
+            assert!(block.uncache());
+            // Markdown escapes the brackets.
+            let shown = block.to_string().replace('\\', "");
+            assert_eq!(shown, display);
+        }
+    }
+
     #[test]
     fn document_sources() {
         let dir = tempfile::tempdir().unwrap();
@@ -3392,9 +5796,7 @@ pub(crate) mod tests {
         std::fs::write(&pdf, b"%PDF").unwrap();
         assert!(DocumentSource::from_file(dir.path().join("nope")).is_err());
 
-        let content = DocumentSource::from_content(vec![ContentText {
-            text: "abc".into(),
-        }]);
+        let content = DocumentSource::from_content(["abc"]);
         for (source, display, len) in [
             (
                 DocumentSource::from_file(&pdf).unwrap(),
@@ -3441,7 +5843,97 @@ pub(crate) mod tests {
         assert_eq!(CacheTtl::OneHour.to_string(), "1h");
         assert!(matches!(
             Block::tool_reference("python"),
-            Block::ToolReference { tool_name } if tool_name == "python"
+            Block::ToolReference { tool_name, .. } if tool_name == "python"
+        ));
+    }
+
+    /// A breakpoint on a declining model's call outlives the call.
+    #[test]
+    fn dropping_declined_blocks_keeps_the_breakpoint() {
+        use crate::prompt::{FallbackInfo, FallbackTrigger};
+
+        let fallback = || Block::Fallback {
+            from: FallbackInfo::new(crate::Id::Opus56),
+            to: FallbackInfo::new(crate::Id::Opus5),
+            trigger: FallbackTrigger::Refusal { category: None },
+        };
+        let mut call = Block::from(
+            crate::tool::Use::new("f", serde_json::json!({})).with_id("x"),
+        );
+        call.cache_1h();
+
+        let mut turn = Content(vec!["One.".into(), call.clone(), fallback()]);
+        assert_eq!(turn.drop_declined(), [call.clone()]);
+        assert_eq!(turn[0].cache_control(), Some(&CacheControl::one_hour()));
+        assert!(turn[1].is_fallback());
+
+        // One already there stays as it is.
+        let mut marked = Block::from("One.");
+        marked.cache();
+        let mut turn = Content(vec![marked.clone(), call.clone(), fallback()]);
+        turn.drop_declined();
+        assert_eq!(turn[0], marked);
+
+        // Nothing before it can hold one.
+        let mut turn = Content(vec![call, fallback(), "Two.".into()]);
+        turn.drop_declined();
+        assert!(!turn.has_cache());
+    }
+
+    /// Live (Haiku 4.5, 2026-12-23): the API accepts these requests' forms,
+    /// and each is sent back out as it was read.
+    #[test]
+    fn captured_document_and_image_requests_round_trip() {
+        use crate::{Prompt, utils::roundtrip};
+
+        let prompt: Prompt = roundtrip(include_str!(
+            "../../test/data/documents/requests/content_string.json"
+        ));
+        let Block::Document { source, .. } = &prompt.messages[0].content[0]
+        else {
+            panic!("expected a document");
+        };
+        assert_eq!(source.to_string(), "[Document (text)]");
+        assert_eq!(source.len(), 38);
+
+        let prompt: Prompt = roundtrip(include_str!(
+            "../../test/data/images/requests/oversized_error.json"
+        ));
+        assert!(matches!(
+            &prompt.messages[0].content[0],
+            Block::Image {
+                transformations: Some(ImageTransformations {
+                    oversized_image: Some(OversizedImage::Error),
+                }),
+                ..
+            }
+        ));
+
+        // An empty object is the same as none, and stays one.
+        let _: Block = roundtrip(
+            r#"{"type":"image","source":{"type":"url","url":"u"},
+                "transformations":{}}"#,
+        );
+    }
+
+    /// Live (Haiku 4.5, 2026-12-23): string content is cited as one block.
+    #[test]
+    fn captured_string_content_is_one_citable_block() {
+        let reply: crate::response::Message =
+            crate::utils::roundtrip(include_str!(
+                "../../test/data/documents/content_string.response.json"
+            ));
+        assert!(matches!(
+            &reply.inner.content[0],
+            Block::Text { citations: Some(citations), .. }
+                if matches!(
+                    citations[..],
+                    [Citation::ContentBlockLocation {
+                        start_block_index: 0,
+                        end_block_index: 1,
+                        ..
+                    }]
+                )
         ));
     }
 
@@ -3499,6 +5991,98 @@ pub(crate) mod tests {
     // `test/data/server_tools/` through `utils::roundtrip`, which asserts an
     // exact serialize-back. See `test/data/README.md` for the capture
     // discipline and per-fixture provenance.
+
+    /// The API takes one marker per `mcp_tool_result`, on it or on one of its
+    /// blocks, and none on a listing (live, 2026-12-23).
+    #[test]
+    fn mcp_blocks_cache_like_the_api() {
+        let block = |json| serde_json::from_str::<Block>(json).unwrap();
+        let mut result = block(include_str!(
+            "../../test/data/server_tools/mcp_tool_result.json"
+        ));
+        let Block::McpToolResult {
+            content: McpToolResultContent::Blocks(content),
+            ..
+        } = &mut result
+        else {
+            panic!("expected McpToolResult: {result:?}");
+        };
+        content.cache();
+        assert!(result.is_cached());
+        assert!(result.cache());
+        assert_eq!(result.content_cache_controls().len(), 0);
+        assert!(result.uncache());
+        assert!(!result.is_cached());
+
+        assert!(
+            block(include_str!(
+                "../../test/data/server_tools/mcp_tool_use.json"
+            ))
+            .cache()
+        );
+        assert!(
+            !block(include_str!(
+                "../../test/data/server_tools/mcp_tool_listing.json"
+            ))
+            .cache()
+        );
+    }
+
+    /// A string, no content at all (both of which the API takes back) and a
+    /// shape we don't know.
+    #[test]
+    fn mcp_tool_result_content_forms() {
+        let parse = |rest: &str| {
+            let json = format!(
+                r#"{{"type":"mcp_tool_result","tool_use_id":"m"{rest}}}"#
+            );
+            match serde_json::from_str(&json).unwrap() {
+                Block::McpToolResult { content, .. } => content,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(parse(""), McpToolResultContent::default());
+        assert_eq!(parse(r#","content":"hi""#), "hi".into());
+        for (unknown, is_blocks) in [
+            // A block of its own, as in any other content.
+            (r#"[{"type":"hologram"}]"#, true),
+            (r#"{"type":"hologram"}"#, false),
+        ] {
+            let content = parse(&format!(r#","content":{unknown}"#));
+            assert_eq!(
+                matches!(content, McpToolResultContent::Blocks(_)),
+                is_blocks
+            );
+            assert_eq!(serde_json::to_string(&content).unwrap(), unknown);
+        }
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn mcp_blocks_render_like_server_tools() {
+        use crate::markdown::{Options, ToMarkdown};
+
+        let content: Content = [
+            include_str!("../../test/data/server_tools/mcp_tool_listing.json"),
+            include_str!("../../test/data/server_tools/mcp_tool_use.json"),
+            include_str!("../../test/data/server_tools/mcp_tool_result.json"),
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_str::<Block>(json).unwrap())
+        .collect();
+        assert_eq!(content.to_string(), "", "hidden by default");
+        let shown = content
+            .markdown_custom(Options {
+                tool_use: true,
+                tool_results: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .to_string();
+        assert!(shown.contains("mcp_tool_use"), "{shown}");
+        assert!(shown.contains("Available pages"), "{shown}");
+        assert!(!shown.contains("mcp_tool_listing"), "{shown}");
+    }
 
     #[test]
     fn server_tool_use_block_roundtrip() {
@@ -3564,6 +6148,7 @@ pub(crate) mod tests {
             tool_use_id,
             content,
             caller,
+            ..
         } = &block
         else {
             panic!("expected WebSearchToolResult");
@@ -3606,6 +6191,7 @@ pub(crate) mod tests {
             tool_use_id,
             content,
             caller,
+            ..
         } = &block
         else {
             panic!("expected WebFetchToolResult");
@@ -3620,7 +6206,7 @@ pub(crate) mod tests {
             panic!("expected a successful fetch");
         };
         assert_eq!(url, "https://www.rust-lang.org");
-        assert_eq!(retrieved_at, "2026-06-04T15:49:37.688665");
+        assert_eq!(retrieved_at.as_deref(), Some("2026-06-04T15:49:37.688665"));
         assert_eq!(content.title.as_deref(), Some("Rust Programming Language"));
         assert!(matches!(content.source, DocumentSource::PlainText { .. }));
         // A plain fetch (no citations requested) omits the citations config.
@@ -3701,8 +6287,10 @@ pub(crate) mod tests {
         };
         assert!(matches!(
             content,
-            ToolSearchToolResultContent::Error { error_code }
-                if error_code == "invalid_pattern"
+            ToolSearchToolResultContent::Error {
+                error_code,
+                error_message: Some(_),
+            } if error_code == "invalid_tool_input"
         ));
     }
 
@@ -3724,9 +6312,92 @@ pub(crate) mod tests {
             panic!("expected CodeExecutionToolResult");
         };
         assert_eq!(tool_use_id, "srvtoolu_01EnSeFfRxcsNTUgLjYHD5XG");
-        assert_eq!(content.return_code, 0);
-        assert!(content.abort_reason.is_none());
-        assert!(content.stdout.contains("Highest: West"));
+        let CodeExecutionResultContent::Result {
+            stdout,
+            return_code,
+            abort_reason,
+            ..
+        } = content
+        else {
+            panic!("expected plain output");
+        };
+        assert_eq!(*return_code, 0);
+        assert!(abort_reason.is_none());
+        assert!(stdout.contains("Highest: West"));
+    }
+
+    #[test]
+    fn encrypted_code_execution_result_roundtrip() {
+        // Dynamic filtering: code that called `web_search` has its stdout
+        // encrypted, but not its stderr (here a traceback). Unlike the plain
+        // result it carries no `abort_reason`. Live, Haiku 5.5.
+        let block: Block = crate::utils::roundtrip(include_str!(
+            "../../test/data/server_tools/encrypted_code_execution_result.json"
+        ));
+        let Block::CodeExecutionToolResult { content, .. } = &block else {
+            panic!("expected CodeExecutionToolResult");
+        };
+        let CodeExecutionResultContent::Encrypted {
+            stderr,
+            return_code: 1,
+            ..
+        } = content
+        else {
+            panic!("expected encrypted output");
+        };
+        assert!(stderr.contains("Traceback"));
+    }
+
+    #[test]
+    fn code_execution_file_output_roundtrip() {
+        // Python that wrote a file to `$OUTPUT_DIR`. Live, Haiku 5.5.
+        let block: Block = crate::utils::roundtrip(include_str!(
+            "../../test/data/server_tools/code_execution_file_output.json"
+        ));
+        let Block::CodeExecutionToolResult {
+            content: CodeExecutionResultContent::Result { content: files, .. },
+            ..
+        } = &block
+        else {
+            panic!("expected a completed run");
+        };
+        assert_eq!(
+            files,
+            &[CodeExecutionOutput::new("file_01ANinXFb1ggpiNyCaReTNxD")]
+        );
+    }
+
+    #[test]
+    fn code_execution_error_roundtrip() {
+        // Documented, not captured: the failure is hard to provoke.
+        let content: CodeExecutionResultContent = crate::utils::roundtrip(
+            r#"{"type":"code_execution_tool_result_error","error_code":"unavailable"}"#,
+        );
+        assert!(matches!(
+            content,
+            CodeExecutionResultContent::Error { error_code, .. }
+                if error_code == "unavailable"
+        ));
+    }
+
+    /// A result shape from the future is kept verbatim, so one new `type`
+    /// can't fail a whole live response.
+    #[test]
+    fn unknown_server_tool_result_content_round_trips() {
+        for ty in [
+            "web_search_tool_result",
+            "web_fetch_tool_result",
+            "tool_search_tool_result",
+            "code_execution_tool_result",
+            "bash_code_execution_tool_result",
+            "text_editor_code_execution_tool_result",
+            "advisor_tool_result",
+        ] {
+            let block: Block = crate::utils::roundtrip(&format!(
+                r#"{{"type":"{ty}","tool_use_id":"srvtoolu_1","content":{{"type":"from_the_future","n":1}}}}"#
+            ));
+            assert!(!block.is_modeled(), "{block:?}");
+        }
     }
 
     #[test]
@@ -3768,7 +6439,7 @@ pub(crate) mod tests {
             panic!("expected a ran command");
         };
         assert_eq!(files.len(), 1);
-        assert!(files[0].file_id.starts_with("file_"));
+        assert!(files[0].file_id.as_str().starts_with("file_"));
     }
 
     #[test]
@@ -3808,7 +6479,29 @@ pub(crate) mod tests {
             panic!("expected a view result");
         };
         assert_eq!(file_type, "text");
-        assert_eq!(*total_lines, 3);
+        assert_eq!(*total_lines, Some(3));
+    }
+
+    #[test]
+    fn text_editor_code_execution_view_image_roundtrip() {
+        // An image has no lines: the counts are explicit `null`s. Live, Haiku
+        // 4.5.
+        let block: Block = crate::utils::roundtrip(include_str!(
+            "../../test/data/server_tools/text_editor_code_execution_view_image_result.json"
+        ));
+        assert!(matches!(
+            block,
+            Block::TextEditorCodeExecutionToolResult {
+                content: TextEditorCodeExecutionResultContent::View {
+                    file_type,
+                    num_lines: None,
+                    start_line: None,
+                    total_lines: None,
+                    ..
+                },
+                ..
+            } if file_type == "image"
+        ));
     }
 
     #[test]
@@ -3828,8 +6521,8 @@ pub(crate) mod tests {
         else {
             panic!("expected a str_replace result");
         };
-        assert_eq!(*old_start, 1);
-        assert!(lines.iter().any(|l| l.contains("debug")));
+        assert_eq!(*old_start, Some(1));
+        assert!(lines.iter().flatten().any(|l| l.contains("debug")));
     }
 
     #[test]
@@ -3860,7 +6553,7 @@ pub(crate) mod tests {
         let block: Block = crate::utils::roundtrip(include_str!(
             "../../test/data/server_tools/tool_reference.json"
         ));
-        let Block::ToolReference { tool_name } = &block else {
+        let Block::ToolReference { tool_name, .. } = &block else {
             panic!("expected ToolReference");
         };
         assert_eq!(tool_name, "get_weather");
@@ -3889,7 +6582,7 @@ pub(crate) mod tests {
             .content
             .iter()
             .map(|b| match b {
-                Block::ToolReference { tool_name } => tool_name.as_ref(),
+                Block::ToolReference { tool_name, .. } => tool_name.as_ref(),
                 _ => panic!("expected ToolReference"),
             })
             .collect();
@@ -3951,10 +6644,7 @@ pub(crate) mod tests {
     fn test_message_is_empty() {
         let message: Message = (Role::User, "Hello, world!").into();
         assert!(!message.is_empty());
-        let message: Message = Message {
-            role: Role::User,
-            content: Content(vec![]),
-        };
+        let message: Message = Message::new(Role::User, Content(vec![]));
         assert!(message.is_empty());
     }
 
@@ -4069,10 +6759,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_message_len() {
-        let mut message = Message {
-            role: Role::User,
-            content: Content::text("Hello, world!"),
-        };
+        let mut message =
+            Message::new(Role::User, Content::text("Hello, world!"));
 
         assert_eq!(message.len(), 1); // one text block
 
@@ -4084,10 +6772,10 @@ pub(crate) mod tests {
     #[test]
     fn test_from_response_message() {
         let response = response::Message {
-            inner: Message {
-                role: Role::Assistant,
-                content: Content::text("Hello, world!"),
-            }
+            inner: Message::new(
+                Role::Assistant,
+                Content::text("Hello, world!"),
+            )
             .try_into()
             .unwrap(),
             id: "msg_123".into(),
@@ -4098,6 +6786,12 @@ pub(crate) mod tests {
             stop_details: None,
             usage: Default::default(),
             container: None,
+            diagnostics: None,
+            incomplete_content: None,
+            context_management: None,
+            input_transformations: None,
+            meta: Default::default(),
+            unknown_deltas: vec![],
         };
 
         let message: Message = response.into();
@@ -4182,10 +6876,7 @@ pub(crate) mod tests {
         use crate::markdown::ToMarkdown;
 
         // test user heading, single block
-        let message = Message {
-            role: Role::User,
-            content: Content::text("Hello, world!"),
-        };
+        let message = Message::new(Role::User, Content::text("Hello, world!"));
 
         let opts = crate::markdown::Options::default()
             .with_tool_use()
@@ -4197,13 +6888,10 @@ pub(crate) mod tests {
         );
 
         // test assistant heading, multiple blocks
-        let message = Message {
-            role: Role::Assistant,
-            content: Content(vec![
-                "Hello, world!".into(),
-                "How are you?".into(),
-            ]),
-        };
+        let message = Message::new(
+            Role::Assistant,
+            Content(vec!["Hello, world!".into(), "How are you?".into()]),
+        );
 
         assert_eq!(
             message.markdown_custom(opts).unwrap().to_string(),
@@ -4328,6 +7016,8 @@ pub(crate) mod tests {
     fn test_image_url_cannot_decode() {
         let image = Image::from_url("https://example.com/cat.png");
         assert!(matches!(image.decode(), Err(ImageDecodeError::Url)));
+        let image = Image::from_file_id("file_1");
+        assert!(matches!(image.decode(), Err(ImageDecodeError::File)));
     }
 
     #[test]

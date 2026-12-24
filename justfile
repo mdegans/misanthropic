@@ -15,23 +15,34 @@ fmt-check:
 
 # Offline gate run by the pre-commit hook: fmt, clippy, doc, all-features +
 # no-default tests, and the chat backend as it ships.
-test: && test-no-default test-chat-backend
+test: && test-default test-no-default test-chat-backend
     cargo fmt --all -- --check
     cargo clippy --all-features --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc -p misanthropic --all-features --no-deps --examples
     cargo test --all-features
+
+# The crate with its default features, as most callers build it.
+# `--all-features` hides what these find: `partial-eq` and `log` are off by
+# default, and an import or an example can need one unnoticed. The lib-only
+# clippy is the build without the self dev-dependency's `log` and `chat`.
+test-default:
+    cargo clippy -p misanthropic -- -D warnings
+    cargo clippy -p misanthropic --all-targets -- -D warnings
+    cargo check -p misanthropic --examples
 
 # The crate with its default features off (`--all-features` would override
 # `--no-default-features`, so they're never combined). The lib-only clippy is
 # the featureless build; test builds also get the self dev-dependency's `log`
 # and `chat`. Examples needing more are skipped by their required-features.
 # `json-schema` again without defaults: the one build where its impls meet
-# `CowStr` as a plain `Cow` (no `langsan`) and no `batch` types.
+# `CowStr` as a plain `Cow` (no `langsan`) and no `batch` types. And `batch`
+# again without `log`, which every test build turns on: clippy only.
 test-no-default:
     cargo clippy -p misanthropic --no-default-features
     cargo test -p misanthropic --no-default-features
     cargo clippy -p misanthropic --no-default-features --features json-schema
     cargo test -p misanthropic --no-default-features --features json-schema
+    cargo clippy -p misanthropic --no-default-features --features batch
 
 # The chat backend alone, as it ships: without misanthropic's `langsan`, which
 # `--all-features` (and any build beside the workspace) turns on and which

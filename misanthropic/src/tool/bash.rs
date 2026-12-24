@@ -75,11 +75,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 ///
 /// [`model::Model`]: crate::model::Model
 /// [`Caller`]: crate::tool::Caller
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(
+    Clone, Debug, Deserialize, Serialize, JsonSchema, derive_more::From,
+)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(untagged)]
 pub enum Command {
     /// A command with typed support.
+    #[from]
     Known(Known),
     /// An unrecognized command, kept verbatim so it round-trips.
     Unknown {
@@ -847,7 +850,7 @@ mod tests {
                     .with_id("u1"),
             )
             .await;
-        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.is_error(), "{}", result.content);
         assert!(result.content.to_string().contains("echo hi"));
 
         // `restart` routes to the sandbox layer.
@@ -857,7 +860,7 @@ mod tests {
                     .with_id("u2"),
             )
             .await;
-        assert!(!restarted.is_error);
+        assert!(!restarted.is_error());
         assert_eq!(tool.sandbox().restarts, 1);
 
         // `poll` routes to the sandbox and renders its output.
@@ -867,7 +870,7 @@ mod tests {
                     .with_id("u3"),
             )
             .await;
-        assert!(!polled.is_error, "{}", polled.content);
+        assert!(!polled.is_error(), "{}", polled.content);
         assert!(polled.content.to_string().contains("job 7"));
 
         // `kill` routes to the sandbox layer.
@@ -877,7 +880,7 @@ mod tests {
                     .with_id("u4"),
             )
             .await;
-        assert!(!killed.is_error);
+        assert!(!killed.is_error());
         assert!(
             killed
                 .content

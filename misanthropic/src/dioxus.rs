@@ -33,6 +33,9 @@ pub struct Options {
     pub image: opts::Image,
     /// Speech (visible text) options.
     pub speech: opts::Speech,
+    /// Options for a block this crate doesn't know ([`Block::Other`]).
+    #[serde(default)]
+    pub unknown: opts::Unknown,
 }
 
 impl Default for Options {
@@ -51,6 +54,7 @@ impl Default for Options {
             speech: opts::Speech::Show {
                 class: Cow::Borrowed("speech show"),
             },
+            unknown: opts::Unknown::Hidden,
         }
     }
 }
@@ -205,6 +209,19 @@ pub mod opts {
         },
     }
 
+    /// Unknown block options.
+    #[derive(Clone, Default, Serialize, Deserialize)]
+    pub enum Unknown {
+        /// Hide unknown blocks.
+        #[default]
+        Hidden,
+        /// The block's `type`, but not its content.
+        Placeholder {
+            /// Classes to add.
+            class: Cow<'static, str>,
+        },
+    }
+
     /// Speech options.
     #[derive(Clone, Serialize, Deserialize)]
     pub enum Speech {
@@ -347,10 +364,20 @@ impl IntoElement for &Block {
                     })
                 }
             },
+            // Never shown: a summary can repeat what the system prompt says to
+            // keep from the user.
+            Block::Compaction { .. } => rsx!(),
             Block::Image {
-                image,
-                cache_control,
-            } => match &opts.image {
+                image: image @ message::Image::File { .. },
+                ..
+            } if matches!(opts.image, opts::Image::Show { .. }) => {
+                // A Files API reference: there is no data or URL to show.
+                rsx!(div {
+                    class: "image",
+                    {image.to_string()}
+                })
+            }
+            Block::Image { image, .. } => match &opts.image {
                 opts::Image::Hidden => rsx!(),
                 opts::Image::Placeholder { class } => {
                     rsx!(div {
@@ -369,37 +396,39 @@ impl IntoElement for &Block {
                                     )
                                 }
                                 message::Image::Url { url } => url.to_string(),
+                                // Shown as text, above.
+                                message::Image::File { .. } => String::new(),
                             }
                         }
                     })
                 }
             },
-            Block::ToolUse { call } | Block::ServerToolUse { call } => {
-                match &opts.tool_use {
-                    opts::ToolUse::Hidden => rsx!(),
-                    opts::ToolUse::Placeholder { show_name, class } => {
-                        rsx!(div {
-                            class: class.as_ref(),
-                            {show_name.map(
-                                |level| level.element(call.name.clone())
-                            )}
-                        })
-                    }
-                    opts::ToolUse::Show { show_name, class } => {
-                        rsx!(code {
-                            lang: "json",
-                            class: class.as_ref(),
-                            {serde_json::to_string_pretty(call).unwrap()}
-                        })
-                    }
+            Block::ToolUse { call }
+            | Block::ServerToolUse { call }
+            | Block::McpToolUse { call, .. } => match &opts.tool_use {
+                opts::ToolUse::Hidden => rsx!(),
+                opts::ToolUse::Placeholder { show_name, class } => {
+                    rsx!(div {
+                        class: class.as_ref(),
+                        {show_name.map(
+                            |level| level.element(call.name.clone())
+                        )}
+                    })
                 }
-            }
+                opts::ToolUse::Show { show_name, class } => {
+                    rsx!(code {
+                        lang: "json",
+                        class: class.as_ref(),
+                        {serde_json::to_string_pretty(call).unwrap()}
+                    })
+                }
+            },
             Block::ToolResult { result } => match &opts.tool_result {
                 opts::ToolResult::Hidden => rsx!(),
                 opts::ToolResult::Placeholder { error, ok } => {
                     rsx!(div {
-                        title: if result.is_error { "Error" } else { "Ok" },
-                        class: if result.is_error {
+                        title: tool_result_title(result),
+                        class: if result.is_error() {
                             error.as_ref()
                         } else {
                             ok.as_ref()
@@ -408,9 +437,9 @@ impl IntoElement for &Block {
                 }
                 opts::ToolResult::Show { error, ok } => {
                     rsx!(code {
-                        title: if result.is_error { "Error" } else { "Ok" },
+                        title: tool_result_title(result),
                         lang: "json",
-                        class: if result.is_error {
+                        class: if result.is_error() {
                             error.as_ref()
                         } else {
                             ok.as_ref()
@@ -419,10 +448,49 @@ impl IntoElement for &Block {
                     })
                 }
             },
+            Block::McpToolResult {
+                content, is_error, ..
+            } => match &opts.tool_result {
+                opts::ToolResult::Hidden => rsx!(),
+                opts::ToolResult::Placeholder { error, ok } => {
+                    rsx!(div {
+                        title: if *is_error { "Error" } else { "Ok" },
+                        class: if *is_error {
+                            error.as_ref()
+                        } else {
+                            ok.as_ref()
+                        },
+                    })
+                }
+                opts::ToolResult::Show { error, ok } => {
+                    rsx!(code {
+                        title: if *is_error { "Error" } else { "Ok" },
+                        lang: "json",
+                        class: if *is_error {
+                            error.as_ref()
+                        } else {
+                            ok.as_ref()
+                        },
+                        {serde_json::to_string_pretty(content).unwrap()}
+                    })
+                }
+            },
             Block::Document { source, .. } => {
                 rsx!(div {
                     class: "document",
                     {source.to_string()}
+                })
+            }
+            Block::SearchResult { result } => {
+                rsx!(div {
+                    class: "search-result",
+                    {result.to_string()}
+                })
+            }
+            Block::ContainerUpload { file_id, .. } => {
+                rsx!(div {
+                    class: "container-upload",
+                    {format!("[Container upload (file:{file_id})]")}
                 })
             }
             Block::WebSearchToolResult { content, .. } => {
@@ -519,9 +587,21 @@ impl IntoElement for &Block {
                 }
             }
             Block::CodeExecutionToolResult { content, .. } => {
-                // Failure is in-band: a non-zero exit code or an abort reason.
-                let is_error =
-                    content.return_code != 0 || content.abort_reason.is_some();
+                // Failure is in-band (a non-zero exit code or an abort reason)
+                // or a tool-level error.
+                let is_error = match content {
+                    message::CodeExecutionResultContent::Result {
+                        return_code,
+                        abort_reason,
+                        ..
+                    } => *return_code != 0 || abort_reason.is_some(),
+                    message::CodeExecutionResultContent::Encrypted {
+                        return_code,
+                        ..
+                    } => *return_code != 0,
+                    message::CodeExecutionResultContent::Error { .. } => true,
+                    message::CodeExecutionResultContent::Other(_) => false,
+                };
                 match &opts.tool_result {
                     opts::ToolResult::Hidden => rsx!(),
                     opts::ToolResult::Placeholder { error, ok } => {
@@ -558,6 +638,7 @@ impl IntoElement for &Block {
                     message::BashCodeExecutionResultContent::Error {
                         ..
                     } => true,
+                    message::BashCodeExecutionResultContent::Other(_) => false,
                 };
                 match &opts.tool_result {
                     opts::ToolResult::Hidden => rsx!(),
@@ -616,8 +697,56 @@ impl IntoElement for &Block {
                     }
                 }
             }
-            // A `tool_reference` is tool-search plumbing, not user content.
-            Block::ToolReference { .. } => rsx!(),
+            Block::AdvisorToolResult { content, .. } => {
+                let is_error = matches!(
+                    content,
+                    message::AdvisorToolResultContent::Error { .. }
+                );
+                match &opts.tool_result {
+                    opts::ToolResult::Hidden => rsx!(),
+                    opts::ToolResult::Placeholder { error, ok } => {
+                        rsx!(div {
+                            title: if is_error { "Error" } else { "Ok" },
+                            class: if is_error {
+                                error.as_ref()
+                            } else {
+                                ok.as_ref()
+                            },
+                        })
+                    }
+                    opts::ToolResult::Show { error, ok } => {
+                        rsx!(code {
+                            title: if is_error { "Error" } else { "Ok" },
+                            lang: "json",
+                            class: if is_error {
+                                error.as_ref()
+                            } else {
+                                ok.as_ref()
+                            },
+                            {serde_json::to_string_pretty(content).unwrap()}
+                        })
+                    }
+                }
+            }
+            // A `tool_reference` is tool-search plumbing, not user content,
+            // and a `browser_state` only appears inside a tool result. Nor is a
+            // change of tools, which is between app and model.
+            Block::ToolReference { .. }
+            | Block::Fallback { .. }
+            | Block::McpToolListing { .. }
+            | Block::BrowserState { .. }
+            | Block::ToolAddition { .. }
+            | Block::ToolRemoval { .. } => rsx!(),
+            // What it says is never shown, only that it is there.
+            Block::Other(block) => match &opts.unknown {
+                opts::Unknown::Hidden => rsx!(),
+                opts::Unknown::Placeholder { class } => {
+                    rsx!(div {
+                        class: class.as_ref(),
+                        {format!("[Unknown block ({})]", block.kind())}
+                    })
+                }
+            },
         }
     }
 }
@@ -719,6 +848,17 @@ impl IntoElement for &prompt::Prompt {
     }
 }
 
+/// The `title` a tool result's element carries.
+fn tool_result_title(result: &crate::tool::Result) -> &'static str {
+    if result.is_error() {
+        "Error"
+    } else if result.is_running() {
+        "Running"
+    } else {
+        "Ok"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -737,28 +877,15 @@ mod tests {
         prompt::Prompt {
             system: Some("Be brief.".into()),
             messages: vec![
-                Message {
-                    role: Role::User,
-                    content: "What's 1?".into(),
-                },
-                Message {
-                    role: Role::Assistant,
-                    content: blocks.clone().into(),
-                },
-                Message {
-                    role: Role::User,
-                    content: blocks.into(),
-                },
-                Message {
-                    role: Role::User,
-                    content: block(json!({ "type": "tool_result",
-                        "tool_use_id": "toolu_1", "content": "1" }))
-                    .into(),
-                },
-                Message {
-                    role: Role::System,
-                    content: "Wrap up.".into(),
-                },
+                Message::new(Role::User, "What's 1?"),
+                Message::new(Role::Assistant, blocks.clone()),
+                Message::new(Role::User, blocks),
+                Message::new(
+                    Role::User,
+                    block(json!({ "type": "tool_result",
+                        "tool_use_id": "toolu_1", "content": "1" })),
+                ),
+                Message::new(Role::System, "Wrap up."),
             ],
             ..Default::default()
         }
@@ -784,6 +911,7 @@ mod tests {
         assert!(html.contains("data:image/png;base64,AAAA"));
         assert!(html.contains("https://example.com/a.png"));
         assert!(html.contains("[Document (text/plain)]"));
+        assert!(!html.contains("recipe app"), "summary is hidden: {html}");
     }
 
     #[test]
@@ -808,6 +936,9 @@ mod tests {
             },
             speech: opts::Speech::Show {
                 class: class("speech"),
+            },
+            unknown: opts::Unknown::Placeholder {
+                class: class("unknown"),
             },
         };
         let html = render(&opts);
@@ -846,6 +977,9 @@ mod tests {
             speech: opts::Speech::Placeholder {
                 class: class("speech-ph"),
             },
+            unknown: opts::Unknown::Placeholder {
+                class: class("unknown"),
+            },
         };
         let html = render(&opts);
 
@@ -878,6 +1012,7 @@ mod tests {
             tool_result: opts::ToolResult::Hidden,
             image: opts::Image::Hidden,
             speech: opts::Speech::Hidden,
+            unknown: opts::Unknown::Hidden,
         };
         let html = render(&opts);
 

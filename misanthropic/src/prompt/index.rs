@@ -276,6 +276,8 @@ mod test {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })
             .system(Content(vec!["sys0".into(), "sys1".into()]))
@@ -343,6 +345,8 @@ mod test {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            eager_input_streaming: None,
+            input_examples: None,
             allowed_callers: None,
         };
         let mut prompt = Prompt::default()
