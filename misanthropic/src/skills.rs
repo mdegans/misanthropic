@@ -51,7 +51,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "client")]
 use crate::{
     Client,
-    client::{Result, accepted, file_name, ok_body, parse_json, under},
+    client::{
+        Body, Repeat, Result, accepted, file_name, ok_body, parse_json, under,
+    },
     page,
 };
 use crate::{
@@ -699,7 +701,11 @@ impl Client {
         let upload = upload.into();
 
         #[cfg(feature = "log")]
-        log::debug!("POST({}):{:?}", self.skills_url, upload);
+        log::debug!(
+            "POST({}):{:?}",
+            crate::client::without_login(&self.skills_url),
+            upload
+        );
 
         let form = upload.files.into_form()?;
         let form = match upload.display_name {
@@ -823,7 +829,7 @@ impl Client {
         let url = under(&self.skills_url, [skill.into().as_str(), "versions"])?;
 
         #[cfg(feature = "log")]
-        log::debug!("POST({url}):{files:?}");
+        log::debug!("POST({}):{files:?}", crate::client::without_login(&url));
 
         let form = files.into_form()?;
         parse_json(&self.post_form(url, form).await?, "skills::SkillVersion")
@@ -938,14 +944,15 @@ impl Client {
         &self,
         url: reqwest::Url,
         form: reqwest::multipart::Form,
-    ) -> Result<String> {
-        let request = self.request_raw(reqwest::Method::POST, url);
-        ok_body(request.multipart(form).send().await?).await
-    }
-
-    async fn delete(&self, url: reqwest::Url) -> Result<String> {
-        let request = self.request_raw(reqwest::Method::DELETE, url);
-        ok_body(request.send().await?).await
+    ) -> Result<Body> {
+        let method = reqwest::Method::POST;
+        ok_body(
+            self.send(Repeat::Never, method, url, |request| {
+                request.multipart(form)
+            })
+            .await?,
+        )
+        .await
     }
 }
 

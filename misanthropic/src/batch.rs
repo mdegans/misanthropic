@@ -1058,7 +1058,11 @@ impl<P> Ready<P> {
                 let known = pending.prompts.contains_key(id);
                 #[cfg(feature = "log")]
                 if !known {
-                    log::warn!("Received a result for unknown ID `{id}`.");
+                    // Not the id, which could quote the credential.
+                    log::warn!(
+                        "Received a result for an unknown id: see \
+                         `Ready::iter_unknown`."
+                    );
                 }
                 known
             })

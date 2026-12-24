@@ -6,7 +6,9 @@ pub(crate) fn cold_path() {}
 pub(crate) const REDACTED: &str = "[REDACTED]";
 
 /// `json` for a log, or to show, without its secrets. The one place that
-/// knows them: every line that logs a request or a response goes through it.
+/// knows them: every line that logs a request or a response goes through it. A
+/// response's does by way of [`Sent::logged`](crate::key::Sent::logged), which
+/// also knows the credential that was sent, by any name.
 ///
 /// - The value of a key that names a token or a credential: a
 ///   [`FallbackCredit`], a [`ResumptionToken`], an [`McpServer`]'s

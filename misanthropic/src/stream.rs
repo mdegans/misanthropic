@@ -4,6 +4,7 @@ use crate::tool;
 #[allow(unused_imports)] // `Content`, `request` Used in docs.
 use crate::{
     client::AnthropicError,
+    key::Sent,
     prompt::{
         self,
         message::{Block, Content},
@@ -1077,6 +1078,20 @@ impl Recorder {
 
 static_assertions::assert_impl_all!(Stream: futures::Stream, Send);
 
+/// `event`, for an error, without any text that quotes the credential.
+fn unquoted(
+    event: eventsource_stream::Event,
+    sent: &Sent,
+) -> eventsource_stream::Event {
+    let shown = |text: String| sent.shown(&text).to_owned();
+    eventsource_stream::Event {
+        event: shown(event.event),
+        data: shown(event.data),
+        id: shown(event.id),
+        retry: event.retry,
+    }
+}
+
 impl Stream {
     /// Create a new stream from an [`eventsource_stream::EventStream`] or
     /// similar stream of [`eventsource_stream::Event`]s.
@@ -1094,14 +1109,30 @@ impl Stream {
             > + Send
             + 'static,
     {
+        Self::answering(Sent::default(), stream)
+    }
+
+    /// [`Self::new`], for the answer to what was `sent`: no error has a text
+    /// that quotes the credential.
+    #[allow(clippy::result_large_err)] // As above.
+    pub(crate) fn answering<S>(sent: Sent, stream: S) -> Self
+    where
+        S: futures::Stream<
+                Item = Result<
+                    eventsource_stream::Event,
+                    eventsource_stream::EventStreamError<reqwest::Error>,
+                >,
+            > + Send
+            + 'static,
+    {
         Self {
-            inner: Box::pin(stream.map(|event| match event {
+            inner: Box::pin(stream.map(move |event| match event {
                 Ok(event) => {
                     #[cfg(feature = "log")]
                     log::trace!(
                         "Event: {}: {}",
-                        event.event,
-                        crate::utils::redact(&event.data)
+                        sent.shown(&event.event),
+                        sent.logged(&event.data)
                     );
 
                     // The raw `data:` bytes ride alongside the parsed item
@@ -1114,8 +1145,10 @@ impl Stream {
                             (Ok(parsed), Some(Ok(event.data)))
                         }
                         Ok(ApiResult::Error(error)) => {
-                            let error = error.into();
+                            let mut error = AnthropicError::from(error);
+                            error.leave_out(&sent);
                             let raw = event.data.clone();
+                            let event = unquoted(event, &sent);
                             (
                                 Err(Error::Anthropic { error, event }),
                                 Some(Err(raw)),
@@ -1124,8 +1157,12 @@ impl Stream {
                         // A payload our types can't parse is the single most
                         // valuable thing to record — wrapped `Ok`, it's still
                         // an event line, just one we don't model (yet).
-                        Err(error) => {
+                        Err(mut error) => {
+                            if sent.is_in(&event.data) {
+                                error = serde::de::Error::custom(Sent::QUOTED);
+                            }
                             let raw = event.data.clone();
+                            let event = unquoted(event, &sent);
                             (Err(Error::Parse { error, event }), Some(Ok(raw)))
                         }
                     }
@@ -1190,6 +1227,9 @@ impl Stream {
     /// never poisons the stream itself: the conversation outlives a full
     /// disk. Payloads our types fail to parse are still recorded — those
     /// are the lines the fixtures exist to catch.
+    ///
+    /// This is what was received, to the byte: unlike in an error or the log,
+    /// a line that quotes the credential is not left out.
     pub fn record<W>(mut self, writer: W) -> Self
     where
         W: futures::io::AsyncWrite + Send + 'static,
@@ -1893,11 +1933,13 @@ pub trait FilterExt:
                                 // to it: kept beside it, and said once.
                                 #[cfg(feature = "log")]
                                 if message.unknown_deltas.is_empty() {
+                                    // Not its type, which could quote the
+                                    // credential.
                                     log::warn!(
-                                        "unknown content block delta `{}` \
-                                         for block {index}: the assembled \
-                                         message is missing what it adds",
-                                        delta.kind(),
+                                        "unknown content block delta for \
+                                         block {index}: the assembled \
+                                         message is missing what it adds, \
+                                         which is in its `unknown_deltas`"
                                     );
                                 }
                                 message.unknown_deltas.push(

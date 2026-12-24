@@ -62,6 +62,20 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// Leave out every id that quotes the credential: none is one.
+    pub(crate) fn leave_out(&mut self, sent: &crate::key::Sent) {
+        let quoted = || Cow::Borrowed(crate::key::Sent::QUOTED);
+        for id in [&mut self.request_id, &mut self.organization_id] {
+            if id.as_ref().is_some_and(|id| sent.is_in(id)) {
+                *id = Some(quoted());
+            }
+        }
+        let workspace = self.workspace_id.as_ref();
+        if workspace.is_some_and(|id| sent.is_in(id.as_str())) {
+            self.workspace_id = Some(quoted().into());
+        }
+    }
+
     /// Set the [`request_id`](Self::request_id).
     pub fn request_id(mut self, id: impl Into<Cow<'static, str>>) -> Self {
         self.request_id = Some(id.into());
@@ -92,11 +106,11 @@ impl Meta {
 impl From<&HeaderMap> for Meta {
     fn from(headers: &HeaderMap) -> Self {
         let text = |name| {
-            let value = headers.get(name)?;
-            let text = value.to_str().ok().map(str::to_owned);
+            let text = headers.get(name)?.to_str().ok().map(str::to_owned);
+            // Not its value, which could quote the credential.
             #[cfg(feature = "log")]
             if text.is_none() {
-                log::warn!("Ignored header `{name}`: {value:?}");
+                log::warn!("Ignored header `{name}`: it is not text");
             }
             text
         };
@@ -251,9 +265,13 @@ impl RateLimit {
 
         #[cfg(feature = "log")]
         if parsed.is_none() && limit.or(remaining).or(reset).is_some() {
+            // Nor their values: see `Meta::from`.
+            let [limit, remaining, reset] = [limit, remaining, reset]
+                .map(|part| if part.is_some() { "sent" } else { "none" });
             log::warn!(
-                "Ignored rate limit headers `anthropic-{family}-*`: \
-                 limit {limit:?}, remaining {remaining:?}, reset {reset:?}"
+                "Ignored rate limit headers `anthropic-{family}-*`: not all \
+                 are there and can be read (limit: {limit}, remaining: \
+                 {remaining}, reset: {reset})"
             );
         }
 

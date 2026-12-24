@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "client")]
 use crate::{
     Client,
-    client::{Result, accepted, file_name, ok_body, parse_json, under},
+    client::{Repeat, Result, accepted, file_name, ok_body, parse_json, under},
     page,
 };
 use crate::{
@@ -391,7 +391,11 @@ impl Client {
         let upload = upload.into();
 
         #[cfg(feature = "log")]
-        log::debug!("POST({}):{:?}", self.files_url, upload);
+        log::debug!(
+            "POST({}):{:?}",
+            crate::client::without_login(&self.files_url),
+            upload
+        );
 
         let part =
             Part::bytes(upload.data).file_name(file_name(upload.filename)?);
@@ -407,10 +411,11 @@ impl Client {
             None => form,
         };
 
+        let url = self.files_url.as_str();
         let response = self
-            .request_raw(reqwest::Method::POST, self.files_url.as_str())
-            .multipart(form)
-            .send()
+            .send(Repeat::Never, reqwest::Method::POST, url, |request| {
+                request.multipart(form)
+            })
             .await?;
         parse_json(&ok_body(response).await?, "files::File")
     }
@@ -513,11 +518,7 @@ impl Client {
         F: AsRef<str>,
     {
         let url = under(&self.files_url, [file.as_ref()])?;
-        let response = self
-            .request_raw(reqwest::Method::DELETE, url)
-            .send()
-            .await?;
-        parse_json(&ok_body(response).await?, "files::Deleted")
+        parse_json(&self.delete(url).await?, "files::Deleted")
     }
 }
 
