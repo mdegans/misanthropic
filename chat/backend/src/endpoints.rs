@@ -267,7 +267,7 @@ async fn download(State(state): State<AppState>) -> impl IntoResponse {
         .banner
         .source
         .unwrap_or_else(|| "prompt.json".into());
-    match serde_json::to_string_pretty(&session.prompt) {
+    match serde_json::to_string_pretty(&session.saved()) {
         Ok(json) => (
             StatusCode::OK,
             [
@@ -290,6 +290,16 @@ async fn download(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
+/// Where a turn's stream is, for [`shown_event`].
+#[derive(Debug, Default)]
+pub struct Shown {
+    /// The turn's blocks so far, for a withheld call's index.
+    blocks: usize,
+    /// The open block, if it is withheld and of a kind the crate doesn't
+    /// know: its deltas are too, whatever theirs is.
+    unknown: Option<usize>,
+}
+
 /// The stream event as the page may see it, or `None` to withhold it.
 ///
 /// Only the stream's own events are forwarded; the assembled message
@@ -297,11 +307,10 @@ async fn download(State(state): State<AppState>) -> impl IntoResponse {
 /// `--show-thinking`; tool calls (which the stream hands over whole, as one
 /// event at the block's end) and server tool results unless
 /// `--print-tool-calls`. A withheld block still starts, as empty text, so
-/// the page's block indices stay right. `blocks` counts the turn's blocks
-/// so far, for a withheld call's index.
+/// the page's block indices stay right.
 pub fn shown_event(
     display: Display,
-    blocks: &mut usize,
+    turn: &mut Shown,
     event: stream::Event,
 ) -> Option<stream::Event> {
     use stream::Event as E;
@@ -311,7 +320,7 @@ pub fn shown_event(
     };
     match event {
         E::MessageStart { .. } => {
-            *blocks = 0;
+            *turn = Shown::default();
             Some(event)
         }
         E::ContentBlockStop { .. }
@@ -321,13 +330,15 @@ pub fn shown_event(
             index,
             content_block,
         } => {
-            *blocks = index + 1;
+            turn.blocks = index + 1;
             let withheld = match &content_block {
                 Block::Text { .. }
                 | Block::Thought { .. }
                 | Block::RedactedThought { .. } => false,
                 _ => !display.tool_calls,
             };
+            turn.unknown =
+                (withheld && content_block.is_other()).then_some(index);
             Some(match withheld {
                 true => blank(index),
                 false => E::ContentBlockStart {
@@ -336,20 +347,27 @@ pub fn shown_event(
                 },
             })
         }
-        E::ToolUse { .. } | E::ServerToolUse { .. } => {
-            let index = *blocks;
-            *blocks += 1;
+        E::ToolUse { .. } | E::ServerToolUse { .. } | E::McpToolUse { .. } => {
+            let index = turn.blocks;
+            turn.blocks += 1;
             Some(match display.tool_calls {
                 true => event,
                 false => blank(index),
             })
+        }
+        E::ContentBlockDelta { index, .. } if turn.unknown == Some(index) => {
+            None
         }
         E::ContentBlockDelta { ref delta, .. } => {
             let shown = match delta {
                 Delta::Thought { .. }
                 | Delta::RedactedThought { .. }
                 | Delta::Signature { .. } => display.thinking,
-                Delta::Json { .. } => display.tool_calls,
+                // A summary is withheld with its block, as a call is.
+                // So is what no one here can tell the kind of.
+                Delta::Json { .. }
+                | Delta::Compaction { .. }
+                | Delta::Other(_) => display.tool_calls,
                 _ => true,
             };
             shown.then_some(event)
@@ -438,7 +456,7 @@ impl Worker {
             let Some(path) = session.dump().cloned() else {
                 return;
             };
-            (path, serde_json::to_string_pretty(&session.prompt))
+            (path, serde_json::to_string_pretty(&session.saved()))
         };
         let result = match json {
             Ok(json) => write_private(&path, json.as_bytes()).await,
@@ -601,7 +619,7 @@ impl Worker {
         let stream = stream.with_message_ip(&mut partial);
         pin_mut!(stream);
         let mut assembled = None;
-        let mut blocks = 0;
+        let mut turn = Shown::default();
         while let Some(event) = stream.next().await {
             let event = event.map_err(|e| Error::Stream {
                 message: e.to_string(),
@@ -610,7 +628,7 @@ impl Worker {
                 assembled = Some(message);
                 continue;
             }
-            if let Some(event) = shown_event(display, &mut blocks, event) {
+            if let Some(event) = shown_event(display, &mut turn, event) {
                 self.send(Ok(Success::Stream(event)));
             }
         }
@@ -992,11 +1010,14 @@ mod tests {
             reply(&[Part::Text("Two.")], "end_turn"),
         ])
         .await;
-        let mut harness = Harness::new(
-            Session::fresh(Settings::default()),
-            &fake,
-            Dump::On(Some(dir.join("talk"))),
-        );
+        let mut session = Session::fresh(Settings::default());
+        let wiki = tool::McpServer::new("wiki", "https://mcp.example.com");
+        session.prompt = session
+            .prompt
+            .add_tool(tool::McpToolset::new("wiki"))
+            .add_mcp_server(wiki.authorization_token("t0ken".to_string()));
+        let mut harness =
+            Harness::new(session, &fake, Dump::On(Some(dir.join("talk"))));
         let path = harness.state.session.lock().await.dump().cloned().unwrap();
         assert!(path
             .file_name()
@@ -1008,7 +1029,10 @@ mod tests {
         assert_eq!(first.messages.len(), 2);
         harness.say("Second.").await;
         let second = load::read(&path).await.unwrap();
-        assert_eq!(second, harness.prompt().await);
+        let mut prompt = harness.prompt().await;
+        assert_ne!(second, prompt, "the MCP token is not saved");
+        prompt.forget_mcp_tokens();
+        assert_eq!(second, prompt);
         assert_eq!(second.messages.len(), 4);
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
@@ -1273,53 +1297,43 @@ mod tests {
     #[test]
     fn the_stream_withholds_what_the_flags_do_not_allow() {
         let off = model::view::Display::default();
-        let thinking = stream::Event::ContentBlockDelta {
-            index: 0,
-            delta: Delta::Thought {
-                thinking: "private".into(),
-                signature: None,
-            },
-        };
-        assert!(shown_event(off, &mut 0, thinking).is_none());
-        let json = stream::Event::ContentBlockDelta {
-            index: 1,
-            delta: Delta::Json {
+        let thinking =
+            stream::Event::content_block_delta(0, Delta::thought("private"));
+        assert!(shown_event(off, &mut Shown::default(), thinking).is_none());
+        let json = stream::Event::content_block_delta(
+            1,
+            Delta::Json {
                 partial_json: "{}".into(),
             },
-        };
-        assert!(shown_event(off, &mut 0, json).is_none());
-        let text = stream::Event::ContentBlockDelta {
-            index: 2,
-            delta: Delta::Text { text: "hi".into() },
-        };
-        assert!(shown_event(off, &mut 0, text).is_some());
+        );
+        assert!(shown_event(off, &mut Shown::default(), json).is_none());
+        let text = stream::Event::content_block_delta(
+            2,
+            Delta::Text { text: "hi".into() },
+        );
+        assert!(shown_event(off, &mut Shown::default(), text).is_some());
 
         let on = model::view::Display {
             thinking: true,
             tool_calls: true,
             ..Default::default()
         };
-        let thinking = stream::Event::ContentBlockDelta {
-            index: 0,
-            delta: Delta::Thought {
-                thinking: "shown".into(),
-                signature: None,
-            },
-        };
-        assert!(shown_event(on, &mut 0, thinking).is_some());
+        let thinking =
+            stream::Event::content_block_delta(0, Delta::thought("shown"));
+        assert!(shown_event(on, &mut Shown::default(), thinking).is_some());
 
         // A withheld call keeps its place: the page sees an empty block at
         // the call's index, so the next block's index still lines up.
-        let mut blocks = 0;
+        let mut turn = Shown::default();
         let start = stream::Event::ContentBlockStart {
             index: 0,
             content_block: Block::from(""),
         };
-        shown_event(off, &mut blocks, start);
+        shown_event(off, &mut turn, start);
         let call = stream::Event::ToolUse {
             tool_use: tool::Use::new("vote", json!({})).with_id("toolu_w"),
         };
-        match shown_event(off, &mut blocks, call) {
+        match shown_event(off, &mut turn, call) {
             Some(stream::Event::ContentBlockStart {
                 index,
                 content_block,
@@ -1329,7 +1343,26 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(blocks, 2);
+        assert_eq!(turn.blocks, 2);
+
+        // Nor does the text of a block no one here knows pass for speech.
+        let start = stream::Event::ContentBlockStart {
+            index: 2,
+            content_block: serde_json::from_value(
+                json!({"type": "connector_text", "text": ""}),
+            )
+            .unwrap(),
+        };
+        let text = || {
+            stream::Event::content_block_delta(
+                2,
+                Delta::Text { text: "hi".into() },
+            )
+        };
+        assert!(shown_event(off, &mut turn, start).is_some());
+        assert!(shown_event(off, &mut turn, text()).is_none());
+        turn.unknown = None;
+        assert!(shown_event(off, &mut turn, text()).is_some());
     }
 
     // --- The guard: Host, content type, origin, over a real socket. ---

@@ -588,11 +588,20 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// A client for plain-HTTP loopback. With no roots to trust, it builds on
+    /// a host with no certificate store too.
+    fn http() -> reqwest::Client {
+        reqwest::Client::builder()
+            .tls_certs_only([])
+            .build()
+            .unwrap()
+    }
+
     async fn post_run(
         base: &str,
         body: serde_json::Value,
     ) -> reqwest::Response {
-        reqwest::Client::new()
+        http()
             .post(format!("{base}/run"))
             .json(&body)
             .send()
@@ -623,7 +632,9 @@ mod tests {
     #[tokio::test]
     async fn handshake_reports_protocol() {
         let base = start().await;
-        let ready: Ready = reqwest::get(format!("{base}/"))
+        let ready: Ready = http()
+            .get(format!("{base}/"))
+            .send()
             .await
             .unwrap()
             .json()
@@ -672,7 +683,9 @@ mod tests {
         let job =
             job_id(&receipt).expect("background receipt carries a job id");
 
-        let waited = reqwest::get(format!("{base}/jobs/{job}/wait?timeout=10"))
+        let waited = http()
+            .get(format!("{base}/jobs/{job}/wait?timeout=10"))
+            .send()
             .await
             .unwrap()
             .text()
@@ -715,7 +728,7 @@ mod tests {
         .unwrap();
         let job = job_id(&receipt).expect("job id");
 
-        reqwest::Client::new()
+        http()
             .post(format!("{base}/jobs/{job}/kill"))
             .send()
             .await

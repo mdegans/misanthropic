@@ -219,6 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 searches += 1;
                 if let ToolSearchToolResultContent::Results {
                     tool_references,
+                    ..
                 } = content
                 {
                     let found: Vec<_> = tool_references

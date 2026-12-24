@@ -4,10 +4,40 @@
 
 use derive_more::derive::IsVariant;
 
+mod diagnostics;
+pub use diagnostics::{CacheMissReason, Diagnostics, KnownCacheMissReason};
+
+mod fallback_credit;
+pub use fallback_credit::{
+    CreditRefusal, FallbackCreditStatus, FallbackCreditUsage,
+};
+
+mod incomplete;
+pub use incomplete::IncompleteBlock;
+
+mod iteration;
+pub use iteration::{Iteration, IterationKind};
+
+mod input_transformation;
+pub use input_transformation::{
+    BindingMismatch, InputTransformation, KnownInputTransformation,
+};
+
+mod count;
+pub use count::{CountedContext, TokenCount};
+
+pub(crate) mod meta;
+pub use meta::{Meta, RateLimit, RateLimits};
+
+pub(crate) mod unknown;
+pub use unknown::{Unknown, UnknownBlock, UnknownError};
+
 pub(crate) mod message;
 pub use message::{
-    Builder, CacheCreation, Container, Disposition, JsonError, Kind, Message,
-    OutputTokensDetails, StopDetails, StopReason, TokenCounts, Usage,
+    AppliedEdit, Builder, CacheCreation, Container, ContextManagement,
+    Disposition, JsonError, Kind, Message, OutputTokensDetails,
+    RefusalCategory, ResumptionStatus, ServerToolUsage, StopDetails,
+    StopReason, TokenCounts, Usage,
 };
 
 use crate::prompt;
@@ -138,10 +168,10 @@ mod tests {
             message: Message {
                 id: TEST_ID.into(),
                 kind: None,
-                inner: prompt::AssistantMessage {
-                    role: prompt::message::markers::Assistant,
-                    content: CONTENT.into(),
-                },
+                inner: prompt::AssistantMessage::new(
+                    prompt::message::markers::Assistant,
+                    CONTENT,
+                ),
                 model: crate::Id::Sonnet35.into(),
                 stop_reason: None,
                 stop_sequence: None,
@@ -155,6 +185,12 @@ mod tests {
                 }
                 .into(),
                 container: None,
+                diagnostics: None,
+                incomplete_content: None,
+                context_management: None,
+                input_transformations: None,
+                meta: Default::default(),
+                unknown_deltas: vec![],
             },
         }
     }
@@ -356,6 +392,7 @@ mod tests {
                 web_search_requests: 1,
                 web_fetch_requests: 100,
                 tool_search_requests: Some(10),
+                code_execution_requests: None,
             }),
             ..Default::default()
         });
@@ -369,6 +406,7 @@ mod tests {
                 web_search_requests: 2,
                 web_fetch_requests: 200,
                 tool_search_requests: Some(20),
+                code_execution_requests: None,
             }),
             ..Default::default()
         });
@@ -385,6 +423,7 @@ mod tests {
                 web_search_requests: 3,
                 web_fetch_requests: 300,
                 tool_search_requests: Some(30),
+                code_execution_requests: None,
             })
         );
     }

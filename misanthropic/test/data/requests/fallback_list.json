@@ -1,0 +1,1 @@
+{"model":"claude-sonnet-5-5","max_tokens":200,"fallbacks":[{"model":"claude-sonnet-5","max_tokens":100}],"stream":true,"messages":[{"role":"user","content":"Say hi in three words."}]}

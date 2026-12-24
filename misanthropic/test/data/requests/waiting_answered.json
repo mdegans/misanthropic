@@ -1,0 +1,67 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 1024,
+  "thinking": {
+    "type": "disabled"
+  },
+  "tools": [
+    {
+      "type": "web_search_20250305",
+      "name": "web_search",
+      "max_uses": 1
+    },
+    {
+      "name": "get_time",
+      "description": "The current local time.",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "In one turn, as two parallel tool calls: search the web for \"rust programming language\", and call get_time. Make both calls at once, before any result. Then reply with one short sentence."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Making both calls now."
+        },
+        {
+          "type": "server_tool_use",
+          "id": "srvtoolu_01T3ZW9XMZrKDHHD1svTTBVc",
+          "name": "web_search",
+          "input": {
+            "query": "rust programming language"
+          },
+          "caller": {
+            "type": "direct"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01RGTZxmjKWZzf9QtkeoZJ2P",
+          "name": "get_time",
+          "input": {},
+          "caller": {
+            "type": "direct"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01RGTZxmjKWZzf9QtkeoZJ2P",
+          "content": "12:00"
+        }
+      ]
+    }
+  ]
+}

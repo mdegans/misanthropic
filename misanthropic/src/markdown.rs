@@ -8,6 +8,7 @@ pub const DEFAULT_OPTIONS: Options = Options {
     inner: pulldown_cmark::Options::empty(),
     tool_use: false,
     thinking: false,
+    compaction: false,
     tool_results: false,
     system: false,
     attrs: false,
@@ -18,6 +19,7 @@ pub const DEFAULT_OPTIONS: Options = Options {
     label_thoughts: false,
     settings: false,
     separators: false,
+    unknown: false,
 };
 
 /// Verbose [`Options`]
@@ -25,6 +27,7 @@ pub const VERBOSE_OPTIONS: Options = Options {
     inner: pulldown_cmark::Options::empty(),
     tool_use: true,
     thinking: true,
+    compaction: true,
     tool_results: true,
     system: true,
     attrs: true,
@@ -35,6 +38,7 @@ pub const VERBOSE_OPTIONS: Options = Options {
     label_thoughts: false,
     settings: false,
     separators: false,
+    unknown: true,
 };
 
 mod serde_inner {
@@ -81,6 +85,12 @@ pub struct Options {
     /// [`Block::Thought`]: crate::prompt::message::Block::Thought
     /// [`label_thoughts`]: Options::label_thoughts
     pub thinking: bool,
+    /// Whether to include the summaries of [`Block::Compaction`]. Off by
+    /// default, as they can repeat what the system prompt says to keep from
+    /// the user.
+    ///
+    /// [`Block::Compaction`]: crate::prompt::message::Block::Compaction
+    pub compaction: bool,
     /// Whether to include tool results.
     pub tool_results: bool,
     /// Whether to include attributes. Useful when converting to HTML.
@@ -114,7 +124,8 @@ pub struct Options {
     /// [`tool_use`]: Options::tool_use
     /// [`tool_results`]: Options::tool_results
     pub readable_tools: bool,
-    /// Include a [`Prompt`]'s tool definitions, after the system prompt
+    /// Include a [`Prompt`]'s tool definitions, after the system prompt, and
+    /// each tool offered or withdrawn later, where it was
     ///
     /// [`Prompt`]: crate::prompt::Prompt
     pub tools: bool,
@@ -133,6 +144,11 @@ pub struct Options {
     /// A horizontal rule before each message's heading, so a message's
     /// start can't be mistaken for a heading inside the content before it
     pub separators: bool,
+    /// Mark where there is a block this crate doesn't know
+    /// ([`Block::Other`]), by its `type`. What it says is never rendered.
+    ///
+    /// [`Block::Other`]: crate::prompt::message::Block::Other
+    pub unknown: bool,
 }
 
 impl Options {
@@ -154,6 +170,14 @@ impl Options {
     /// [`thinking`]: Options::thinking
     pub fn with_thinking(mut self) -> Self {
         self.thinking = true;
+        self
+    }
+
+    /// Set [`compaction`] to true
+    ///
+    /// [`compaction`]: Options::compaction
+    pub fn with_compaction(mut self) -> Self {
+        self.compaction = true;
         self
     }
 
@@ -221,10 +245,28 @@ impl Options {
         self
     }
 
+    /// Set [`unknown`] to true
+    ///
+    /// [`unknown`]: Options::unknown
+    pub fn with_unknown(mut self) -> Self {
+        self.unknown = true;
+        self
+    }
+
     /// Everything a reader needs to see exactly what a model was sent: the
     /// system prompt, the settings, tool definitions, calls and results
-    /// (readable), and labelled thinking, with text verbatim and each
-    /// message set off by a rule. No attributes.
+    /// (readable), labelled thinking and compaction summaries, with text
+    /// verbatim and each message set off by a rule. No attributes. A block
+    /// this crate doesn't know ([`Block::Other`]) is named, not shown.
+    ///
+    /// Left out, as they have no text: how long a system message lasts
+    /// ([`clear_at`]), a message that only sets the [`effort`], and where a
+    /// fallback model took over ([`Block::Fallback`]).
+    ///
+    /// [`clear_at`]: crate::prompt::SystemMessage::clear_at
+    /// [`effort`]: crate::prompt::SystemMessage::effort
+    /// [`Block::Fallback`]: crate::prompt::message::Block::Fallback
+    /// [`Block::Other`]: crate::prompt::message::Block::Other
     pub fn transcript() -> Self {
         Self {
             attrs: false,
@@ -511,10 +553,7 @@ mod tests {
 
     #[test]
     fn test_message_markdown() {
-        let message = Message {
-            role: Role::User,
-            content: "Hello, **world**!".into(),
-        };
+        let message = Message::new(Role::User, "Hello, **world**!");
 
         assert_eq!(
             message.markdown().unwrap().as_ref(),
@@ -540,13 +579,12 @@ mod tests {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]),
             messages: vec![
-                Message {
-                    role: Role::User,
-                    content: "Read [this] - please".into(),
-                },
+                Message::new(Role::User, "Read [this] - please"),
                 tool::Use::new("get_content", json!({"id": "4d1f3047"}))
                     .with_id("toolu_1")
                     .into(),
@@ -592,6 +630,23 @@ mod tests {
         );
     }
 
+    /// The settings are for a reader, who gets no token to spend.
+    #[test]
+    fn settings_leave_out_tokens() {
+        use crate::prompt::{Prompt, ResumptionToken};
+
+        let prompt = Prompt::user("Hi!")
+            .fallback_credit_token("s3cr3t")
+            .resumption(ResumptionToken::from("s3cr3t"));
+        let options = Options {
+            settings: true,
+            ..Options::default()
+        };
+        let md = prompt.markdown_custom(options).unwrap().to_string();
+        assert!(md.contains("\"resumption\""), "{md}");
+        assert!(!md.contains("s3cr3t"), "{md}");
+    }
+
     /// A message of several results is headed Tool even when its last is an
     /// error; each result says its own. Verbatim text is set off from the
     /// next block by a blank line. A definition is shown whole.
@@ -609,10 +664,7 @@ mod tests {
                 result: tool::Result::new("t1", "Vote recorded"),
             },
             Block::ToolResult {
-                result: tool::Result {
-                    is_error: true,
-                    ..tool::Result::new("t2", "No community")
-                },
+                result: tool::Result::new("t2", "No community").error(),
             },
         ]
         .into();
@@ -625,12 +677,11 @@ mod tests {
                 cache_control: None,
                 strict: Some(true),
                 defer_loading: None,
+                eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]),
-            messages: vec![Message {
-                role: Role::User,
-                content: results,
-            }],
+            messages: vec![Message::new(Role::User, results)],
             ..Default::default()
         };
         let md = prompt
@@ -688,6 +739,35 @@ mod tests {
         assert!(labelled.contains("**Thinking**"), "{labelled}");
         assert!(labelled.contains("First, the *facts*."), "{labelled}");
         assert!(labelled.contains("**Thinking** (redacted)"), "{labelled}");
+    }
+
+    /// A summary is hidden by default, and labelled when shown.
+    #[test]
+    fn compaction_is_hidden_by_default() {
+        use crate::prompt::message::{Block, Content};
+
+        let block = |content: Option<&'static str>| Block::Compaction {
+            content: content.map(Into::into),
+            encrypted_content: None,
+            signature: None,
+            tool_changes: None,
+            cache_control: None,
+        };
+        let content: Content =
+            vec![block(Some("They *like* lamps.")), block(None)].into();
+        assert!(content.to_string().is_empty(), "{content}");
+        for options in [
+            Options::default().with_compaction(),
+            Options::verbose(),
+            Options::transcript(),
+        ] {
+            let md = content.markdown_custom(options).unwrap().to_string();
+            assert!(
+                md.contains("**Compaction**\n\nThey *like* lamps."),
+                "{md}"
+            );
+            assert!(md.contains("**Compaction** (no summary)"), "{md}");
+        }
     }
 
     /// #171: thinking is hidden by default, labelled or not, and the
@@ -775,10 +855,7 @@ mod tests {
         assert!(labelled.contains("**Thinking**") && labelled.contains("plan"));
 
         // An error result says so; readable without tool_results shows nothing
-        let error = tool::Result {
-            is_error: true,
-            ..tool::Result::new("toolu_9", "it broke")
-        };
+        let error = tool::Result::new("toolu_9", "it broke").error();
         let shown = error
             .markdown_custom(Options::transcript())
             .unwrap()
@@ -786,6 +863,14 @@ mod tests {
         assert!(
             shown.contains("**Tool result** for `toolu_9`, an error"),
             "{shown}"
+        );
+        let running = tool::Result::running("toolu_9", "Started job 12.")
+            .markdown_custom(Options::transcript())
+            .unwrap()
+            .to_string();
+        assert!(
+            running.contains("**Tool result** for `toolu_9`, still running"),
+            "{running}"
         );
         assert!(shown.contains("it broke"));
         assert!(

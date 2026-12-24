@@ -188,10 +188,7 @@ mod tests {
 
     #[test]
     fn test_message_html() {
-        let message = Message {
-            role: Role::User,
-            content: "Hello, **world**!".into(),
-        };
+        let message = Message::new(Role::User, "Hello, **world**!");
 
         assert_eq!(
             message.html().as_ref(),
@@ -238,14 +235,13 @@ mod tests {
                     cache_control: None,
                     strict: None,
                     defer_loading: None,
+                    eager_input_streaming: None,
+                    input_examples: None,
                     allowed_callers: None,
                 },
             )]),
             messages: vec![
-                Message {
-                    role: Role::User,
-                    content: "Run a hello world python program.".into(),
-                },
+                Message::new(Role::User, "Run a hello world python program."),
                 tool::Use::new(
                     "python",
                     json!({
@@ -262,10 +258,7 @@ mod tests {
                     .to_string(),
                 )
                 .into(),
-                Message {
-                    role: Role::Assistant,
-                    content: "It is done!".into(),
-                },
+                Message::new(Role::Assistant, "It is done!"),
             ],
             ..Default::default()
         };
@@ -333,10 +326,7 @@ mod tests {
 
     #[test]
     fn test_to_html() {
-        let message = Message {
-            role: Role::User,
-            content: "Hello, **world**!".into(),
-        };
+        let message = Message::new(Role::User, "Hello, **world**!");
 
         assert_eq!(
             message.html().as_ref(),
@@ -362,10 +352,7 @@ mod tests {
 
     #[test]
     fn test_borrow() {
-        let message = Message {
-            role: Role::User,
-            content: "Hello, **world**!".into(),
-        };
+        let message = Message::new(Role::User, "Hello, **world**!");
 
         let html: Html = message.html();
         let borrowed: &str = html.borrow();
@@ -374,10 +361,7 @@ mod tests {
 
     #[test]
     fn test_into_string() {
-        let message = Message {
-            role: Role::User,
-            content: "Hello, **world**!".into(),
-        };
+        let message = Message::new(Role::User, "Hello, **world**!");
 
         let html: Html = message.html();
         let string: String = html.into();
@@ -391,20 +375,18 @@ mod tests {
     fn test_escaping() {
         use pulldown_cmark::{Event, HeadingLevel::H3, Tag, TagEnd};
 
-        let message = Message {
-            role: Role::Assistant,
-            content: "bla bla<script>alert('XSS')</script>bla bla".into(),
-        };
+        let message = Message::new(
+            Role::Assistant,
+            "bla bla<script>alert('XSS')</script>bla bla",
+        );
 
         assert_eq!(
             message.html().as_ref(),
             "<h3 role=\"assistant\">Assistant</h3>\n<p>bla bla&lt;script&gt;alert('XSS')&lt;/script&gt;bla bla</p>\n",
         );
 
-        let message = Message {
-            role: Role::Assistant,
-            content: "<script>alert('XSS')</script>".into(),
-        };
+        let message =
+            Message::new(Role::Assistant, "<script>alert('XSS')</script>");
 
         assert_eq!(
             message.html_verbose().as_ref(),

@@ -48,11 +48,18 @@ log = { version = "0.4", optional = true }
 # For zeroizing keys in memory.
 zeroize = { version = "1", features = ["derive"] }
 # rustls because I am sick of getting Dependabot alerts for OpenSSL.
-reqwest = { version = "0.12", features = [
+reqwest = { version = "0.13", features = [
     "json",
     "stream",
     "http2",
+    # Files API uploads. Brings in `mime_guess` (reqwest's own dependency).
+    "multipart",
 ], default-features = false }
+# Mozilla's root certificates, compiled in. reqwest 0.13's own choice, the
+# platform's store, is empty in a `FROM scratch` container, where building a
+# client then fails. See `rustls-tls`.
+# 1.0.10 is the first without the emSign root of RUSTSEC-2026-0383.
+webpki-root-certs = { version = "1.0.10", optional = true }
 # Because of a strange issue wiht reqwest::Url missing Deserialize
 url = { version = "2", features = ["serde"] }
 # What else would we use? Ok there are options, but this is a good one.
@@ -193,11 +200,11 @@ misanthropic-derive = { workspace = true, optional = true }
 tokio = { version = "1", optional = true, features = ["fs"] }
 # Ephemeral per-container mTLS for the `bash-container` sandbox: generate a
 # throwaway CA + server/client leaves (host-side only — `bashd` just consumes the
-# PEMs over stdin). `ring` to match reqwest's rustls backend (no second crypto
-# stack on the host); `zeroize` so rcgen wipes its own key material.
+# PEMs over stdin). `aws_lc_rs` to match reqwest's rustls backend (no second
+# crypto stack on the host); `zeroize` so rcgen wipes its own key material.
 rcgen = { version = "0.14", default-features = false, features = [
+    "aws_lc_rs",
     "pem",
-    "ring",
     "zeroize",
 ], optional = true }
 
@@ -236,6 +243,10 @@ strum = { version = "0.28", features = ["derive"] }
 # Offline HTTP tests of `Client`: a local server replays captured wire
 # fixtures through the real request/response path (`tests/client_http.rs`).
 wiremock = "0.6"
+# Test-only: says which roots Mozilla constrains to some domains, which
+# `webpki-root-certs` (the same roots) doesn't. Update the two together, so the
+# test that we trust none of those reads the right list.
+webpki-roots = "1.0.10"
 # Render `dioxus` elements to strings in `src/dioxus.rs` tests.
 dioxus-ssr = "0.7"
 # Build the examples (and tests/benches) with the crate's own `log` feature on,
@@ -278,8 +289,11 @@ log = ["dep:log"]
 # The transport-generic chat driver (`Chat`). Independent of `client` — any
 # `Transport` drives it; `log` because the driver narrates its loop.
 chat = ["log"]
-# Use rustls instead of the system SSL, such as OpenSSL.
-rustls-tls = ["reqwest/rustls-tls"]
+# Use rustls (with aws-lc-rs) instead of the system SSL, such as OpenSSL, and
+# trust Mozilla's roots, compiled in, so TLS needs no system certificate store.
+# For the platform's store instead: turn this off and depend on `reqwest` 0.13
+# with its `rustls` feature, or replace `Client::inner`.
+rustls-tls = ["reqwest/rustls", "dep:webpki-root-certs"]
 # Use `pulldown-cmark` for markdown parsing and `pulldown-cmark-to-cmark` for
 # converting to CommonMark.
 markdown = ["pulldown-cmark/serde", "dep:pulldown-cmark-to-cmark"]
@@ -338,6 +352,12 @@ bash-container = [
     "rustls-tls",
     "dep:rcgen",
 ]
+# Typed client-side computer use: the `Command` vocabulary, and the
+# `ComputerToolset` and beta `Computer` definitions. Bring your own executor.
+computer = []
+# Typed client-side browser use: the `Command` vocabulary and the
+# `BrowserToolset` definition. Bring your own executor.
+browser = []
 # OpenAI-compatible types and conversions for use with Ollama and other
 # OpenAI-compatible endpoints.
 openai = []
@@ -422,9 +442,9 @@ json-schema = []
 # API. Implies the features the skills document: `client` (Client / streaming),
 # `derive` (the `#[tool]` macro), the client-executed file tools `memory-fs`
 # (memory + its backend), `text-editor-fs` (text editor + its backend), and
-# `bash-container` (the `DockerSandbox` bash executor), and `chat` (the `Chat`
-# driver).
-__skills = ["client", "derive", "memory-fs", "text-editor-fs", "bash-container", "chat"]
+# `bash-container` (the `DockerSandbox` bash executor), `computer` and `browser`
+# (the toolsets), and `chat` (the `Chat` driver).
+__skills = ["client", "derive", "memory-fs", "text-editor-fs", "bash-container", "chat", "computer", "browser"]
 
 # Integration tests link the lib as an *external* crate, so `cfg(test)` does not
 # reach it — the `test`-gated `derive(PartialEq)` on API types (e.g.
@@ -477,12 +497,36 @@ required-features = ["client"]
 doc-scrape-examples = true
 
 [[example]]
+name = "message_threads"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
 name = "triage_stream"
+required-features = ["client"]
+doc-scrape-examples = true
+
+# Makes a real token exchange, so only a person may run it: it refuses in CI,
+# and nothing in the repo runs it. `test = false`: compiled, never run, by
+# `cargo test`.
+[[example]]
+name = "federation_check"
+required-features = ["client"]
+doc-scrape-examples = true
+test = false
+
+[[example]]
+name = "advisor"
 required-features = ["client"]
 doc-scrape-examples = true
 
 [[example]]
 name = "code_execution"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "mcp_connector"
 required-features = ["client"]
 doc-scrape-examples = true
 
@@ -542,12 +586,32 @@ required-features = ["client", "bash-container", "derive", "chat"]
 doc-scrape-examples = true
 
 [[example]]
+name = "files"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "skills"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "https_get"
+required-features = ["client", "rustls-tls"]
+doc-scrape-examples = true
+
+[[example]]
 name = "batch_haiku"
 required-features = ["batch"]
 doc-scrape-examples = true
 
 [[example]]
 name = "prompt_caching"
+required-features = ["client"]
+doc-scrape-examples = true
+
+[[example]]
+name = "compaction"
 required-features = ["client"]
 doc-scrape-examples = true
 

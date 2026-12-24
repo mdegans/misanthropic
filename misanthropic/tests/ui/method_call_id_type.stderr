@@ -1,0 +1,23 @@
+error[E0308]: mismatched types
+  --> tests/ui/method_call_id_type.rs:19:24
+   |
+16 |     async fn oops(
+   |              ---- arguments to this method are incorrect
+...
+19 |         #[call_id] id: String,
+   |                        ^^^^^^ expected `String`, found `Cow<'_, str>`
+   |
+   = note: expected struct `std::string::String`
+                found enum `Cow<'static, str>`
+note: method defined here
+  --> tests/ui/method_call_id_type.rs:16:14
+   |
+16 |     async fn oops(
+   |              ^^^^
+...
+19 |         #[call_id] id: String,
+   |                    ----------
+help: try using a conversion method
+   |
+19 |         #[call_id] id: String.to_string(),
+   |                              ++++++++++++

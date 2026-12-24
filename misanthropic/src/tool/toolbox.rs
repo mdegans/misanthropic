@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Prompt,
     tool::{
-        self, Mailbox, MethodDef, Methods, Notifications, Tool, Typed, Use,
+        self, Mailbox, MethodDef, Methods, Notifications, ServerMethodDef,
+        Tool, Typed, Use,
     },
 };
 
@@ -168,6 +169,11 @@ impl ToolBox {
         // nested boxes untouched, which is what makes it reachable from the
         // root. A [`flat`](Self::flat) box adds no segment of its own.
         for def in tool.definitions() {
+            // The API runs these: no call to one comes here. An MCP toolset's
+            // name is its server's besides, which a tool's may be too.
+            if matches!(&def, MethodDef::Server(def) if !def.is_client_side()) {
+                continue;
+            }
             let route = if def.is_server() || self.flat {
                 def.name().to_string()
             } else {
@@ -234,17 +240,29 @@ impl ToolBox {
         self.method_to_tool_name.keys().map(|name| name.as_ref())
     }
 
-    /// Install this toolbox into `prompt`: overwrite [`Prompt::tools`] with
-    /// the toolbox's (namespaced) [`definitions`], then run each tool's
-    /// [`on_init`] via [`init_tools`]. Call this once when (re)loading a
-    /// conversation.
+    /// Install this toolbox into `prompt`: set [`Prompt::tools`], then run
+    /// each tool's [`on_init`] via [`init_tools`]. Call this once when
+    /// (re)loading a conversation.
     ///
-    /// The overwrite is intentional: a prompt authored elsewhere or with an
-    /// older tool set always picks up the current methods. Method injection
-    /// lives here, on the top-level box, rather than in [`init_tools`] /
-    /// [`on_init`] so a *nested* [`ToolBox`] never clobbers its parent's method
-    /// set during fan-out.
+    /// The prompt keeps, first and in order, the definitions a box has no
+    /// part in: the tools the API runs ([`WebSearch`], an [`McpToolset`], …)
+    /// and [`Wait`]. The toolbox's (namespaced) [`definitions`] take the
+    /// place of all the others, whose calls nothing else could answer. So a
+    /// prompt authored elsewhere, or with an older tool set, always picks up
+    /// the current methods.
     ///
+    /// Method injection lives here, on the top-level box, rather than in
+    /// [`init_tools`] / [`on_init`] so a *nested* [`ToolBox`] never clobbers
+    /// its parent's method set during fan-out.
+    ///
+    /// # Errors
+    /// - If the prompt keeps a tool of the same name as one of the box's, and
+    ///   the two differ in more than a cache breakpoint.
+    /// - If a tool's [`on_init`] fails.
+    ///
+    /// [`WebSearch`]: tool::WebSearch
+    /// [`McpToolset`]: tool::McpToolset
+    /// [`Wait`]: tool::Wait
     /// [`definitions`]: Tool::definitions
     /// [`on_init`]: Tool::on_init
     /// [`init_tools`]: Self::init_tools
@@ -252,8 +270,57 @@ impl ToolBox {
         &mut self,
         prompt: &mut Prompt,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        prompt.tools = Some(self.definitions());
+        let ours = self.definitions();
+        let kept = prompt.tools.iter().flatten().filter(|def| match def {
+            MethodDef::Custom(_) => false,
+            MethodDef::Server(ServerMethodDef::Wait(_)) => true,
+            MethodDef::Server(def) => !def.is_client_side(),
+        });
+        let mut tools = Vec::with_capacity(ours.len());
+        for def in kept {
+            match ours.iter().find(|ours| Self::same_name(def, ours)) {
+                None => tools.push(def.clone()),
+                // As on a second run: the box's stays in its place.
+                Some(ours) if Self::same_definition(def, ours)? => {}
+                Some(_) => {
+                    crate::utils::cold_path();
+                    return Err(format!(
+                        "the prompt and the toolbox `{}` both define `{}`, \
+                         and differently: leave it out of one",
+                        self.name,
+                        def.name(),
+                    )
+                    .into());
+                }
+            }
+        }
+        tools.extend(ours);
+        prompt.tools = Some(tools);
         self.init_tools(prompt).await
+    }
+
+    /// Whether the API would take these for one tool. An MCP toolset is only
+    /// that of another toolset of its server.
+    fn same_name(a: &MethodDef, b: &MethodDef) -> bool {
+        let is_mcp = |def: &MethodDef| {
+            matches!(def, MethodDef::Server(ServerMethodDef::McpToolset(_)))
+        };
+        is_mcp(a) == is_mcp(b) && a.name() == b.name()
+    }
+
+    /// Whether they are the same, but for a cache breakpoint.
+    fn same_definition(
+        a: &MethodDef,
+        b: &MethodDef,
+    ) -> serde_json::Result<bool> {
+        let unmarked = |def| {
+            let mut json = serde_json::to_value(def)?;
+            if let Some(map) = json.as_object_mut() {
+                map.remove("cache_control");
+            }
+            serde_json::Result::Ok(json)
+        };
+        Ok(unmarked(a)? == unmarked(b)?)
     }
 
     /// Initialize all tools in the toolbox. Call this once when setting up a conversation.
@@ -421,7 +488,9 @@ impl Tool for ToolBox {
     async fn call(&mut self, call: Use) -> tool::Result {
         #[cfg(feature = "log")]
         log::debug!("ToolBox call: {:?}", call);
-        let tool_name = match self.method_to_tool_name.get(call.name.as_ref()) {
+        // A toolset is one route, whatever its member.
+        let route = call.toolset_name.as_ref().unwrap_or(&call.name);
+        let tool_name = match self.method_to_tool_name.get(route.as_ref()) {
             Some(tool_name) => {
                 #[cfg(feature = "log")]
                 log::debug!("Method found: `{}`", call.name);
@@ -439,8 +508,7 @@ impl Tool for ToolBox {
                 // Either Anthropic or misanthropic is broken. The assistant
                 // should not be able to call a tool that doesn't exist unless
                 // the developer has made a mistake.
-                return tool::Result::new(
-                    call.id,
+                return call.result(
                     format!(
                         "Method `{method_name}` not found in ToolBox `{toolbox_name}`. This is almost certainly the developer's fault. Available methods: {available_methods}",
                         method_name = call.name,
@@ -472,10 +540,14 @@ impl Tool for ToolBox {
             {
                 call.name = Cow::Owned(rest);
             }
-            tool.call(call).await
+            // The API refuses a toolset's result without its name, which a
+            // tool that answers with `Result::new` leaves out.
+            let toolset_name = call.toolset_name.clone();
+            let mut result = tool.call(call).await;
+            result.toolset_name = result.toolset_name.or(toolset_name);
+            result
         } else {
-            tool::Result::new(
-                call.id,
+            call.result(
                 format!(
                     "`Tool::call` is broken for `ToolBox`. This is not your fault. Tell the user to blame the authors of the `misanthropic` crate. Method: `{method_name}` in ToolBox: `{toolbox_name}`",
                     method_name = call.name,
@@ -643,6 +715,8 @@ mod tests {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]
         }
@@ -864,7 +938,7 @@ mod tests {
         let call = Use::new("toolbox__TestTool__test", serde_json::json!({}))
             .with_id("id");
         let result = toolbox.call(call.clone()).await;
-        assert!(!result.is_error);
+        assert!(!result.is_error());
         assert_eq!(result.content, "Tool called".into());
 
         // Test call with an invalid method.
@@ -874,12 +948,142 @@ mod tests {
                 ..call.clone()
             })
             .await;
-        assert!(result.is_error);
+        assert!(result.is_error());
         assert_eq!(
             result.content,
             "Method `toolbox__TestTool__invalid` not found in ToolBox `toolbox`. This is almost certainly the developer's fault. Available methods: toolbox__TestTool__test"
                 .into()
         )
+    }
+
+    /// A tool with these definitions, that answers any call.
+    struct Defines(&'static str, Vec<MethodDef>);
+
+    #[async_trait::async_trait]
+    impl Tool for Defines {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn definitions(&self) -> Vec<MethodDef> {
+            self.1.clone()
+        }
+
+        async fn call(&mut self, call: Use) -> tool::Result {
+            call.result(self.0)
+        }
+    }
+
+    fn names(prompt: &Prompt) -> Vec<&str> {
+        prompt.tools.iter().flatten().map(MethodDef::name).collect()
+    }
+
+    /// What the API runs, and `wait`, stay on a prompt, and the box's client
+    /// tools replace what was there, on the first run and the next.
+    #[tokio::test]
+    async fn prepare_keeps_what_is_not_the_boxs_to_answer() {
+        use crate::tool::{CustomMethodDef, McpToolset, Wait, WebSearch};
+
+        let custom = |name: &'static str| CustomMethodDef::simple(name, "x");
+        let seeded = Prompt::default()
+            .add_tool(custom("stale"))
+            .add_tool(WebSearch::default().max_uses(2))
+            .add_tool(McpToolset::new("lookup").allow(["a"]))
+            .add_tool(Wait::default());
+        let mut toolbox =
+            ToolBox::flat().add(Defines("a", vec![custom("lookup").into()]));
+        let mut prompt = seeded.clone();
+        toolbox.prepare(&mut prompt).await.unwrap();
+        // `lookup` the server and `lookup` the tool are not one.
+        assert_eq!(names(&prompt), ["web_search", "lookup", "wait", "lookup"]);
+        assert_eq!(
+            prompt.tools.as_ref().unwrap()[..3],
+            seeded.tools.unwrap()[1..]
+        );
+        let once = prompt.clone();
+        toolbox.prepare(&mut prompt).await.unwrap();
+        assert_eq!(prompt, once);
+
+        // None to keep: just the box's, if that is none at all.
+        let mut plain = Prompt::default();
+        ToolBox::new().prepare(&mut plain).await.unwrap();
+        assert_eq!(plain.tools, Some(vec![]));
+    }
+
+    /// One name, two tools: neither is picked in silence. The same tool in
+    /// both is one, wherever its cache marker is.
+    #[tokio::test]
+    async fn prepare_refuses_two_tools_of_one_name() {
+        use crate::tool::{McpToolset, WebSearch};
+
+        let search = || WebSearch::default().max_uses(2);
+        let ours: Vec<MethodDef> =
+            vec![search().into(), McpToolset::new("wiki").into()];
+        let mut toolbox = ToolBox::new().add(Defines("web", ours));
+        // No call to either comes to the box.
+        assert_eq!(toolbox.method_names().len(), 0);
+
+        let mut same = Prompt::default().add_tool(search().cache());
+        toolbox.prepare(&mut same).await.unwrap();
+        assert_eq!(names(&same), ["web_search", "wiki"]);
+
+        for other in [
+            MethodDef::from(search().max_uses(3)),
+            McpToolset::new("wiki").deny(["a"]).into(),
+        ] {
+            let name = other.name().to_owned();
+            let mut prompt = Prompt::default().add_tool(other);
+            let before = prompt.clone();
+            let error = toolbox.prepare(&mut prompt).await.unwrap_err();
+            assert!(error.to_string().contains(&format!("`{name}`")));
+            assert_eq!(prompt, before);
+        }
+    }
+
+    /// A toolset's calls route by its name, not their member's, and the
+    /// result says whose it is even if the tool forgot.
+    #[cfg(all(feature = "computer", feature = "browser"))]
+    #[tokio::test]
+    async fn toolset_calls_route_by_toolset() {
+        use crate::tool::{BrowserToolset, ComputerToolset};
+
+        struct Client(&'static str, MethodDef);
+
+        #[async_trait::async_trait]
+        impl Tool for Client {
+            fn name(&self) -> &str {
+                self.0
+            }
+
+            fn definitions(&self) -> Vec<MethodDef> {
+                vec![self.1.clone()]
+            }
+
+            async fn call(&mut self, call: Use) -> tool::Result {
+                tool::Result::new(call.id, self.0)
+            }
+        }
+
+        let desktop = Client("desktop", ComputerToolset::latest().into());
+        let web = Client("web", BrowserToolset::latest().into());
+        // Nested, to check that a member's name survives the descent.
+        let mut toolbox = ToolBox::new()
+            .add(ToolBox::named("inner").unwrap().add(desktop))
+            .add(web);
+        for (toolset, answer) in [("computer", "desktop"), ("browser", "web")] {
+            let call = Use::new("screenshot", serde_json::json!({}))
+                .with_id("id")
+                .with_toolset_name(toolset);
+            let result = toolbox.call(call).await;
+            assert_eq!(result.content, answer.into());
+            assert_eq!(result.toolset_name.as_deref(), Some(toolset));
+        }
+        // An unknown toolset's member is not some tool of that name.
+        let call = Use::new("computer", serde_json::json!({}))
+            .with_toolset_name("fridge");
+        let result = toolbox.call(call).await;
+        assert!(result.is_error());
+        assert_eq!(result.toolset_name.as_deref(), Some("fridge"));
     }
 
     #[tokio::test]
@@ -900,7 +1104,7 @@ mod tests {
         let result = toolbox
             .call(Use::new(advertised, serde_json::json!({})).with_id("id"))
             .await;
-        assert!(!result.is_error, "nested call did not route: {result:?}");
+        assert!(!result.is_error(), "nested call did not route: {result:?}");
         assert_eq!(result.content, "Tool called".into());
     }
 
@@ -934,6 +1138,7 @@ mod tests {
                 let _ = mailbox.send(
                     crate::prompt::message::Content::text("ping"),
                     vec![crate::prompt::message::Role::User],
+                    None,
                 );
             }
             Ok(())
@@ -1017,6 +1222,8 @@ mod tests {
                 cache_control: None,
                 strict: None,
                 defer_loading: None,
+                eager_input_streaming: None,
+                input_examples: None,
                 allowed_callers: None,
             })]
         }

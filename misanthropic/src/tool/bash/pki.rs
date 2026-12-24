@@ -150,10 +150,10 @@ mod tests {
         reqwest::Certificate::from_pem(pki.ca_pem.as_bytes())
             .expect("ca cert loads");
         reqwest::Client::builder()
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap(),
+            .tls_certs_only([reqwest::Certificate::from_pem(
+                pki.ca_pem.as_bytes(),
             )
-            .tls_built_in_root_certs(false)
+            .unwrap()])
             .identity(
                 reqwest::Identity::from_pem(pki.client_identity_pem.as_bytes())
                     .unwrap(),

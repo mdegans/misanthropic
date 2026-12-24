@@ -23,11 +23,11 @@ to start.
 | `--model NAME` | Override the prompt's model (announced). A fresh chat is on `claude-haiku-5-5`. |
 | `--max-tokens N` | Override the generation budget per request. |
 | `--tool-choice auto\|any\|none\|method:NAME` | Override the tool choice, keeping the tool definitions. A loaded prompt with tools defaults to `none`. |
-| `--clear-tools` | Strip the tools and tool choice. |
+| `--clear-tools` | Strip the tools, tool choice and MCP servers. |
 | `--recap N` | Loaded messages shown (default 1). |
 | `--show-opening` | Let the recap reach a loaded prompt's opening message. |
 | `--max-tool-calls N` | Client tool rounds per message (default 8). A server tool's pause is resumed and does not count. |
-| `--dump [BASE]` | Save to `BASE.<timestamp>.json` (mode 0600) after every message's exchange, as the conversation then stands. BASE defaults to the loaded file's name, or `chat`, in the current directory. |
+| `--dump [BASE]` | Save to `BASE.<timestamp>.json` (mode 0600) after every message's exchange, as the conversation then stands. BASE defaults to the loaded file's name, or `chat`, in the current directory. The tokens of MCP servers are left out. |
 | `--show-system` | Offer a toggle showing the system prompt. |
 | `--show-thinking`, `--print-tool-calls` | Send thinking, or tool calls and results, to the page. Without them none is sent. |
 | `--log-level` | This program's log level (default `info`). |
