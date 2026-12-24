@@ -57,9 +57,7 @@ async fn run(name: &str) {
 
     let client = client(&url);
     // Room for a local model's thinking; a row may still tighten it.
-    let base = Prompt::default()
-        .model(model)
-        .max_tokens(std::num::NonZeroU32::new(16_384).unwrap());
+    let base = Prompt::default().model(model).max_tokens(16_384);
     let run = drive(&row, Checked::new(client), base).await;
 
     assert_anthropic_shaped(&run);
@@ -73,6 +71,7 @@ fn assert_anthropic_shaped(run: &Run) {
     for (n, reply) in run.log.received.iter().enumerate() {
         let stop = reply
             .stop_reason
+            .as_ref()
             .unwrap_or_else(|| panic!("response {n} has no stop_reason"));
         assert!(!reply.id.is_empty(), "response {n} has no id");
         let calls = reply.inner.content.tool_uses().count();
@@ -88,12 +87,12 @@ fn assert_anthropic_shaped(run: &Run) {
         }
         assert_eq!(
             reply.stop_sequence.is_some(),
-            stop == StopReason::StopSequence,
+            *stop == StopReason::StopSequence,
             "response {n}: stop_sequence {:?} with {stop:?}",
             reply.stop_sequence
         );
         assert!(
-            stop == StopReason::MaxTokens || !reply.inner.content.is_empty(),
+            *stop == StopReason::MaxTokens || !reply.inner.content.is_empty(),
             "response {n}: an empty {stop:?} turn"
         );
         let counts = reply.usage.counts;

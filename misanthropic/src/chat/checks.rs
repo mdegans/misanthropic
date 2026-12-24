@@ -38,10 +38,28 @@ fn render(prompt: &Prompt) -> String {
 }
 
 /// Whether `tail` is a turn only the model can follow: anything but an
-/// assistant turn, or an assistant turn paused on a server tool.
-fn awaits_model(tail: &Message) -> bool {
-    tail.role != Role::Assistant
+/// assistant turn, or an assistant turn paused on a server tool or on an
+/// unsigned (threshold) compaction. A resumption token stands for a turn that
+/// is still the model's, whatever it ends in.
+fn awaits_model(prompt: &Prompt, tail: &Message) -> bool {
+    has_token(prompt)
+        || tail.role != Role::Assistant
         || tail.unfinished_server_tool_uses().next().is_some()
+        || matches!(
+            tail.content.last(),
+            Some(Block::Compaction {
+                signature: None,
+                ..
+            })
+        )
+}
+
+/// Whether `prompt` continues a paused turn by its token.
+fn has_token(prompt: &Prompt) -> bool {
+    prompt
+        .resumption
+        .as_ref()
+        .is_some_and(|r| r.token().is_some())
 }
 
 /// Assert legal turn order and that no turn is empty — the API rejects an
@@ -54,7 +72,10 @@ fn assert_well_formed(prompt: &Prompt) {
         panic!("illegal turn order: {error}\n{}", render(prompt));
     }
     assert!(
-        prompt.messages.iter().all(|m| !m.content.is_empty()),
+        prompt
+            .messages
+            .iter()
+            .all(|m| !m.content.is_empty() || m.is_directive()),
         "an empty turn:\n{}",
         render(prompt)
     );
@@ -68,16 +89,18 @@ fn assert_well_formed(prompt: &Prompt) {
 pub(crate) fn assert_request_legal(prompt: &Prompt) {
     assert_well_formed(prompt);
     let tail = prompt
-        .messages
-        .last()
+        .last_turn()
         .unwrap_or_else(|| panic!("a request with no messages"));
     assert!(
-        awaits_model(tail),
+        awaits_model(prompt, tail),
         "the request's tail doesn't await the model:\n{}",
         render(prompt)
     );
     assert!(
-        tail.role != Role::Assistant || tail.tool_uses().next().is_none(),
+        tail.role != Role::Assistant
+            || tail.tool_uses().next().is_none()
+            // A resumable turn's calls wait until it is over.
+            || has_token(prompt),
         "the request's tail carries unanswered client calls:\n{}",
         render(prompt)
     );
@@ -102,14 +125,14 @@ pub(crate) fn assert_request_legal(prompt: &Prompt) {
 /// [`chat::Error`]: super::Error
 pub(crate) fn assert_handback_legal(prompt: &Prompt) {
     assert_well_formed(prompt);
-    let Some(tail) = prompt.messages.last() else {
+    let Some(tail) = prompt.last_turn() else {
         return; // nothing yet: any beat may open it
     };
-    if awaits_model(tail) {
+    if awaits_model(prompt, tail) {
         return assert_request_legal(prompt);
     }
     let beat = Message::from((Role::User, "next"));
-    if let Err(error) = tail.may_precede(&beat) {
+    if let Err(error) = tail.may_precede_if(&beat, prompt.is_resumable()) {
         panic!("the next beat can't follow the hand-back: {error}");
     }
 }
@@ -122,13 +145,13 @@ pub(crate) fn assert_in_flight_paused(
     prompt: &Prompt,
     received: &[response::Message],
 ) {
-    let Some(tail) = prompt.messages.last() else {
+    let Some(tail) = prompt.last_turn() else {
         return;
     };
     for id in tail.unfinished_server_tool_uses() {
         let from = received.iter().rev().find(|response| {
             response.inner.content.iter().any(|block| {
-                matches!(block, Block::ServerToolUse { call } if call.id == id)
+                block.server_side_use().is_some_and(|call| call.id == id)
             })
         });
         if let Some(response) = from {
@@ -148,12 +171,18 @@ pub(crate) fn assert_in_flight_paused(
 /// can't lean on a resume answering the tail first.
 pub(crate) fn assert_beat_may_follow(prompt: &Prompt) {
     assert_well_formed(prompt);
-    let Some(tail) = prompt.messages.last() else {
+    let Some(tail) = prompt.last_turn() else {
         return;
     };
+    assert_eq!(
+        prompt.unfinished_server_tool_uses(),
+        Vec::<&str>::new(),
+        "the next beat would come between a server tool and its result:\n{}",
+        render(prompt)
+    );
     let beat = Message::from((Role::User, "next"));
     if tail.role != Role::User
-        && let Err(error) = tail.may_precede(&beat)
+        && let Err(error) = tail.may_precede_if(&beat, prompt.is_resumable())
     {
         panic!(
             "the next beat can't follow an Ok hand-back: {error}\n{}",
@@ -178,13 +207,13 @@ pub(crate) struct Log {
 }
 
 impl Log {
-    /// The received responses' token counts, summed — what a
+    /// What the received responses are billed, summed — what a
     /// [`track_usage`](super::Chat::track_usage) sink should hold.
     pub(crate) fn usage(&self) -> TokenCounts {
         self.received
             .iter()
             .fold(TokenCounts::default(), |mut sum, r| {
-                sum += r.usage.counts;
+                sum += r.usage.billed();
                 sum
             })
     }

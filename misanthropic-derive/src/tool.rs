@@ -4,7 +4,9 @@
 //! with marker attributes; this macro keeps those fns untouched and generates,
 //! around them:
 //! - one zero-sized `Method` wrapper per `#[method]` fn that **delegates** to
-//!   it (`state.push(args).await`) — no body rewriting, so nothing is fragile;
+//!   it (`state.push(args).await`) — no body rewriting, so nothing is fragile.
+//!   One with a `#[call_id]` parameter gets an `ErasedMethod` wrapper instead,
+//!   which sees the whole `Use` (`state.run(args, call.id).await`);
 //! - an `impl ToolArgs` for each method's `Args` type (name from the fn ident,
 //!   description from its doc comment);
 //! - with `schema-order-check`, a `#[cfg(test)]` test per method that builds
@@ -19,10 +21,10 @@
 //! Generated code names everything by absolute `::misanthropic::…` path.
 
 use proc_macro2::{Span, TokenStream};
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::{
     Attribute, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, LitStr, Signature,
-    Type, parse::Parser,
+    Type, parse::Parser, spanned::Spanned,
 };
 
 use crate::util::{doc_string, parse_allowed_callers, parse_bool_flag};
@@ -38,6 +40,9 @@ const MARKERS: &[&str] = &[
     "save_json",
     "load_json",
 ];
+
+/// Marks the parameter of a `#[method]` fn that receives its call's id.
+const CALL_ID: &str = "call_id";
 
 /// Expand `#[tool(attr)] item`.
 ///
@@ -83,6 +88,7 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
     let mut lifecycle = Lifecycle::default();
     for item in &item_impl.items {
         if let ImplItem::Fn(f) = item {
+            refuse_stray_call_id(f)?;
             for marker in MARKERS.iter().filter(|m| has_marker(&f.attrs, m)) {
                 match *marker {
                     "method" => methods.push(MethodInfo::parse(f)?),
@@ -109,6 +115,12 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
         let defer = m
             .defer_loading
             .map(|v| quote! { const DEFER_LOADING: bool = #v; });
+        let eager = m.eager_input_streaming.map(|v| {
+            quote! {
+                const EAGER_INPUT_STREAMING: ::core::option::Option<bool> =
+                    ::core::option::Option::Some(#v);
+            }
+        });
         // Method-level `strict` overrides the tool-level default.
         let strict = m
             .strict
@@ -126,6 +138,30 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
             }
         });
 
+        let handler = if m.params.iter().any(Param::is_call_id) {
+            erased_method(m, &wrapper, &self_ty, &ig, wc)
+        } else {
+            quote! {
+                #[automatically_derived]
+                #[::misanthropic::__derive::async_trait::async_trait]
+                impl #ig ::misanthropic::tool::Method<#self_ty>
+                    for #wrapper #wc
+                {
+                    type Args = #args_ty;
+                    async fn run(
+                        &self,
+                        state: &mut #self_ty,
+                        args: #args_ty,
+                    ) -> ::core::result::Result<
+                        ::misanthropic::prompt::message::Content,
+                        ::misanthropic::prompt::message::Content,
+                    > {
+                        state.#fn_ident(args).await
+                    }
+                }
+            }
+        };
+
         let order_test = order_test(&self_ident, m);
         wrappers.push(quote! {
             #order_test
@@ -139,25 +175,12 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
                 const NAME: &'static str = #name;
                 const DESCRIPTION: &'static str = #desc;
                 #defer
+                #eager
                 #strict
                 #allowed
             }
 
-            #[automatically_derived]
-            #[::misanthropic::__derive::async_trait::async_trait]
-            impl #ig ::misanthropic::tool::Method<#self_ty> for #wrapper #wc {
-                type Args = #args_ty;
-                async fn run(
-                    &self,
-                    state: &mut #self_ty,
-                    args: #args_ty,
-                ) -> ::core::result::Result<
-                    ::misanthropic::prompt::message::Content,
-                    ::misanthropic::prompt::message::Content,
-                > {
-                    state.#fn_ident(args).await
-                }
-            }
+            #handler
         });
         wrapper_idents.push(wrapper);
     }
@@ -275,6 +298,55 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
     })
 }
 
+/// The wrapper impl of a `#[method]` fn with a `#[call_id]` parameter:
+/// `ErasedMethod` itself, the one trait whose handler sees the `Use`. The
+/// wrapper has no `Method` impl, so the blanket one doesn't overlap.
+fn erased_method(
+    m: &MethodInfo,
+    wrapper: &Ident,
+    self_ty: &Type,
+    ig: &syn::ImplGenerics,
+    wc: Option<&syn::WhereClause>,
+) -> TokenStream {
+    let args_ty = &m.args_ty;
+    let fn_ident = &m.ident;
+    let params = m.params.iter().map(|param| match param {
+        Param::Args => quote! { args },
+        // At the parameter's type, so that is where a wrong one is reported.
+        Param::CallId(span) => quote_spanned! { *span => call.id },
+    });
+    quote! {
+        #[automatically_derived]
+        #[::misanthropic::__derive::async_trait::async_trait]
+        impl #ig ::misanthropic::tool::ErasedMethod<#self_ty>
+            for #wrapper #wc
+        {
+            fn name(&self) -> &'static str {
+                <#args_ty as ::misanthropic::tool::ToolArgs>::NAME
+            }
+
+            fn definition(&self) -> ::misanthropic::tool::CustomMethodDef {
+                <#args_ty as ::misanthropic::tool::ToolArgs>::definition()
+            }
+
+            async fn dispatch(
+                &self,
+                state: &mut #self_ty,
+                call: ::misanthropic::tool::Use,
+            ) -> ::core::result::Result<
+                ::misanthropic::prompt::message::Content,
+                ::misanthropic::prompt::message::Content,
+            > {
+                let args =
+                    <#args_ty as ::misanthropic::tool::ToolArgs>::from_input(
+                        call.input,
+                    )?;
+                state.#fn_ident(#(#params),*).await
+            }
+        }
+    }
+}
+
 /// With `schema-order-check`, a `#[cfg(test)]` test that builds `m`'s
 /// definition, so args declaring a required field after an optional one fail
 /// the author's own `cargo test` — `#[tool]` can't see the struct's fields to
@@ -337,14 +409,16 @@ fn snake_case(ident: &str) -> String {
         .join("_")
 }
 
-/// One `#[method]` fn: its name, doc, `Args` type, and optional
-/// `defer_loading` / `strict` / `allowed_callers` overrides (from
-/// `#[method(…)]`).
+/// One `#[method]` fn: its name, doc, `Args` type, parameters in order, and
+/// optional `defer_loading` / `eager_input_streaming` / `strict` /
+/// `allowed_callers` overrides (from `#[method(…)]`).
 struct MethodInfo {
     ident: Ident,
     doc: String,
     args_ty: Type,
+    params: Vec<Param>,
     defer_loading: Option<bool>,
+    eager_input_streaming: Option<bool>,
     strict: Option<bool>,
     allowed_callers: Vec<Ident>,
 }
@@ -353,14 +427,18 @@ impl MethodInfo {
     fn parse(f: &ImplItemFn) -> syn::Result<Self> {
         let MethodArgs {
             defer_loading,
+            eager_input_streaming,
             strict,
             allowed_callers,
         } = parse_method_args(&f.attrs)?;
+        let (args_ty, params) = method_params(&f.sig)?;
         Ok(Self {
             ident: f.sig.ident.clone(),
             doc: doc_string(&f.attrs),
-            args_ty: method_arg_type(&f.sig)?,
+            args_ty,
+            params,
             defer_loading,
+            eager_input_streaming,
             strict,
             allowed_callers,
         })
@@ -371,13 +449,14 @@ impl MethodInfo {
 #[derive(Default)]
 struct MethodArgs {
     defer_loading: Option<bool>,
+    eager_input_streaming: Option<bool>,
     strict: Option<bool>,
     allowed_callers: Vec<Ident>,
 }
 
-/// Parse the `#[method(…)]` attribute's keys: `defer_loading` and `strict`
-/// (bare or `= true|false`) and `allowed_callers(…)`. A bare `#[method]` has
-/// no keys.
+/// Parse the `#[method(…)]` attribute's keys: `defer_loading`,
+/// `eager_input_streaming` and `strict` (bare or `= true|false`) and
+/// `allowed_callers(…)`. A bare `#[method]` has no keys.
 fn parse_method_args(attrs: &[Attribute]) -> syn::Result<MethodArgs> {
     let mut args = MethodArgs::default();
     for attr in attrs.iter().filter(|a| a.path().is_ident("method")) {
@@ -389,6 +468,9 @@ fn parse_method_args(attrs: &[Attribute]) -> syn::Result<MethodArgs> {
             if meta.path.is_ident("defer_loading") {
                 args.defer_loading = Some(parse_bool_flag(&meta)?);
                 Ok(())
+            } else if meta.path.is_ident("eager_input_streaming") {
+                args.eager_input_streaming = Some(parse_bool_flag(&meta)?);
+                Ok(())
             } else if meta.path.is_ident("strict") {
                 args.strict = Some(parse_bool_flag(&meta)?);
                 Ok(())
@@ -398,7 +480,7 @@ fn parse_method_args(attrs: &[Attribute]) -> syn::Result<MethodArgs> {
             } else {
                 Err(meta.error(
                     "unknown `method` key; expected `defer_loading`, \
-                     `strict`, or `allowed_callers`",
+                     `eager_input_streaming`, `strict`, or `allowed_callers`",
                 ))
             }
         })?;
@@ -406,15 +488,61 @@ fn parse_method_args(attrs: &[Attribute]) -> syn::Result<MethodArgs> {
     Ok(args)
 }
 
-/// The `Args` type of a `#[method]` fn: it must take `&mut self` (or `&self`)
-/// and exactly one further typed argument.
-fn method_arg_type(sig: &Signature) -> syn::Result<Type> {
+/// What a parameter of a `#[method]` fn, after `self`, receives.
+enum Param {
+    /// The deserialized `Args`.
+    Args,
+    /// The call's id (`#[call_id]`), into a type written here.
+    CallId(Span),
+}
+
+impl Param {
+    fn is_call_id(&self) -> bool {
+        matches!(self, Self::CallId(_))
+    }
+}
+
+/// An error for a `#[call_id]` parameter of a fn that no call runs, which
+/// would otherwise be dropped in silence.
+fn refuse_stray_call_id(f: &ImplItemFn) -> syn::Result<()> {
+    let stray = f.sig.inputs.iter().find(
+        |arg| matches!(arg, FnArg::Typed(pt) if has_marker(&pt.attrs, CALL_ID)),
+    );
+    match stray {
+        Some(arg) if !has_marker(&f.attrs, "method") => {
+            Err(syn::Error::new_spanned(
+                arg,
+                "only a `#[method]` fn has a call, and so a `#[call_id]`",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The `Args` type of a `#[method]` fn and its parameters in order: it must
+/// take `&mut self` (or `&self`), exactly one `Args` and at most one
+/// `#[call_id]`.
+fn method_params(sig: &Signature) -> syn::Result<(Type, Vec<Param>)> {
     let mut has_receiver = false;
-    let mut typed = Vec::new();
+    let mut args_ty = Vec::new();
+    let mut params = Vec::new();
     for arg in &sig.inputs {
         match arg {
             FnArg::Receiver(_) => has_receiver = true,
-            FnArg::Typed(pt) => typed.push(pt),
+            FnArg::Typed(pt) if has_marker(&pt.attrs, CALL_ID) => {
+                if params.iter().any(Param::is_call_id) {
+                    return Err(syn::Error::new_spanned(
+                        pt,
+                        "a `#[method]` fn has one call, so at most one \
+                         `#[call_id]` parameter",
+                    ));
+                }
+                params.push(Param::CallId(pt.ty.span()));
+            }
+            FnArg::Typed(pt) => {
+                args_ty.push(&pt.ty);
+                params.push(Param::Args);
+            }
         }
     }
     if !has_receiver {
@@ -423,12 +551,13 @@ fn method_arg_type(sig: &Signature) -> syn::Result<Type> {
             "a `#[method]` fn must take a `self` receiver",
         ));
     }
-    match typed.as_slice() {
-        [pt] => Ok((*pt.ty).clone()),
+    match args_ty.as_slice() {
+        [ty] => Ok((Type::clone(ty), params)),
         _ => Err(syn::Error::new_spanned(
             &sig.inputs,
             "a `#[method]` fn must take exactly one argument besides `self` \
-             (its `Args` type, deriving `Deserialize` + `JsonSchema`)",
+             (its `Args` type, deriving `Deserialize` + `JsonSchema`) and an \
+             optional `#[call_id]` one",
         )),
     }
 }
@@ -568,13 +697,18 @@ fn has_marker(attrs: &[Attribute], name: &str) -> bool {
     attrs.iter().any(|a| a.path().is_ident(name))
 }
 
-/// Strip our marker attributes from every fn so the impl can be re-emitted as
-/// ordinary inherent methods.
+/// Strip our marker attributes from every fn (and its parameters) so the impl
+/// can be re-emitted as ordinary inherent methods.
 fn strip_markers(item_impl: &mut ItemImpl) {
     for item in &mut item_impl.items {
         if let ImplItem::Fn(f) = item {
             f.attrs
                 .retain(|a| !MARKERS.iter().any(|m| a.path().is_ident(m)));
+            for arg in &mut f.sig.inputs {
+                if let FnArg::Typed(pt) = arg {
+                    pt.attrs.retain(|a| !a.path().is_ident(CALL_ID));
+                }
+            }
         }
     }
 }

@@ -172,18 +172,28 @@ element as it's generated.
 
 - [x] Async but does not _directly_ depend on tokio
 - [x] Typed tool use — the `#[tool]` macro generates schemas and dispatch
-- [x] Server tools — web search, web fetch, code execution, tool search, and
-  programmatic tool calling
+- [x] Server tools — web search, web fetch, code execution, tool search, the
+  advisor, and programmatic tool calling
+- [x] The MCP connector — remote MCP servers the API calls itself
 - [x] Anthropic's client-executed tools — memory, text editor, and bash,
   with batteries included: filesystem backends and a hardened Docker
   sandbox (`mdegans/misan-bashd`)
+- [x] Computer use and browser use — the toolsets and their typed commands;
+  bring your own screen or browser
+- [x] Async tools — running and late tool results, and the wait tool (the
+  types and turn order; the loop is yours)
 - [x] Structured output (grammar-constrained JSON), few-shot examples, and
   streaming JSON (consume list elements as they're generated)
 - [x] Streaming responses with composable `FilterExt` combinators
 - [x] Extended thinking, including adaptive thinking and effort control
-- [x] Documents and citations
+- [x] Documents, search results and citations
+- [x] The Files API: upload once, refer to a file by id
+- [x] Agent Skills, and the Skills API to upload and version your own
 - [x] Prompt caching
-- [x] Batch API support
+- [x] Message Batches — submit, poll, list, cancel, and delete
+- [x] Models API, with each model's capabilities
+- [x] Context editing and compaction, at a threshold or on demand
+- [x] Server-side fallback, resumable turns, and message threads
 - [x] Image support with or without the `image` crate
 - [x] Markdown and HTML formatting of messages, including images
 - [x] Dioxus support

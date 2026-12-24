@@ -1,0 +1,62 @@
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 100,
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Get the weather.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "location": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "celsius",
+              "fahrenheit"
+            ]
+          }
+        },
+        "required": [
+          "location"
+        ]
+      }
+    },
+    {
+      "name": "db_query",
+      "description": "Run a read-only SQL query.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "sql": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sql"
+        ]
+      },
+      "defer_loading": true
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "How many rows are in the table orders? Use a tool."
+    },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "tool_addition",
+          "tool": {
+            "type": "tool_reference",
+            "name": "db_query"
+          }
+        }
+      ]
+    }
+  ]
+}

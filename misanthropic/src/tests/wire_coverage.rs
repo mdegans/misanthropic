@@ -37,14 +37,49 @@ const DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test/data");
 const INCREMENTAL_DIR: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/incremental");
 
+/// Captures for single request fields and what they change in the response:
+/// `diagnostics`, `speed`, `container`, `eager_input_streaming`.
+const FIELDS_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/fields");
+
+/// Resumable Messages (`incomplete`, `replayed`, `stop_details`).
+const RESUMPTION_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/resumption");
+
+/// Server-side fallback (`usage.iterations`).
+const FALLBACK_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/fallback");
+
+/// Thinking displays and binding controls.
+const CONTROLS_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/controls");
+
+/// Context editing and compaction: whole responses (`*.response.json`),
+/// streams, and the [`Block::Compaction`]s as block fixtures.
+const CONTEXT_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/context");
+
+/// Async tools: `wait` calls, and what the model makes of late results.
+const ASYNC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/async");
+
+/// A server call that waits for client results.
+const WAITING_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/waiting");
+
+/// Captures of the client toolsets, computer and browser use.
+const TOOLSETS_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test/data/toolsets");
+
 /// Whether a [`Block`] variant is a wire-sourced server-tool / caller-bearing
-/// block that must have a captured fixture under `test/data/server_tools/`.
+/// block (or a compaction) that must have a captured fixture under
+/// `test/data/server_tools/` (or `test/data/context/`).
 ///
 /// Exhaustive on purpose: adding a `Block` variant fails to compile until it's
 /// classified — the compile-time half of the forcing function. Blocks we *send*
-/// (`Text`/`Image`/`Document`/`ToolResult`) and model thinking output
-/// (`Thought`/`RedactedThought`, covered by the top-level stream fixtures) are
-/// not server-tool wire shapes.
+/// (`Text`/`Image`/`Document`/`SearchResult`/`ContainerUpload`/`ToolResult`/
+/// `BrowserState`)
+/// and model thinking output (`Thought`/`RedactedThought`, covered by the
+/// top-level stream fixtures) are not server-tool wire shapes.
 fn needs_fixture(kind: BlockKind) -> bool {
     match kind {
         BlockKind::ServerToolUse
@@ -55,13 +90,32 @@ fn needs_fixture(kind: BlockKind) -> bool {
         | BlockKind::ToolReference
         | BlockKind::CodeExecutionToolResult
         | BlockKind::BashCodeExecutionToolResult
-        | BlockKind::TextEditorCodeExecutionToolResult => true,
+        | BlockKind::TextEditorCodeExecutionToolResult
+        | BlockKind::Compaction
+        | BlockKind::McpToolUse
+        | BlockKind::McpToolResult
+        | BlockKind::McpToolListing
+        | BlockKind::AdvisorToolResult => true,
         BlockKind::Text
         | BlockKind::Thought
         | BlockKind::RedactedThought
         | BlockKind::Image
         | BlockKind::Document
-        | BlockKind::ToolResult => false,
+        | BlockKind::SearchResult
+        | BlockKind::ContainerUpload
+        | BlockKind::BrowserState
+        | BlockKind::ToolResult
+        // Only a refusal makes one, and we don't provoke those: its shape is
+        // the docs' (`fallback/answered.docs.json`), accepted live in a
+        // request (2026-12-23).
+        | BlockKind::Fallback
+        // We send these; a response only quotes them, in a compaction's
+        // `tool_changes`.
+        | BlockKind::ToolAddition
+        | BlockKind::ToolRemoval
+        // Any fixture that is one is a shape to model: see
+        // `no_fixture_is_unknown`.
+        | BlockKind::Other => false,
     }
 }
 
@@ -82,21 +136,35 @@ fn caller_needs_fixture(kind: KnownCallerKind) -> bool {
 /// `(file_name, contents)` for every non-streaming block fixture (`*.json`,
 /// excluding the streaming `*.sse.stream.jsonl`), sorted for stable reports.
 fn block_fixtures() -> Vec<(String, String)> {
-    read_fixtures(DIR, |name| {
+    let mut out = read_fixtures(DIR, |name| {
         name.ends_with(".json") && !name.ends_with(".sse.stream.jsonl")
-    })
+    });
+    out.extend(read_fixtures(CONTEXT_DIR, |name| {
+        name.ends_with(".json") && !name.ends_with(".response.json")
+    }));
+    out
 }
 
 /// `(file_name, contents)` for every streaming fixture (`*.sse.stream.jsonl`),
-/// from `server_tools/`, `incremental/`, and the data root (legacy captures).
+/// from every directory of them and the data root (legacy captures).
 fn stream_fixtures() -> Vec<(String, String)> {
     let mut out = read_fixtures(DIR, |n| n.ends_with(".sse.stream.jsonl"));
     out.extend(read_fixtures(DATA_DIR, |n| {
         n.ends_with(".sse.stream.jsonl")
     }));
-    out.extend(read_fixtures(INCREMENTAL_DIR, |n| {
-        n.ends_with(".sse.stream.jsonl")
-    }));
+    for dir in [
+        INCREMENTAL_DIR,
+        FIELDS_DIR,
+        RESUMPTION_DIR,
+        FALLBACK_DIR,
+        CONTEXT_DIR,
+        CONTROLS_DIR,
+        ASYNC_DIR,
+        TOOLSETS_DIR,
+        WAITING_DIR,
+    ] {
+        out.extend(read_fixtures(dir, |n| n.ends_with(".sse.stream.jsonl")));
+    }
     out.sort();
     out
 }
@@ -135,6 +203,12 @@ fn block_fixtures_round_trip_and_are_wire() {
                          wire-sourced server-tool block — misfiled?"
                     ));
                 }
+                if !block.is_modeled() {
+                    problems.push(format!(
+                        "  {name}: its content is an `Other`, which round-trips \
+                         anything — model the shape"
+                    ));
+                }
             }
         }
     }
@@ -144,6 +218,31 @@ fn block_fixtures_round_trip_and_are_wire() {
         problems.len(),
         problems.join("\n"),
     );
+}
+
+/// The toolset captures that are whole responses, or the API's refusals.
+#[test]
+fn toolset_responses_round_trip() {
+    use crate::{client::AnthropicError, response::Message};
+
+    let responses =
+        read_fixtures(TOOLSETS_DIR, |n| n.ends_with(".response.json"));
+    assert!(!responses.is_empty());
+    for (name, json) in responses {
+        if let Err(e) = roundtrip_checked::<Message>(&json) {
+            panic!("{name}: {e}");
+        }
+    }
+    for (name, json) in
+        read_fixtures(TOOLSETS_DIR, |n| n.ends_with(".error.json"))
+    {
+        let body: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let error = serde_json::from_value(body["error"].clone()).unwrap();
+        assert!(
+            matches!(error, AnthropicError::InvalidRequest { .. }),
+            "{name}: {error}"
+        );
+    }
 }
 
 /// The reverse check — the forcing function. Every wire-sourced `BlockKind` is
@@ -211,6 +310,138 @@ fn every_known_caller_has_a_fixture() {
     );
 }
 
+/// No capture may hold anything the crate doesn't know: an `Other` round-trips
+/// whatever it is, so the other gates would let a new shape through.
+#[test]
+fn no_fixture_is_unknown() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).expect("fixture dir exists") {
+            let path = entry.expect("readable dir entry").path();
+            match path.is_dir() {
+                true => walk(&path, out),
+                false => out.push(path),
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    walk(DATA_DIR.as_ref(), &mut paths);
+    paths.sort();
+
+    let (mut checked, mut problems) = (0, Vec::new());
+    for path in paths {
+        let name = path.strip_prefix(DATA_DIR).unwrap().display();
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue; // a PDF
+        };
+        let values: Vec<serde_json::Value> = match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+        {
+            Some("json") => serde_json::from_str(&text).into_iter().collect(),
+            // SSE frames, wrapped or not, and batch results.
+            Some("jsonl" | "txt") => text
+                .lines()
+                .map(|line| line.strip_prefix("data: ").unwrap_or(line))
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect(),
+            _ => continue,
+        };
+        for value in values {
+            let found = unknowns(&value);
+            checked += found.0;
+            problems
+                .extend(found.1.iter().map(|what| format!("  {name}: {what}")));
+        }
+    }
+    assert!(checked >= 1000, "only {checked} things checked");
+    assert!(
+        problems.is_empty(),
+        "captured, but not modeled:\n{}",
+        problems.join("\n"),
+    );
+}
+
+/// How many blocks and events there are anywhere in a fixture, and the
+/// unknown ones. Found by where they are in the JSON, not by parsing the
+/// whole, which a request or an error would not.
+fn unknowns(value: &serde_json::Value) -> (usize, Vec<String>) {
+    use serde_json::Value;
+
+    use crate::stream::Event;
+
+    fn check<T: serde::de::DeserializeOwned>(
+        value: &Value,
+        unknown: impl Fn(&T) -> bool,
+        out: &mut (usize, Vec<String>),
+    ) {
+        out.0 += 1;
+        match T::deserialize(value) {
+            Ok(parsed) if !unknown(&parsed) => {}
+            _ => out.1.push(value["type"].to_string()),
+        }
+    }
+
+    fn walk(value: &Value, out: &mut (usize, Vec<String>)) {
+        match value {
+            Value::Array(values) => values.iter().for_each(|v| walk(v, out)),
+            Value::Object(object) => {
+                let is_event = object.get("type").is_some_and(|tag| {
+                    let tag = tag.as_str().unwrap_or_default();
+                    (tag.starts_with("message_") && tag != "message_batch")
+                        // Not a citation's `content_block_location`.
+                        || (tag.starts_with("content_block_")
+                            && !tag.ends_with("_location"))
+                        || tag == "ping"
+                }) && !object.contains_key("message_batch_id");
+                if is_event {
+                    let unknown = |event: &Event| event.unknown().is_some();
+                    check::<Event>(value, unknown, out);
+                }
+                // A turn's content.
+                if object.contains_key("role")
+                    && let Some(blocks) =
+                        object.get("content").and_then(Value::as_array)
+                {
+                    for block in blocks {
+                        check::<Block>(block, |b| !b.is_modeled(), out);
+                    }
+                }
+                object.values().for_each(|v| walk(v, out));
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = (0, vec![]);
+    if let Some(event) = value.get("Ok").filter(|event| event.is_object()) {
+        // A wrapped frame is an event, whatever its `type`.
+        check::<Event>(event, |event| event.unknown().is_some(), &mut out);
+    }
+    walk(value, &mut out);
+    out
+}
+
+/// The gate itself: it reports an unknown block, event and delta.
+#[test]
+fn the_unknown_gate_fails_on_drift() {
+    for drift in [
+        r#"{"role":"assistant","content":[{"type":"connector_text","text":"x"}]}"#,
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"new"}]}]}"#,
+        r#"{"role":"assistant","content":[{"type":"mcp_tool_result","tool_use_id":"t","is_error":false,"content":[{"type":"new"}]}]}"#,
+        r#"{"role":"assistant","content":[{"type":"advisor_tool_result","tool_use_id":"t","content":{"type":"new"}}]}"#,
+        r#"{"role":"system","content":[{"type":"tool_addition","tool":{"type":"new"}}]}"#,
+        r#"{"Ok":{"type":"brand_new_event"}}"#,
+        r#"{"Ok":{"type":"content_block_start","index":0,"content_block":{"type":"new"}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"new_delta"}}"#,
+    ] {
+        let value = serde_json::from_str(drift).unwrap();
+        assert!(!unknowns(&value).1.is_empty(), "{drift}");
+    }
+    let known = r#"{"Ok":{"type":"ping"}}"#;
+    let value = serde_json::from_str(known).unwrap();
+    assert!(unknowns(&value).1.is_empty());
+}
+
 /// Every streaming fixture round-trips per line (one report for all bad lines).
 /// Vacuous until streaming fixtures are captured (see
 /// [`streaming_block_coverage`]).
@@ -259,7 +490,10 @@ fn streaming_block_coverage() {
         .filter_map(|event| match event {
             crate::stream::Event::ContentBlockStart {
                 content_block, ..
-            } => Some(BlockKind::from(&content_block)),
+            } => {
+                assert!(content_block.is_modeled(), "{content_block:?}");
+                Some(BlockKind::from(&content_block))
+            }
             _ => None,
         })
         .collect();

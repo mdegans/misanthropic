@@ -1,0 +1,1 @@
+{"type":"mcp_tool_result","tool_use_id":"mcptoolu_01TqWoCmiBLXfEZE2Tyry58P","is_error":true,"content":[{"type":"text","text":"Error fetching wiki for serde-rs/this-does-not-exist-zz: Repository not found. Visit https://deepwiki.com/serde-rs/this-does-not-exist-zz to index it."}]}

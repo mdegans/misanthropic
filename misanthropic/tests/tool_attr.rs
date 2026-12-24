@@ -5,6 +5,8 @@
 //! same path a real tool takes in a `ToolBox`.
 #![cfg(feature = "derive")]
 
+use std::borrow::Cow;
+
 use misanthropic::{
     Prompt,
     prompt::message::Content,
@@ -39,7 +41,7 @@ impl Calc {
     }
 
     /// Reset the accumulator.
-    #[method(defer_loading, strict)]
+    #[method(defer_loading, eager_input_streaming, strict)]
     async fn reset(&mut self, _args: Reset) -> Result<Content, Content> {
         self.acc = 0;
         Ok("reset".into())
@@ -168,8 +170,8 @@ fn method_defer_loading_attribute_flows_through() {
 // `defer_loading` test above.
 #[allow(clippy::assertions_on_constants)]
 fn method_strict_attribute_flows_through() {
-    // `#[method(defer_loading, strict)]` on `reset` marks only that method
-    // strict; `add` (no `strict` key, no tool-level default) is left lax.
+    // The `strict` key on `reset` marks only that method strict; `add` (no
+    // `strict` key, no tool-level default) is left lax.
     assert!(!<Add as ToolArgs>::STRICT);
     assert!(<Reset as ToolArgs>::STRICT);
 
@@ -184,6 +186,15 @@ fn method_strict_attribute_flows_through() {
     };
     assert_eq!(strict("Calc__add"), None);
     assert_eq!(strict("Calc__reset"), Some(true));
+}
+
+#[test]
+fn method_eager_input_streaming_attribute_flows_through() {
+    assert_eq!(<Add as ToolArgs>::definition().eager_input_streaming, None);
+    assert_eq!(
+        <Reset as ToolArgs>::definition().eager_input_streaming,
+        Some(true)
+    );
 }
 
 // A tool-level `strict` applies to every method; a method-level
@@ -277,12 +288,12 @@ async fn dispatches_both_methods() {
     let r = calc
         .call(use_call("Calc__add", serde_json::json!({"x": 2, "y": 3})))
         .await;
-    assert!(!r.is_error, "{}", r.content);
+    assert!(!r.is_error(), "{}", r.content);
     assert_eq!(r.content.to_string(), "5");
     assert_eq!(calc.0.acc, 5);
 
     let r = calc.call(use_call("reset", serde_json::json!({}))).await;
-    assert!(!r.is_error, "{}", r.content);
+    assert!(!r.is_error(), "{}", r.content);
     assert_eq!(calc.0.acc, 0);
 }
 
@@ -295,7 +306,7 @@ async fn arg_validation_error_is_reported() {
             serde_json::json!({"x": "nope", "y": 3}),
         ))
         .await;
-    assert!(r.is_error);
+    assert!(r.is_error());
     assert!(r.content.to_string().contains("Invalid arguments"));
 }
 
@@ -331,7 +342,7 @@ async fn generic_tool_defaults_name_to_ident() {
     let r = holder
         .call(use_call("Holder__put", serde_json::json!({"v": "x"})))
         .await;
-    assert!(!r.is_error, "{}", r.content);
+    assert!(!r.is_error(), "{}", r.content);
     assert_eq!(holder.0.items.len(), 1);
 }
 
@@ -372,6 +383,72 @@ impl SonarB {
     }
 }
 
+// Methods that take their call's id, in either position, on a generic tool.
+#[derive(Deserialize, JsonSchema)]
+struct Start {
+    job: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Stop {}
+
+#[derive(Default)]
+struct Jobs<T> {
+    started: Vec<(String, Cow<'static, str>)>,
+    _marker: std::marker::PhantomData<T>,
+}
+
+#[tool(name = "jobs")]
+impl<T: Send + Sync + 'static> Jobs<T> {
+    /// Start a job.
+    #[method(strict)]
+    async fn start(
+        &mut self,
+        args: Start,
+        #[call_id] id: Cow<'static, str>,
+    ) -> Result<Content, Content> {
+        self.started.push((args.job, id));
+        Ok("started".into())
+    }
+
+    /// Stop every job.
+    #[method]
+    async fn stop(
+        &mut self,
+        #[call_id] id: Cow<'static, str>,
+        _args: Stop,
+    ) -> Result<Content, Content> {
+        Err(format!("{id}: not stopped").into())
+    }
+}
+
+#[tokio::test]
+async fn call_id_parameters_get_the_calls_id() {
+    let mut jobs = Jobs::<u8>::default();
+    let defs = jobs.definitions();
+    let start = defs[0].as_method().unwrap();
+    assert_eq!((&*start.name, start.strict), ("jobs__start", Some(true)));
+    assert!(!start.schema.to_string().contains("id"), "{}", start.schema);
+
+    let call = use_call("jobs__start", serde_json::json!({"job": "build"}));
+    let r = jobs.call(call.with_id("toolu_7")).await;
+    assert_eq!((r.is_error(), &*r.tool_use_id), (false, "toolu_7"));
+    assert_eq!(jobs.started, [("build".into(), "toolu_7".into())]);
+
+    let call = use_call("jobs__stop", serde_json::json!({}));
+    let r = jobs.call(call.with_id("toolu_8")).await;
+    assert!(r.is_error());
+    assert_eq!(r.content.to_string(), "toolu_8: not stopped");
+
+    // Bad arguments read as they do for any method.
+    let r = jobs
+        .call(use_call("jobs__start", serde_json::json!({"job": 1})))
+        .await;
+    assert!(r.is_error());
+    let text = r.content.to_string();
+    assert!(text.starts_with("Invalid arguments at `job`:"), "{text}");
+}
+
 #[test]
 // Pins a compile-time associated const, like `DEFER_LOADING` above.
 #[allow(clippy::assertions_on_constants)]
@@ -405,7 +482,7 @@ async fn flat_tool_in_flat_toolbox_is_bare_end_to_end() {
 
     // The model emits exactly the installed name; it must route.
     let r = tools.call(use_call("ping", serde_json::json!({}))).await;
-    assert!(!r.is_error, "{}", r.content);
+    assert!(!r.is_error(), "{}", r.content);
     assert_eq!(r.content.to_string(), "pong");
 }
 
@@ -430,7 +507,7 @@ async fn flat_tool_in_default_toolbox_keeps_the_box_segment() {
     let r = tools
         .call(use_call("toolbox__ping", serde_json::json!({})))
         .await;
-    assert!(!r.is_error, "{}", r.content);
+    assert!(!r.is_error(), "{}", r.content);
 }
 
 #[test]

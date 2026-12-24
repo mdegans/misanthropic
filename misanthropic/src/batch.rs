@@ -1,18 +1,65 @@
-//! Batch [`Prompts`] and [`Batch`] responses.
+//! Batch [`Prompts`] and [`Batch`] responses, for [Message Batches]: many
+//! prompts in one submission, at half the price, answered within 24 hours.
 //!
 //! Generic over the prompt type `P: Serialize` so callers can submit
 //! [`Prompt`], [`CachedPrompt`], or any other serializable prompt wrapper
 //! without conversion.
 //!
+//! ```no_run
+//! use futures::TryStreamExt;
+//! use misanthropic::{Client, Prompt, batch::{Batch, BatchResult}};
+//!
+//! # async fn run(client: Client) -> Result<(), Box<dyn std::error::Error>> {
+//! let prompts = ["Hi!", "Hello?"].map(Prompt::user);
+//! let pending = client.batch(prompts).await?;
+//!
+//! // Changed your mind? What has finished by then is kept.
+//! client.batch_cancel(&pending).await?;
+//!
+//! // Poll every so often until the results are in.
+//! if let Batch::Ready(ready) = client.batch_poll(pending).await? {
+//!     for (_id, prompt, result) in &ready {
+//!         let prompt = &prompt.messages[0];
+//!         match result {
+//!             BatchResult::Ok(message) => println!("{prompt} -> {message}"),
+//!             BatchResult::Error(error) => eprintln!("{prompt}: {error}"),
+//!             // Not run, so not billed: resubmit.
+//!             BatchResult::Canceled | BatchResult::Expired => {}
+//!             // Newer than this crate: keep it, raw.
+//!             other => eprintln!("{prompt}: {other:?}"),
+//!         }
+//!     }
+//!     // Deleting is for good. Do it only if every result came through and
+//!     // was understood.
+//!     let unread = ready.iter_missing().count() + ready.iter_unknown().count();
+//!     if unread == 0 {
+//!         client.batch_delete(&ready).await?;
+//!     }
+//! }
+//!
+//! // Every batch in the workspace, newest first.
+//! let mut batches = client.batches();
+//! while let Some(meta) = batches.try_next().await? {
+//!     println!("{}: {:?}, {:?}", meta.id, meta.status, meta.stats);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Prompts and their [`Id`]s are only here, not in the API: keep them if the
+//! process might not last as long as the batch does, and pick the batch up
+//! again with [`Pending::new`].
+//!
+//! [Message Batches]: <https://platform.claude.com/docs/en/build-with-claude/batch-processing>
 //! [`Prompt`]: crate::Prompt
 //! [`CachedPrompt`]: crate::CachedPrompt
-use std::{collections::HashMap, num::NonZeroU16, str::FromStr};
+use std::{borrow::Cow, collections::HashMap, num::NonZeroU16, str::FromStr};
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize, ser::SerializeSeq};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use crate::{client, response};
+use crate::{Page, client, response};
 
 /// An immutable map of [`Id`] to prompts. Part of a [`Batch`] returned by
 /// [`Client::batch`]. Unordered. O(1) lookup by [`Id`].
@@ -53,8 +100,12 @@ impl<P> Prompts<P> {
     }
 
     /// Try to get a prompt by string ID. Returns an error if the string is
-    /// not a valid UUID. Prefer using [`Prompts::get_id`] if possible.
-    pub fn try_get<I>(&self, id: I) -> Result<Option<&P>, uuid::Error>
+    /// not a valid [`Id`]. Prefer using [`Prompts::get_id`] if possible.
+    ///
+    /// Ids are compared as strings, so a UUID is found only as it was written:
+    /// hyphenated and in lower case, for one generated here. Parse another
+    /// spelling as a [`uuid::Uuid`], for [`Prompts::get_id`].
+    pub fn try_get<I>(&self, id: I) -> Result<Option<&P>, IdError>
     where
         I: AsRef<str>,
     {
@@ -68,6 +119,42 @@ impl<P> Prompts<P> {
     /// [`Client`]: crate::Client
     pub fn into_inner(self) -> HashMap<Id, P> {
         self.prompts
+    }
+}
+
+impl<P> Prompts<P> {
+    /// Prompts under the caller's own [`Id`]s, or anything that may be one.
+    ///
+    /// ```
+    /// use misanthropic::{Prompt, batch::Prompts};
+    ///
+    /// let prompts = Prompts::tagged([
+    ///     ("order_42", Prompt::user("Hi!")),
+    ///     ("order_43", Prompt::user("Hello?")),
+    /// ])?;
+    /// # assert_eq!(prompts.len(), 2);
+    /// # Ok::<(), misanthropic::batch::IdError>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`IdError`] for an id the API doesn't take, and for one given twice.
+    pub fn tagged<I>(
+        prompts: impl IntoIterator<Item = (I, P)>,
+    ) -> Result<Self, IdError>
+    where
+        I: TryInto<Id>,
+        IdError: From<I::Error>,
+    {
+        prompts
+            .into_iter()
+            .try_fold(HashMap::new(), |mut prompts, (id, prompt)| {
+                let id = id.try_into()?;
+                match prompts.insert(id, prompt) {
+                    Some(_) => Err(IdError::Duplicate { id: id.to_string() }),
+                    None => Ok(prompts),
+                }
+            })
+            .map(|prompts| Self { prompts })
     }
 }
 
@@ -85,6 +172,8 @@ impl<P> FromIterator<P> for Prompts<P> {
     }
 }
 
+/// Of the prompts under one [`Id`], the last is kept. [`Prompts::tagged`]
+/// refuses them instead.
 impl<P, I> FromIterator<(I, P)> for Prompts<P>
 where
     I: Into<Id>,
@@ -162,57 +251,199 @@ impl<P: Serialize> Serialize for Prompts<P> {
     }
 }
 
-/// [`Id`] of a prompt in [`Prompts`]. Wrapper around a [`uuid::Uuid`].
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    Hash,
-    Eq,
-    PartialEq,
-    PartialOrd,
-    Ord,
-    derive_more::Display,
-    derive_more::Into,
-    derive_more::From,
-)]
-#[serde(transparent)]
-#[repr(transparent)] // might as well, in case someone needs this guarantee.
-#[display("{uuid}")]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "json-schema", schemars(rename = "BatchId"))]
+/// The caller's id for a prompt in [`Prompts`], by which its result is found
+/// (`custom_id`): 1 to 64 letters, digits, `-` and `_`, unique in the batch.
+/// Not to be confused with the batch's own, [`Meta::id`].
+///
+/// The [`default`](Self::default) is a random UUID, and any [`uuid::Uuid`]
+/// converts. To name your own, use [`Client::tagged_batch`], or parse one:
+///
+/// ```
+/// use misanthropic::batch::Id;
+///
+/// let id: Id = "order_42".parse()?;
+/// assert_eq!(id, "order_42");
+/// assert!("order 42".parse::<Id>().is_err());
+/// # Ok::<(), misanthropic::batch::IdError>(())
+/// ```
+///
+/// [`Client::tagged_batch`]: crate::Client::tagged_batch
+// Inline, so that it stays `Copy`. The unused bytes are zero, and the field
+// order makes the derived `Ord` that of the string.
+#[derive(Clone, Copy, Hash, Eq, PartialEq, PartialOrd, Ord)]
 pub struct Id {
-    #[cfg_attr(
-        feature = "json-schema",
-        schemars(with = "crate::json_schema::Uuid")
-    )]
-    uuid: uuid::Uuid,
+    bytes: [u8; Id::MAX_LEN],
+    len: u8,
 }
 
+impl Id {
+    /// The most characters the API takes.
+    pub const MAX_LEN: usize = 64;
+
+    /// The id as it is sent.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)])
+            .expect("an Id is ASCII")
+    }
+
+    /// The UUID this id is, if it is one: always for one generated here.
+    pub fn uuid(&self) -> Option<uuid::Uuid> {
+        self.as_str().parse().ok()
+    }
+}
+
+/// A new, random UUID.
 impl Default for Id {
     fn default() -> Self {
-        Id {
-            // If this becomes a bottleneck, we can use a thread-local RNG, but
-            // it's unlikely to be a problem. Batch creation is not a hot path.
-            uuid: uuid::Uuid::new_v4(),
-        }
+        // If this becomes a bottleneck, we can use a thread-local RNG, but
+        // it's unlikely to be a problem. Batch creation is not a hot path.
+        uuid::Uuid::new_v4().into()
+    }
+}
+
+impl From<uuid::Uuid> for Id {
+    fn from(uuid: uuid::Uuid) -> Self {
+        let mut bytes = [0; Self::MAX_LEN];
+        let len = uuid.hyphenated().encode_lower(&mut bytes).len() as u8;
+        Id { bytes, len }
     }
 }
 
 impl FromStr for Id {
-    type Err = uuid::Error;
+    type Err = IdError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Id {
-            uuid: uuid::Uuid::parse_str(s)?,
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+        if !(1..=Self::MAX_LEN).contains(&s.len()) || !s.bytes().all(allowed) {
+            return Err(IdError::Invalid { id: s.into() });
+        }
+        let mut bytes = [0; Self::MAX_LEN];
+        bytes[..s.len()].copy_from_slice(s.as_bytes());
+        let len = s.len() as u8;
+        Ok(Id { bytes, len })
+    }
+}
+
+impl TryFrom<&str> for Id {
+    type Error = IdError;
+
+    fn try_from(id: &str) -> Result<Self, Self::Error> {
+        id.parse()
+    }
+}
+
+impl TryFrom<String> for Id {
+    type Error = IdError;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        id.parse()
+    }
+}
+
+impl TryFrom<&String> for Id {
+    type Error = IdError;
+
+    fn try_from(id: &String) -> Result<Self, Self::Error> {
+        id.parse()
+    }
+}
+
+impl AsRef<str> for Id {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for Id {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Id {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl std::fmt::Debug for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_tuple("Id").field(&self.as_str()).finish()
+    }
+}
+
+impl std::fmt::Display for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl Serialize for Id {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Cow::<str>::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for Id {
+    fn schema_name() -> Cow<'static, str> {
+        "BatchId".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "The caller's id for a prompt in a batch.",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
         })
     }
 }
 
-/// An individual `Request` in a batch. A prompt with a custom [`Id`]
-/// (UUID). The only way to create a [`Request`] is through the [`Client`].
+/// An [`Id`] the API would refuse the whole batch for.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum IdError {
+    /// Not 1 to 64 letters, digits, `-` and `_`.
+    #[error(
+        "invalid batch id `{id}`: it must be 1 to {} letters, digits, `-` or \
+         `_`",
+        Id::MAX_LEN
+    )]
+    Invalid {
+        /// What was given.
+        id: String,
+    },
+    /// Two prompts of one batch have it.
+    #[error("batch id `{id}` is not unique in its batch")]
+    Duplicate {
+        /// The repeated id.
+        id: String,
+    },
+}
+
+/// For an [`Id`] that needs no checking, where one that does could be given.
+impl From<std::convert::Infallible> for IdError {
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
+/// An individual `Request` in a batch. A prompt with a custom [`Id`]. The only
+/// way to create a [`Request`] is through the [`Client`].
 ///
 /// [`Client`]: crate::Client
 #[derive(Serialize)]
@@ -258,7 +489,17 @@ impl<P: Serialize + schemars::JsonSchema + 'static> schemars::JsonSchema
     }
 }
 
-/// An Anthropic `message_batch` response with [`Batch`] metadata.
+/// A [`Page`] of [`Meta`]data, from [`Client::batches_page`].
+///
+/// [`Client::batches_page`]: crate::Client::batches_page
+pub type Batches = Page<Meta>;
+
+/// An Anthropic [`message_batch`] response with [`Batch`] metadata.
+///
+/// It stands for its batch wherever a [`Client`](crate::Client) method takes
+/// one, by its [`id`](Self::id).
+///
+/// [`message_batch`]: <https://platform.claude.com/docs/en/api/messages/batches/retrieve>
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(tag = "type")]
@@ -271,6 +512,7 @@ impl<P: Serialize + schemars::JsonSchema + 'static> schemars::JsonSchema
         transform = crate::json_schema::Tag("message_batch")
     )
 )]
+#[non_exhaustive]
 pub struct Meta {
     /// Anthropic-assigned Response ID. Format may change.
     pub id: String,
@@ -303,14 +545,15 @@ pub struct Meta {
     )]
     #[serde(default, with = "crate::timestamp::option")]
     pub ended_at: Option<SystemTime>,
-    /// Time the batch was canceled.
+    /// Time cancellation was asked for, if it was.
     #[cfg_attr(
         feature = "json-schema",
         schemars(with = "Option<crate::json_schema::DateTime>")
     )]
     #[serde(default, with = "crate::timestamp::option")]
     pub cancel_initiated_at: Option<SystemTime>,
-    /// Time the batch was archived.
+    /// Time the batch was archived, and its results became unavailable: 29
+    /// days after it was created.
     #[cfg_attr(
         feature = "json-schema",
         schemars(with = "Option<crate::json_schema::DateTime>")
@@ -326,8 +569,140 @@ pub struct Meta {
     pub results_url: Option<Url>,
 }
 
+impl Meta {
+    /// How long a batch may take before it expires.
+    const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Take one off a count of [`Self::stats`], which stops at zero (and logs
+    /// an error) if the API counted fewer than its results hold.
+    fn one_fewer(
+        &mut self,
+        #[cfg_attr(not(feature = "log"), allow(unused_variables))] name: &str,
+        count: fn(&mut Stats) -> &mut u32,
+    ) {
+        let count = count(&mut self.stats);
+        #[cfg(feature = "log")]
+        if *count == 0 {
+            log::error!("meta.stats.{name} underflowed for batch: {}", self.id);
+        }
+        *count = count.saturating_sub(1);
+    }
+
+    /// The metadata of a batch submitted now, for tests: still
+    /// [`InProgress`](Status::InProgress), and expiring in 24 hours.
+    ///
+    /// ```rust
+    /// # use misanthropic::batch::{Meta, Stats, Status};
+    /// let meta = Meta::new("msgbatch_0123")
+    ///     .status(Status::Ended)
+    ///     .stats(Stats::default().succeeded(2).errored(1));
+    /// ```
+    pub fn new(id: impl Into<String>) -> Self {
+        let created_at = SystemTime::now();
+        Self {
+            id: id.into(),
+            status: Status::InProgress,
+            stats: Stats::default(),
+            created_at,
+            expires_at: created_at + Self::LIFETIME,
+            ended_at: None,
+            cancel_initiated_at: None,
+            archived_at: None,
+            results_url: None,
+        }
+    }
+
+    /// Set the [`status`](Self::status).
+    pub fn status(mut self, status: Status) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Set the [`stats`](Self::stats).
+    pub fn stats(mut self, stats: Stats) -> Self {
+        self.stats = stats;
+        self
+    }
+
+    /// Set [`created_at`](Self::created_at).
+    pub fn created_at(mut self, at: impl Into<SystemTime>) -> Self {
+        self.created_at = at.into();
+        self
+    }
+
+    /// Set [`expires_at`](Self::expires_at).
+    pub fn expires_at(mut self, at: impl Into<SystemTime>) -> Self {
+        self.expires_at = at.into();
+        self
+    }
+
+    /// Set [`ended_at`](Self::ended_at).
+    pub fn ended_at(mut self, at: impl Into<Option<SystemTime>>) -> Self {
+        self.ended_at = at.into();
+        self
+    }
+
+    /// Set [`cancel_initiated_at`](Self::cancel_initiated_at).
+    pub fn cancel_initiated_at(
+        mut self,
+        at: impl Into<Option<SystemTime>>,
+    ) -> Self {
+        self.cancel_initiated_at = at.into();
+        self
+    }
+
+    /// Set [`archived_at`](Self::archived_at).
+    pub fn archived_at(mut self, at: impl Into<Option<SystemTime>>) -> Self {
+        self.archived_at = at.into();
+        self
+    }
+
+    /// Set the [`results_url`](Self::results_url).
+    pub fn results_url(mut self, url: impl Into<Option<Url>>) -> Self {
+        self.results_url = url.into();
+        self
+    }
+}
+
+/// The batch's [`id`](Meta::id).
+impl AsRef<str> for Meta {
+    fn as_ref(&self) -> &str {
+        &self.id
+    }
+}
+
+/// What [`Client::batch_delete`] deleted.
+///
+/// [`Client::batch_delete`]: crate::Client::batch_delete
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[serde(tag = "type")]
+#[serde(rename = "message_batch_deleted")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(
+        rename = "BatchDeleted",
+        transform = crate::json_schema::Tag("message_batch_deleted")
+    )
+)]
+#[non_exhaustive]
+pub struct Deleted {
+    /// The [`Meta::id`] of the batch that is gone. The wire repeats it under
+    /// the deprecated key `id`, which is ignored.
+    #[serde(rename = "message_batch_id")]
+    pub id: String,
+}
+
+impl Deleted {
+    /// The deletion of the batch with this id, for tests.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into() }
+    }
+}
+
 /// Anthropic `processing_status` for [`Prompts`]. Member of [`Meta`]data.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -336,17 +711,23 @@ pub struct Meta {
 pub enum Status {
     /// Processing is in progress.
     InProgress,
-    /// Batch is canceling.
+    /// Batch is canceling: requests already running may still finish.
     Canceling,
-    /// Processing has ended.
+    /// Processing has ended, a cancellation included.
     Ended,
+    /// A status this crate doesn't know, by its wire name. Not an end: a
+    /// batch in it is still [`Pending`].
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
 }
 
-/// Request statistics for a batch of [`Prompts`].
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+/// Request statistics for a batch of [`Prompts`]. All requests count as
+/// [`processing`](Self::processing) until the whole batch has ended.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "BatchStats"))]
+#[non_exhaustive]
 pub struct Stats {
     /// Number of processing requests.
     pub processing: u32,
@@ -358,6 +739,38 @@ pub struct Stats {
     pub canceled: u32,
     /// Number of expired requests.
     pub expired: u32,
+}
+
+impl Stats {
+    /// Set the number of [`processing`](Self::processing) requests.
+    pub fn processing(mut self, n: u32) -> Self {
+        self.processing = n;
+        self
+    }
+
+    /// Set the number of [`succeeded`](Self::succeeded) requests.
+    pub fn succeeded(mut self, n: u32) -> Self {
+        self.succeeded = n;
+        self
+    }
+
+    /// Set the number of [`errored`](Self::errored) requests.
+    pub fn errored(mut self, n: u32) -> Self {
+        self.errored = n;
+        self
+    }
+
+    /// Set the number of [`canceled`](Self::canceled) requests.
+    pub fn canceled(mut self, n: u32) -> Self {
+        self.canceled = n;
+        self
+    }
+
+    /// Set the number of [`expired`](Self::expired) requests.
+    pub fn expired(mut self, n: u32) -> Self {
+        self.expired = n;
+        self
+    }
 }
 
 /// A `Batch` of prompts that can be in one of two states: [`Pending`] or
@@ -396,8 +809,8 @@ impl<P: Serialize> Serialize for Batch<P> {
 }
 
 /// A pending [`Batch`] containing prompts and [`Meta`]data with
-/// processing details. Can only be created by [`Client::batch`]. Can only be
-/// mutated by polling the API with [`Client::batch_poll`].
+/// processing details, from [`Client::batch`]. [`Client::batch_poll`] turns
+/// it into a [`Ready`] one; [`Pending::new`] rebuilds one that was saved.
 ///
 /// [`Client::batch`]: crate::Client::batch
 /// [`Client::batch_poll`]: crate::Client::batch_poll
@@ -439,7 +852,41 @@ impl<P: Serialize + schemars::JsonSchema + 'static> schemars::JsonSchema
     }
 }
 
+/// The batch's [`Meta::id`].
+impl<P> AsRef<str> for Pending<P> {
+    fn as_ref(&self) -> &str {
+        self.meta.as_ref()
+    }
+}
+
 impl<P> Pending<P> {
+    /// Pick up a batch that is already submitted, from the prompts it was
+    /// submitted with, each under the same [`Id`], and its [`Meta`]data. For
+    /// a process that restarted while its batch was running, and for tests.
+    ///
+    /// ```no_run
+    /// # use misanthropic::{Client, Prompt, batch::{Id, Pending}};
+    /// # async fn resume(
+    /// #     client: Client,
+    /// #     saved_id: String,
+    /// #     saved_prompts: Vec<(Id, Prompt)>,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let meta = client.batch_meta(saved_id).await?;
+    /// let batch = client.batch_poll(Pending::new(saved_prompts, meta)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn new<It, I>(prompts: It, meta: Meta) -> Self
+    where
+        It: IntoIterator<Item = (I, P)>,
+        I: Into<Id>,
+    {
+        Self {
+            prompts: prompts.into_iter().collect(),
+            meta,
+        }
+    }
+
     /// Returns the `message_batch` [`Meta`]data of the batch.
     pub fn meta(&self) -> &Meta {
         &self.meta
@@ -447,12 +894,12 @@ impl<P> Pending<P> {
 
     /// Returns the [`Status`] of the batch, last polled.
     pub fn status(&self) -> Status {
-        self.meta.status
+        self.meta.status.clone()
     }
 
     /// Returns true if the batch is done processing.
     pub fn is_done(&self) -> bool {
-        matches!(self.status(), Status::Ended)
+        matches!(self.meta.status, Status::Ended)
     }
 
     /// Returns the [`Url`] where the results of the batch can be found if the
@@ -587,7 +1034,43 @@ impl<P: Serialize> Serialize for Ready<P> {
     }
 }
 
+/// The batch's [`Meta::id`].
+impl<P> AsRef<str> for Ready<P> {
+    fn as_ref(&self) -> &str {
+        self.pending.as_ref()
+    }
+}
+
 impl<P> Ready<P> {
+    /// Pair a batch with its results, e.g. from [`Client::batch_results`] or
+    /// made up for a test. A result whose [`Id`] is not among the batch's
+    /// prompts is dropped (logged with the `log` feature).
+    ///
+    /// [`Client::batch_results`]: crate::Client::batch_results
+    pub fn new(
+        pending: Pending<P>,
+        results: impl IntoIterator<Item = (Id, BatchResult)>,
+    ) -> Self {
+        // Every method here relies on each result having its prompt.
+        let results = results
+            .into_iter()
+            .filter(|(id, _)| {
+                let known = pending.prompts.contains_key(id);
+                #[cfg(feature = "log")]
+                if !known {
+                    log::warn!("Received a result for unknown ID `{id}`.");
+                }
+                known
+            })
+            .collect();
+        Self { pending, results }
+    }
+
+    /// Returns the `message_batch` [`Meta`]data of the batch.
+    pub fn meta(&self) -> &Meta {
+        self.pending.meta()
+    }
+
     /// Get the result for a specific prompt by its [`Id`].
     pub fn get_result(&self, id: Id) -> Option<&BatchResult> {
         self.results.get(&id)
@@ -599,6 +1082,17 @@ impl<P> Ready<P> {
     }
 
     /// Iterate over successful prompts and their [`response::Message`]s.
+    ///
+    /// Successful means only that the API answered: check
+    /// [`disposition()`](response::Message::disposition) before using a
+    /// message. A refused or clipped turn is here too, and so is one with a
+    /// stop reason this crate doesn't know ([`StopReason::Other`]) or with a
+    /// content block it doesn't ([`Message::has_unknown`]): the result is
+    /// paid for. To refuse the latter, use [`Message::deny_unknown`].
+    ///
+    /// [`StopReason::Other`]: response::StopReason::Other
+    /// [`Message::has_unknown`]: response::Message::has_unknown
+    /// [`Message::deny_unknown`]: response::Message::deny_unknown
     pub fn iter_ok(&self) -> impl Iterator<Item = (&P, &response::Message)> {
         self.results.iter().filter_map(|(id, result)| {
             if let BatchResult::Ok(msg) = result {
@@ -624,21 +1118,9 @@ impl<P> Ready<P> {
 
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
-            let succeeded = self
-                .pending
+            self.pending
                 .meta
-                .stats
-                .succeeded
-                .checked_sub(1)
-                .unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
-                    log::error!(
-                        "meta.stats.succeeded underflowed for batch: {}",
-                        self.pending.meta.id
-                    );
-                    0
-                });
-            self.pending.meta.stats.succeeded = succeeded;
+                .one_fewer("succeeded", |s| &mut s.succeeded);
 
             let prompt =
                 self.pending.prompts.prompts.remove(&id).expect(
@@ -684,21 +1166,7 @@ impl<P> Ready<P> {
 
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
-            let errored = self
-                .pending
-                .meta
-                .stats
-                .errored
-                .checked_sub(1)
-                .unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
-                    log::error!(
-                        "meta.stats.errored underflowed for batch: {}",
-                        self.pending.meta.id
-                    );
-                    0
-                });
-            self.pending.meta.stats.errored = errored;
+            self.pending.meta.one_fewer("errored", |s| &mut s.errored);
 
             let prompt =
                 self.pending.prompts.prompts.remove(&id).expect(
@@ -742,21 +1210,7 @@ impl<P> Ready<P> {
 
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
-            let canceled = self
-                .pending
-                .meta
-                .stats
-                .canceled
-                .checked_sub(1)
-                .unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
-                    log::error!(
-                        "meta.stats.canceled underflowed for batch: {}",
-                        self.pending.meta.id
-                    );
-                    0
-                });
-            self.pending.meta.stats.canceled = canceled;
+            self.pending.meta.one_fewer("canceled", |s| &mut s.canceled);
 
             let prompt =
                 self.pending.prompts.prompts.remove(&id).expect(
@@ -794,21 +1248,7 @@ impl<P> Ready<P> {
 
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
-            let expired = self
-                .pending
-                .meta
-                .stats
-                .expired
-                .checked_sub(1)
-                .unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
-                    log::error!(
-                        "meta.stats.expired underflowed for batch: {}",
-                        self.pending.meta.id
-                    );
-                    0
-                });
-            self.pending.meta.stats.expired = expired;
+            self.pending.meta.one_fewer("expired", |s| &mut s.expired);
 
             let prompt =
                 self.pending.prompts.prompts.remove(&id).expect(
@@ -819,6 +1259,36 @@ impl<P> Ready<P> {
             results.push(prompt);
         }
         results
+    }
+
+    /// Iterate over the prompts that got no result at all, which
+    /// [`iter`](Self::iter) leaves out: the API sent none, or sent one that
+    /// did not parse. Every prompt should have one, so this should be empty;
+    /// check it, and [`iter_unknown`](Self::iter_unknown), before
+    /// [`Client::batch_delete`] deletes the results.
+    ///
+    /// [`Client::batch_delete`]: crate::Client::batch_delete
+    pub fn iter_missing(&self) -> impl Iterator<Item = (Id, &P)> {
+        self.pending
+            .prompts
+            .iter()
+            .filter(|(id, _)| !self.results.contains_key(id))
+            .map(|(id, prompt)| (*id, prompt))
+    }
+
+    /// Iterate over the prompts whose result is of a type this crate doesn't
+    /// know, and that result as the API sent it. Not
+    /// [missing](Self::iter_missing): it is here, only not understood.
+    pub fn iter_unknown(
+        &self,
+    ) -> impl Iterator<Item = (&P, &serde_json::Value)> {
+        self.results.iter().filter_map(|(id, result)| {
+            if let BatchResult::Unknown(value) = result {
+                Some((&self.pending.prompts[id], value))
+            } else {
+                None
+            }
+        })
     }
 
     /// Iterate over all prompts and their [`BatchResult`]s by reference.
@@ -916,6 +1386,15 @@ pub(crate) struct IdentifiedBatchResult {
     pub(crate) result: BatchResult,
 }
 
+impl IdentifiedBatchResult {
+    /// Parse one line of the results.
+    #[cfg(feature = "client")]
+    pub(crate) fn parse(line: &str) -> serde_json::Result<Self> {
+        // By way of a `Value`, so that nothing borrows from the line.
+        serde_json::from_value(serde_json::from_str(line)?)
+    }
+}
+
 /// A [`BatchResult`] is the result of processing a prompt in a batch.
 ///
 /// The API returns different content keys per variant:
@@ -924,14 +1403,15 @@ pub(crate) struct IdentifiedBatchResult {
 ///   (the inner `error` object is the actual [`client::AnthropicError`] body)
 /// - `canceled` / `expired` → `{ "type": "canceled" }` (no content)
 ///
-/// Response data is always owned (`'static`) since it is deserialized from
-/// the batch results JSONL download.
+/// It serializes back to the same shapes. Response data is always owned
+/// (`'static`) since it is deserialized from the batch results JSONL
+/// download.
 // `Ok` is the hot payload — boxing it to flatter the rare marker arms would
 // tax every successful result. Permanent allow, not a deferral (see the same
 // reasoning at `Stream::new`).
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Serialize, derive_more::IsVariant)]
-#[serde(rename_all = "snake_case", tag = "type")]
+#[derive(Debug, derive_more::IsVariant)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[non_exhaustive]
 pub enum BatchResult {
     /// The batch was canceled and this prompt was not processed.
@@ -939,11 +1419,46 @@ pub enum BatchResult {
     /// The batch expired and this prompt was not processed.
     Expired,
     /// Sucessful response to a prompt.
-    #[serde(rename = "succeeded")]
     Ok(response::Message),
     /// Error response to a prompt.
-    #[serde(rename = "errored")]
     Error(client::AnthropicError),
+    /// A result of a `type` this crate doesn't know, as the API sent it.
+    Unknown(serde_json::Value),
+}
+
+/// The wire shape of a [`BatchResult`] this crate knows.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+enum BatchResultRepr<'a> {
+    Canceled,
+    Expired,
+    Succeeded { message: &'a response::Message },
+    Errored { error: ErrorEnvelope<'a> },
+}
+
+/// The `{"type": "error", "error": …}` an errored result's error comes in.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+enum ErrorEnvelope<'a> {
+    Error { error: &'a client::AnthropicError },
+}
+
+impl Serialize for BatchResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Canceled => BatchResultRepr::Canceled,
+            Self::Expired => BatchResultRepr::Expired,
+            Self::Ok(message) => BatchResultRepr::Succeeded { message },
+            Self::Error(error) => BatchResultRepr::Errored {
+                error: ErrorEnvelope::Error { error },
+            },
+            Self::Unknown(value) => return value.serialize(serializer),
+        }
+        .serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for BatchResult {
@@ -989,14 +1504,15 @@ impl<'de> Deserialize<'de> for BatchResult {
                 let err: client::AnthropicError =
                     serde_json::from_value(inner.clone())
                         .map_err(serde::de::Error::custom)?;
-                Ok(BatchResult::Error(err))
+                let request_id = error
+                    .get("request_id")
+                    .and_then(|id| id.as_str())
+                    .map(|id| id.to_string().into());
+                Ok(BatchResult::Error(err.or_request_id(request_id)))
             }
             "canceled" => Ok(BatchResult::Canceled),
             "expired" => Ok(BatchResult::Expired),
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &["succeeded", "errored", "canceled", "expired"],
-            )),
+            _ => Ok(BatchResult::Unknown(value)),
         }
     }
 }
@@ -1009,11 +1525,20 @@ impl From<BatchResult> for Result<response::Message, client::AnthropicError> {
             BatchResult::Canceled => Err(client::AnthropicError::Unknown {
                 code: Some(NonZeroU16::new(204).unwrap()),
                 message: "Batch result was cancelled.".into(),
+                info: Default::default(),
             }),
             BatchResult::Expired => Err(client::AnthropicError::Unknown {
                 code: Some(NonZeroU16::new(408).unwrap()),
                 message: "Batch result expired".into(),
+                info: Default::default(),
             }),
+            BatchResult::Unknown(value) => {
+                Err(client::AnthropicError::Unknown {
+                    code: None,
+                    message: format!("Unknown batch result: {value}"),
+                    info: Default::default(),
+                })
+            }
         }
     }
 }
@@ -1104,7 +1629,8 @@ mod tests {
             prompts.try_get(id.to_string()),
             Ok(Some(&Prompt::default()))
         );
-        assert!(prompts.try_get("not a UUID").is_err());
+        assert_eq!(prompts.try_get("not_here"), Ok(None));
+        assert!(prompts.try_get("not an id").is_err());
     }
 
     #[test]
@@ -1174,6 +1700,103 @@ mod tests {
         assert_eq!(id, id2);
     }
 
+    #[test]
+    fn ids_are_what_the_api_takes() {
+        // The bounds and the characters its pattern names, 2026-12-23.
+        for id in ["a", "Order_4-2", &"x".repeat(64)] {
+            let parsed: Id = id.parse().unwrap();
+            assert_eq!(parsed.as_str(), id);
+            assert_eq!(parsed.to_string(), id);
+            assert_eq!(parsed.uuid(), None);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), id);
+        }
+        for id in ["", "has space", "dot.", "é", &"x".repeat(65)] {
+            let error = id.parse::<Id>().unwrap_err();
+            assert_eq!(error, IdError::Invalid { id: id.into() });
+            let json = serde_json::to_string(id).unwrap();
+            assert!(serde_json::from_str::<Id>(&json).is_err());
+        }
+        // Ordered as the strings are, one a prefix of another included.
+        let mut ids = ["b", "a_", "a", "B"].map(|s| s.parse::<Id>().unwrap());
+        ids.sort();
+        assert_eq!(ids.map(|id| id.to_string()), ["B", "a", "a_", "b"]);
+        // The generated ones are UUIDs, as before.
+        let uuid = Uuid::from_u128(7);
+        assert_eq!(Id::from(uuid).uuid(), Some(uuid));
+        assert_eq!(uuid.to_string().parse(), Ok(Id::from(uuid)));
+        assert!(Id::default().uuid().is_some());
+    }
+
+    /// Strings, not UUIDs: another spelling of one is another id.
+    #[test]
+    fn a_uuid_is_found_as_it_was_written() {
+        let uuid = Uuid::from_u128(0xabc);
+        let prompts = Prompts::tagged([(uuid, "one")]).unwrap();
+        assert_eq!(prompts.try_get(uuid.to_string()), Ok(Some(&"one")));
+        for other in
+            [uuid.to_string().to_uppercase(), uuid.simple().to_string()]
+        {
+            assert_eq!(prompts.try_get(&other), Ok(None));
+            let parsed: Uuid = other.parse().unwrap();
+            assert_eq!(prompts.get_id(parsed), Some(&"one"));
+        }
+        // Owned names, borrowed for the ids.
+        let names = ["a", "b"].map(String::from);
+        let prompts = Prompts::tagged(names.iter().map(|n| (n, n))).unwrap();
+        assert_eq!(prompts.len(), 2);
+    }
+
+    #[test]
+    fn a_repeated_id_is_refused() {
+        let twice = [("a", "one"), ("b", "two"), ("a", "three")];
+        assert_eq!(
+            Prompts::tagged(twice).unwrap_err(),
+            IdError::Duplicate { id: "a".into() }
+        );
+        // An id that needs no check is taken too.
+        let id = Id::default();
+        assert_eq!(Prompts::tagged([(id, "one")]).unwrap()[&id], "one");
+        let uuid = Uuid::new_v4();
+        let prompts = Prompts::tagged([(uuid, "one")]).unwrap();
+        assert_eq!(prompts.get_id(uuid), Some(&"one"));
+    }
+
+    /// A batch tagged with names rather than UUIDs, live (Haiku 4.5,
+    /// 2026-12-23).
+    #[test]
+    fn captured_custom_ids() {
+        let submitted: Meta = serde_json::from_str(include_str!(
+            "../test/data/batches/create_custom_id.response.json"
+        ))
+        .unwrap();
+        let results =
+            include_str!("../test/data/batches/results_custom_id.jsonl")
+                .lines()
+                .map(|line| {
+                    let line: serde_json::Value =
+                        serde_json::from_str(line).unwrap();
+                    let line: IdentifiedBatchResult =
+                        serde_json::from_value(line).unwrap();
+                    (line.id, line.result)
+                });
+        let prompts = Prompts::tagged([
+            ("my-first-request", "Say one."),
+            ("order_42", "Say two."),
+        ])
+        .unwrap();
+        let ready = Ready::new(Pending::new(prompts, submitted), results);
+        assert_eq!(ready.iter_missing().count(), 0);
+        let said = |id: &str| {
+            let result = ready.get_result(id.parse().unwrap()).unwrap();
+            match result {
+                BatchResult::Ok(message) => message.inner.content.to_string(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(said("my-first-request"), "One.");
+        assert_eq!(said("order_42"), "Two.");
+    }
+
     const PENDING_ID: &str = "msgbatch_013Zva2CMHLNnXjNJJKqJ2EF";
     const PENDING_RESULTS_URL: &str = "https://api.anthropic.com/v1/messages/batches/msgbatch_013Zva2CMHLNnXjNJJKqJ2EF/results";
     const PENDING_STATS: Stats = Stats {
@@ -1184,13 +1807,21 @@ mod tests {
         expired: 10,
     };
 
-    const ERROR_ID: Id = Id { uuid: Uuid::nil() };
-    const CANCELED_ID: Id = Id {
-        uuid: Uuid::from_u128(1),
-    };
-    const EXPIRED_ID: Id = Id {
-        uuid: Uuid::from_u128(2),
-    };
+    const fn const_id(id: &str) -> Id {
+        let mut bytes = [0; Id::MAX_LEN];
+        bytes
+            .split_at_mut(id.len())
+            .0
+            .copy_from_slice(id.as_bytes());
+        Id {
+            bytes,
+            len: id.len() as u8,
+        }
+    }
+
+    const ERROR_ID: Id = const_id("00000000-0000-0000-0000-000000000000");
+    const CANCELED_ID: Id = const_id("canceled");
+    const EXPIRED_ID: Id = const_id("expired");
 
     // Generate a Pending instance and an Id guaranteed to be in it.
     fn gen_pending() -> (Id, Pending<Prompt>) {
@@ -1207,19 +1838,14 @@ mod tests {
             .collect(),
         };
 
-        let meta = Meta {
-            id: PENDING_ID.into(),
-            status: Status::InProgress,
-            stats: PENDING_STATS,
-            created_at: SystemTime::now(),
-            expires_at: SystemTime::now(),
-            ended_at: Some(SystemTime::now()),
-            cancel_initiated_at: Some(SystemTime::now()),
-            archived_at: Some(SystemTime::now()),
-            results_url: Some(Url::parse(PENDING_RESULTS_URL).unwrap()),
-        };
+        let meta = Meta::new(PENDING_ID)
+            .stats(PENDING_STATS)
+            .ended_at(SystemTime::now())
+            .cancel_initiated_at(SystemTime::now())
+            .archived_at(SystemTime::now())
+            .results_url(Url::parse(PENDING_RESULTS_URL).unwrap());
 
-        (id, Pending { prompts, meta })
+        (id, Pending::new(prompts, meta))
     }
 
     /// A `P` that is deliberately not `Debug`, `Display` or `Clone`, to
@@ -1266,17 +1892,7 @@ mod tests {
                 prompts: Prompts {
                     prompts: HashMap::new(),
                 },
-                meta: Meta {
-                    id: PENDING_ID.into(),
-                    status: Status::Ended,
-                    stats: PENDING_STATS,
-                    created_at: SystemTime::now(),
-                    expires_at: SystemTime::now(),
-                    ended_at: None,
-                    cancel_initiated_at: None,
-                    archived_at: None,
-                    results_url: None,
-                },
+                meta: Meta::new(PENDING_ID).status(Status::Ended),
             },
         };
 
@@ -1362,12 +1978,19 @@ mod tests {
                 stop_details: None,
                 usage: Usage::default(),
                 container: None,
+                diagnostics: None,
+                incomplete_content: None,
+                context_management: None,
+                input_transformations: None,
+                meta: Default::default(),
+                unknown_deltas: vec![],
             }),
         );
         results.insert(
             ERROR_ID,
             BatchResult::Error(client::AnthropicError::Billing {
                 message: "you are too poor".into(),
+                info: Default::default(),
             }),
         );
         results.insert(CANCELED_ID, BatchResult::Canceled);
@@ -1452,7 +2075,8 @@ mod tests {
         assert_eq!(
             err,
             &client::AnthropicError::Billing {
-                message: "you are too poor".into()
+                message: "you are too poor".into(),
+                info: Default::default()
             }
         );
         assert!(iter.next().is_none());
@@ -1467,7 +2091,8 @@ mod tests {
         assert_eq!(
             err,
             client::AnthropicError::Billing {
-                message: "you are too poor".into()
+                message: "you are too poor".into(),
+                info: Default::default()
             }
         );
         assert_eq!(ready.pending.meta.stats.errored, 29);
@@ -1552,12 +2177,19 @@ mod tests {
             stop_details: None,
             usage: Usage::default(),
             container: None,
+            diagnostics: None,
+            incomplete_content: None,
+            context_management: None,
+            input_transformations: None,
+            meta: Default::default(),
+            unknown_deltas: vec![],
         }));
         assert!(ok.is_ok());
 
         let err =
             Result::from(BatchResult::Error(client::AnthropicError::Billing {
                 message: "you are too poor".into(),
+                info: Default::default(),
             }));
         assert!(err.is_err());
 
@@ -1601,6 +2233,7 @@ mod tests {
         match identified.result {
             BatchResult::Error(client::AnthropicError::InvalidRequest {
                 message,
+                ..
             }) => {
                 assert_eq!(
                     message,
@@ -1627,6 +2260,7 @@ mod tests {
         match result {
             BatchResult::Error(client::AnthropicError::InvalidRequest {
                 message,
+                ..
             }) => {
                 assert_eq!(message, "x");
             }
@@ -1679,5 +2313,161 @@ mod tests {
         const JSON: &str = r#"{ "type": "expired" }"#;
         let result: BatchResult = serde_json::from_str(JSON).unwrap();
         assert!(result.is_expired());
+    }
+
+    /// The captured batches write UTC as `+00:00`; we write `Z`, which the
+    /// docs show and [`SystemTime`] cannot tell apart. Nothing else differs.
+    fn roundtrip<T: Serialize + serde::de::DeserializeOwned>(raw: &str) -> T {
+        crate::utils::roundtrip(&raw.replace("+00:00", "Z"))
+    }
+
+    /// Live (Haiku 4.5, 2026-12-23): one batch from submission to its end,
+    /// and one that was canceled.
+    #[test]
+    fn captured_metadata_round_trips() {
+        let created: Meta = roundtrip(include_str!(
+            "../test/data/batches/create.response.json"
+        ));
+        assert_eq!(created.status, Status::InProgress);
+        assert_eq!(created.stats, Stats::default().processing(2));
+        assert_eq!(created.results_url, None);
+        // Fidelity of `Meta::new`: a batch as it is when just submitted.
+        let new = Meta::new(created.id.clone())
+            .created_at(created.created_at)
+            .expires_at(created.expires_at)
+            .stats(created.stats);
+        assert_eq!(new, created);
+        assert_eq!(created.expires_at, created.created_at + Meta::LIFETIME);
+
+        let ended: Meta = roundtrip(include_str!(
+            "../test/data/batches/retrieve_ended.response.json"
+        ));
+        assert_eq!(ended.id, created.id);
+        assert_eq!(ended.status, Status::Ended);
+        assert_eq!(ended.stats, Stats::default().succeeded(1).errored(1));
+        assert!(ended.ended_at.is_some() && ended.results_url.is_some());
+
+        let canceling: Meta = roundtrip(include_str!(
+            "../test/data/batches/cancel.response.json"
+        ));
+        assert_eq!(canceling.status, Status::Canceling);
+        assert!(canceling.cancel_initiated_at.is_some());
+        assert_eq!(canceling.stats, Stats::default().processing(2));
+
+        let canceled: Meta = roundtrip(include_str!(
+            "../test/data/batches/retrieve_canceled.response.json"
+        ));
+        assert_eq!(canceled.status, Status::Ended);
+        assert_eq!(canceled.stats, Stats::default().canceled(2));
+        assert!(canceled.results_url.is_some());
+    }
+
+    /// Live (2026-12-23): pages of one, asked for with `after_id` and
+    /// `before_id`, and an empty one.
+    #[test]
+    fn captured_pages_round_trip() {
+        use crate::page::Query;
+
+        let older: Batches = roundtrip(include_str!(
+            "../test/data/batches/list_after.response.json"
+        ));
+        assert_eq!(older.len(), 1);
+        let id = older[0].id.clone();
+        assert_eq!(older.next(), Some(Query::default().after(id)));
+
+        let newer: Batches = roundtrip(include_str!(
+            "../test/data/batches/list_before.response.json"
+        ));
+        assert_eq!(newer[0].status, Status::Canceling);
+        assert_eq!(newer.previous(), None);
+
+        let empty: Batches = roundtrip(include_str!(
+            "../test/data/batches/list_empty.response.json"
+        ));
+        assert!(empty.is_empty() && empty.next().is_none());
+    }
+
+    /// Live (2026-12-23). The wire also repeats the id under a deprecated
+    /// key, which is dropped on purpose.
+    #[test]
+    fn captured_deletion_parses() {
+        let mut raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../test/data/batches/delete.response.json"
+        ))
+        .unwrap();
+        let id = raw.as_object_mut().unwrap().remove("id").unwrap();
+        assert_eq!(raw["message_batch_id"], id);
+        let deleted: Deleted = roundtrip(&raw.to_string());
+        assert_eq!(deleted, Deleted::new(id.as_str().unwrap()));
+    }
+
+    /// Live (Haiku 4.5, 2026-12-23): a result of each kind but `expired`,
+    /// which takes a day to capture. Each serializes as it came (it used to
+    /// write two `type` keys).
+    #[test]
+    fn captured_results_round_trip() {
+        let results: Vec<BatchResult> = [
+            include_str!("../test/data/batches/results.jsonl"),
+            include_str!("../test/data/batches/results_canceled.jsonl"),
+        ]
+        .into_iter()
+        .flat_map(str::lines)
+        .map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            roundtrip(&line["result"].to_string())
+        })
+        .collect();
+
+        let [ok, error, canceled, also_canceled] = &results[..] else {
+            panic!("four results: {results:?}");
+        };
+        let BatchResult::Ok(message) = ok else {
+            panic!("expected a message: {ok:?}");
+        };
+        assert_eq!(message.usage.service_tier.as_deref(), Some("batch"));
+        assert_eq!(message.usage.speed, Some(crate::prompt::Speed::Standard));
+        assert_eq!(
+            *error,
+            BatchResult::Error(client::AnthropicError::new(
+                "invalid_request_error",
+                "messages: at least one message is required"
+            ))
+        );
+        assert!(canceled.is_canceled() && also_canceled.is_canceled());
+    }
+
+    /// A status or a kind of result added later is kept as it came, and
+    /// neither ends a batch nor passes for a success.
+    #[test]
+    fn unknown_statuses_and_results_round_trip() {
+        let status: Status = roundtrip(r#""paused""#);
+        assert_eq!(status, Status::Custom("paused".into()));
+        let meta = Meta::new(PENDING_ID).status(status);
+        let pending = Pending::new(Vec::<(Id, Prompt)>::new(), meta);
+        assert!(!pending.is_done());
+
+        let result: BatchResult =
+            roundtrip(r#"{ "type": "skipped", "reason": "x" }"#);
+        assert!(result.is_unknown());
+        let error = Result::from(result).unwrap_err().to_string();
+        assert!(error.contains("skipped"), "{error}");
+    }
+
+    #[test]
+    fn ready_drops_a_result_with_no_prompt() {
+        let (id, pending) = gen_pending();
+        let ready = Ready::new(
+            pending,
+            [
+                (id, BatchResult::Expired),
+                (Id::default(), BatchResult::Expired),
+            ],
+        );
+        assert_eq!(ready.iter().count(), 1);
+        // And the three prompts with no result are not lost either.
+        assert_eq!(ready.iter_missing().count(), 3);
+        assert!(ready.iter_missing().all(|(missing, _)| missing != id));
+        assert_eq!(ready.meta().id, PENDING_ID);
+        assert_eq!(ready.as_ref(), PENDING_ID);
     }
 }

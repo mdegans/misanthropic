@@ -1,0 +1,13 @@
+{
+  "input_tokens": 13,
+  "cache_creation_input_tokens": 2095,
+  "cache_read_input_tokens": 0,
+  "output_tokens": 503,
+  "fallback_credit": {
+    "status": {
+      "type": "not_applied",
+      "reason": "variant_fields_present",
+      "remove_to_redeem": ["thinking"]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+error: only a `#[method]` fn has a call, and so a `#[call_id]`
+  --> tests/ui/hook_call_id.rs:13:9
+   |
+13 |         #[call_id] id: std::borrow::Cow<'static, str>,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

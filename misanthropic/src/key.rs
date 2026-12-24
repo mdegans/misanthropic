@@ -1,72 +1,250 @@
-//! [`Key`] is a wrapper around an Anthropic API key: zeroized on drop,
-//! redacted in [`Debug`](std::fmt::Debug) output.
+//! [`Key`] is a wrapper around an Anthropic API key or access token: zeroized
+//! on drop, redacted in [`Debug`](std::fmt::Debug) output. [`Token`] is the
+//! same for an MCP server's token.
+use serde::{Deserialize, Serialize};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// The length of an Anthropic API key in bytes.
 pub const LEN: usize = 108;
 
-/// Type alias for an Anthropic API key.
-type Arr = [u8; LEN];
-
-/// Error for when a key is not 108 bytes.
+/// Why a value is not an API [`Key`]. It never quotes the value.
 #[derive(Debug, thiserror::Error)]
-#[error("Invalid key length: {actual} (expected {LEN})")]
-pub struct InvalidKeyLength {
-    /// The incorrect actual length of the key.
-    pub actual: usize,
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[non_exhaustive]
+pub enum InvalidKey {
+    /// Not 108 bytes long.
+    #[error("Invalid key length: {actual} (expected {LEN})")]
+    Length {
+        /// How long it is.
+        actual: usize,
+    },
+    /// An access token (`sk-ant-oat…`), which the API takes in a header of
+    /// its own.
+    #[error(
+        "This is an access token, not an API key: use `Client::bearer` or \
+         `Key::bearer`"
+    )]
+    AccessToken,
+    /// It has a byte no header can hold, like a line break.
+    #[error(
+        "Invalid key: it has a control character (does it end in a newline?)"
+    )]
+    Character,
 }
 
-/// Stores an Anthropic API key securely. The key is zeroized on drop and its
-/// [`Debug`] output is redacted; use [`Key::read`] to get at the bytes.
+/// Error for a [bearer](Key::bearer) token that is empty or has a character
+/// no token has, like the newline at the end of a file.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Invalid access token: empty, or not made only of ASCII letters, digits \
+     and `-._~+/=` (does it end in a newline?)"
+)]
+#[non_exhaustive]
+pub struct InvalidToken;
+
+/// Stores an Anthropic API key securely, or an [access token](Self::bearer).
+/// It is zeroized on drop and its [`Debug`] output is redacted; use
+/// [`Key::read`] to get at the bytes.
 ///
 /// [`Debug`]: std::fmt::Debug
 #[derive(ZeroizeOnDrop)]
 pub struct Key {
-    mem: Arr,
+    mem: Vec<u8>,
+    #[zeroize(skip)]
+    scheme: Scheme,
+}
+
+/// Which header a [`Key`] goes in. The API takes an access token in no other
+/// than its own.
+#[derive(Clone, Copy)]
+enum Scheme {
+    /// `x-api-key`
+    ApiKey,
+    /// `Authorization: Bearer`
+    Bearer,
 }
 
 impl Key {
-    /// The length of an Anthropic API key in bytes.
+    /// The length of an Anthropic API key in bytes. An
+    /// [access token](Self::bearer) can have any.
     pub const LEN: usize = LEN;
+
+    /// An [access token] (`sk-ant-oat01-…`), sent as `Authorization: Bearer`
+    /// where an API key goes in `x-api-key`. The token is zeroized if it is
+    /// refused.
+    ///
+    /// Tokens are short-lived and this does not renew one. Swap it in the
+    /// client's `key` field when it expires. That changes this `Client` only:
+    /// clones made of it before keep the old one.
+    ///
+    /// ```rust
+    /// # #[cfg(feature = "client")]
+    /// # fn renew(
+    /// #     client: &mut misanthropic::Client,
+    /// #     token: String,
+    /// # ) -> Result<(), misanthropic::key::InvalidToken> {
+    /// use misanthropic::Key;
+    ///
+    /// client.key = Key::bearer(token)?.into();
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [access token]: <https://platform.claude.com/docs/en/manage-claude/authentication>
+    pub fn bearer(token: String) -> Result<Self, InvalidToken> {
+        let mut token = Zeroizing::new(token.into_bytes());
+        // RFC 6750's `b64token`.
+        let valid =
+            |b: &u8| b.is_ascii_alphanumeric() || b"-._~+/=".contains(b);
+        if token.is_empty() || !token.iter().all(valid) {
+            return Err(InvalidToken);
+        }
+        Ok(Self {
+            mem: std::mem::take(&mut *token),
+            scheme: Scheme::Bearer,
+        })
+    }
 
     /// Read the key. The key is zeroized on drop.
     pub fn read(&self) -> &[u8] {
         &self.mem
     }
+
+    /// The header that carries this credential, marked sensitive.
+    #[cfg(feature = "client")]
+    pub(crate) fn header(
+        &self,
+    ) -> (reqwest::header::HeaderName, reqwest::header::HeaderValue) {
+        use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
+
+        let (name, value) = match self.scheme {
+            Scheme::ApiKey => (
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_bytes(&self.mem),
+            ),
+            Scheme::Bearer => {
+                let value = Zeroizing::new([b"Bearer ", &*self.mem].concat());
+                (AUTHORIZATION, HeaderValue::from_bytes(&value))
+            }
+        };
+        let mut value = value.unwrap();
+        value.set_sensitive(true);
+        (name, value)
+    }
 }
 
 impl TryFrom<String> for Key {
-    type Error = InvalidKeyLength;
+    type Error = InvalidKey;
 
-    /// Create a new key from a string securely. The string is zeroized after
-    /// conversion.
+    /// Create a new key from a string securely. The string is zeroized with
+    /// the key, or at once if it is refused.
     fn try_from(s: String) -> Result<Self, Self::Error> {
         Self::try_from(s.into_bytes())
     }
 }
 
 impl TryFrom<Vec<u8>> for Key {
-    type Error = InvalidKeyLength;
+    type Error = InvalidKey;
 
-    /// Create a new key from a `Vec<u8>` securely. The `Vec<u8>` is zeroized after
-    /// conversion.
+    /// Create a new key from a `Vec<u8>` securely. The `Vec<u8>` is zeroized
+    /// with the key, or at once if it is refused.
     fn try_from(v: Vec<u8>) -> Result<Self, Self::Error> {
-        let v = Zeroizing::new(v);
-        let mut arr: Arr = [0; LEN];
-        if v.len() != LEN {
-            let actual = v.len();
-            return Err(InvalidKeyLength { actual });
+        let mut v = Zeroizing::new(v);
+        if v.starts_with(b"sk-ant-oat") {
+            return Err(InvalidKey::AccessToken);
         }
-
-        arr.copy_from_slice(&v);
-        Ok(Key { mem: arr })
+        if v.len() != LEN {
+            return Err(InvalidKey::Length { actual: v.len() });
+        }
+        // As `HeaderValue::from_bytes` has it.
+        if v.iter().any(|b| b.is_ascii_control() && *b != b'\t') {
+            return Err(InvalidKey::Character);
+        }
+        // Moved, not copied: there is no second copy to wipe.
+        Ok(Key {
+            mem: std::mem::take(&mut *v),
+            scheme: Scheme::ApiKey,
+        })
     }
 }
 
 impl std::fmt::Debug for Key {
-    /// Prints `Key([REDACTED])`, never the key.
+    /// Prints `Key([REDACTED])`, never the key or its kind.
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("Key([REDACTED])")
+    }
+}
+
+/// An OAuth bearer token for an MCP server
+/// ([`McpServer::authorization_token`]). Like a [`Key`] it is zeroized on drop
+/// and redacted in [`Debug`]; use [`Token::read`] to get at it.
+///
+/// Unlike a [`Key`] it is part of the request body, so it **serializes in the
+/// clear**: see [`McpServer`] before saving a [`Prompt`] that has one.
+///
+/// [`McpServer`]: crate::tool::McpServer
+/// [`McpServer::authorization_token`]: crate::tool::McpServer::authorization_token
+/// [`Prompt`]: crate::Prompt
+/// [`Debug`]: std::fmt::Debug
+#[derive(Clone, ZeroizeOnDrop)]
+#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+pub struct Token(String);
+
+impl Token {
+    /// Read the token. It is zeroized on drop.
+    pub fn read(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Takes the [`String`] over without a copy. There is no `From<&str>`: a token
+/// should not be a string literal.
+impl From<String> for Token {
+    fn from(token: String) -> Self {
+        Self(token)
+    }
+}
+
+impl std::fmt::Debug for Token {
+    /// Prints `Token([REDACTED])`, never the token.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Token([REDACTED])")
+    }
+}
+
+impl Serialize for Token {
+    /// The token itself, as the API needs it.
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Token {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self)
+    }
+}
+
+/// A string, as serialized.
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for Token {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Token".into()
+    }
+
+    fn json_schema(
+        generator: &mut schemars::SchemaGenerator,
+    ) -> schemars::Schema {
+        String::json_schema(generator)
     }
 }
 
@@ -104,12 +282,87 @@ mod tests {
     const _: fn() = || {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<Key>();
+        assert_zeroize_on_drop::<Token>();
     };
+
+    #[test]
+    fn token_debug_is_redacted_and_serde_is_not() {
+        let token = Token::from("not-a-real-token".to_string());
+        assert_eq!(format!("{token:?}"), "Token([REDACTED])");
+        assert_eq!(format!("{token:#?}"), "Token([REDACTED])");
+        let json = serde_json::to_string(&token).unwrap();
+        assert_eq!(json, r#""not-a-real-token""#);
+        assert_eq!(serde_json::from_str::<Token>(&json).unwrap(), token);
+    }
 
     #[test]
     fn test_invalid_key_length() {
         let key = "test_key".to_string();
         let err = Key::try_from(key).unwrap_err();
         assert_eq!(err.to_string(), "Invalid key length: 8 (expected 108)");
+    }
+
+    /// Refused where it is read, not at the first request (which panicked, or
+    /// sent a token as a key), and without quoting it.
+    #[test]
+    fn what_is_no_api_key_is_refused() {
+        let token = format!("sk-ant-oat01-{}", "x".repeat(LEN - 13));
+        for (bad, why) in [
+            (token.clone(), InvalidKey::AccessToken),
+            (token[..50].into(), InvalidKey::AccessToken),
+            (format!("{}\n", &API_KEY[1..]), InvalidKey::Character),
+            (format!("{}\0", &API_KEY[1..]), InvalidKey::Character),
+            (format!("{API_KEY}\n"), InvalidKey::Length { actual: 109 }),
+        ] {
+            let error = Key::try_from(bad.clone()).unwrap_err();
+            assert_eq!(error, why);
+            let shown = format!("{error} {error:?}");
+            for part in bad.as_bytes().windows(8) {
+                let part = String::from_utf8_lossy(part);
+                assert!(!shown.contains(&*part), "{part:?} in {shown}");
+            }
+        }
+        // Any other byte makes a header, if not a key.
+        #[cfg(feature = "client")]
+        for byte in (0..=u8::MAX).filter(|b| *b != b'\n') {
+            let mut key = API_KEY.as_bytes().to_vec();
+            key[LEN - 1] = byte;
+            let _ = Key::try_from(key).map(|key| key.header());
+        }
+    }
+
+    // Made up: a real token would not be a literal here.
+    const TOKEN: &str = "sk-ant-oat01-not_a-real.token~+/==";
+
+    #[test]
+    fn a_bearer_token_has_any_length_and_is_redacted() {
+        let key = Key::bearer(TOKEN.to_string()).unwrap();
+        assert_eq!(key.read(), TOKEN.as_bytes());
+        assert_eq!(format!("{key:?}"), "Key([REDACTED])");
+    }
+
+    /// Refused where it is read, and without quoting it.
+    #[test]
+    fn a_malformed_token_is_refused() {
+        for bad in ["", "sk-ant-oat01-abc\n", "sk ant", "sk-ant-é"] {
+            let err = Key::bearer(bad.to_string()).unwrap_err().to_string();
+            assert!(!err.contains("sk-ant"), "{err}");
+        }
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn each_kind_has_its_header() {
+        let (name, value) =
+            Key::try_from(API_KEY.to_string()).unwrap().header();
+        assert_eq!((name.as_str(), value.is_sensitive()), ("x-api-key", true));
+        assert_eq!(value, API_KEY);
+
+        let (name, value) = Key::bearer(TOKEN.to_string()).unwrap().header();
+        assert_eq!(
+            (name.as_str(), value.is_sensitive()),
+            ("authorization", true)
+        );
+        assert_eq!(value, format!("Bearer {TOKEN}"));
     }
 }
