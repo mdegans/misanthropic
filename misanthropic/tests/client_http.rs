@@ -1064,9 +1064,10 @@ fn newer_payloads_have_constructors() {
     let back: Message =
         serde_json::from_value(serde_json::to_value(&message).unwrap())
             .unwrap();
+    // By their JSON: `StopReason` is `PartialEq` only with `partial-eq`.
     assert_eq!(
-        back.stop_details.unwrap().kind,
-        message.stop_details.unwrap().kind
+        serde_json::to_value(back.stop_details.unwrap().kind).unwrap(),
+        serde_json::to_value(message.stop_details.unwrap().kind).unwrap()
     );
 
     let types = [
