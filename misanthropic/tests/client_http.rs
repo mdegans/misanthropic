@@ -224,7 +224,7 @@ async fn a_bearer_token_has_its_own_header() {
 
     client.message(prompt()).await.unwrap();
     let mut client = client;
-    client.key = Key::bearer("sk-ant-oat01-fake".into()).unwrap().into();
+    client.credential = Key::bearer("sk-ant-oat01-fake".into()).unwrap().into();
     client.message(prompt()).await.unwrap();
 
     let requests = server.received_requests().await.unwrap();
@@ -2014,7 +2014,7 @@ async fn a_redirect_never_takes_the_key_to_another_host() {
     for client in [
         client.clone(),
         Client {
-            key: Key::bearer("not-a-token".into()).unwrap().into(),
+            credential: Key::bearer("not-a-token".into()).unwrap().into(),
             ..client.clone()
         },
     ] {
@@ -2032,6 +2032,44 @@ async fn a_redirect_never_takes_the_key_to_another_host() {
     assert!(elsewhere.received_requests().await.unwrap().is_empty());
 
     client.message(prompt()).await.unwrap();
+}
+
+/// Nor does the URL that an ended batch gives for its results, whatever kind
+/// of credential it is: they come from where the batch is, as they do through
+/// a gateway that leaves that URL as the API wrote it.
+#[tokio::test]
+async fn results_are_never_fetched_from_another_host() {
+    let (server, client) = setup().await;
+    let (elsewhere, _) = setup().await;
+    let url = format!("{}/v1/messages/batches/x/results", elsewhere.uri());
+    let mut ended = batch_meta("ended", Some(url));
+    // Nor by the id in the answer.
+    ended["id"] = "msgbatch_another".into();
+    let polled = format!("/gw/v1/messages/batches/{BATCH_ID}");
+    Mock::given(path(&polled))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&ended))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("{polled}/results")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(include_str!(
+            "../test/data/batches/results.jsonl"
+        )))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let gateway = format!("{}/gw", server.uri());
+    let client = Client::from_credential(client.credential.clone());
+    let client = client.base_url(gateway).unwrap();
+    let mut bearer = client.clone();
+    bearer.credential = Key::bearer("not-a-token".into()).unwrap().into();
+    for client in [client, bearer] {
+        let meta: Meta =
+            serde_json::from_value(batch_meta("in_progress", None)).unwrap();
+        let pending = Pending::new(Vec::<(Id, Prompt)>::new(), meta);
+        let polled = client.batch_poll(pending).await;
+        assert!(matches!(polled, Ok(Batch::Ready(_))));
+    }
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
 }
 
 /// Nor does `models`, which collects its list, go on forever, nor stop short

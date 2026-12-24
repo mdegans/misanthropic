@@ -15,6 +15,72 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.34] — 2026-12-24
+
+A request that a client with an API key makes, and that uses none of what is
+new here, is sent byte for byte as before, headers and all.
+
+### Security
+
+- **An answer that quotes the credential doesn't get it into an error or the
+  log.** A proxy that shows what it was sent did, for an API key as for a
+  token. A text of a response that has 8 characters in a row of it, but for its
+  public start (`sk-ant-api03-`), is now `[left out: it quotes the
+  credential]`: the message, type, details and ids of an API error, a body that
+  is no JSON or not what it should be, the errors of a stream, and every line
+  that logs a response. What `Stream::record` writes is as it was received.
+- **`Client::batch_poll` never sends the credential to another host.** It
+  fetched the results from whatever URL the answer gave. Now that only says
+  that they are there, and they come from `Client::batch_url`, by the batch's
+  id. So they do behind a gateway too.
+- **An access token is never sent over plain `http`**, but to a loopback host:
+  `Error::InsecureUrl`. Nor to a URL with a user name or a password, which go
+  in the same header: `Error::UrlLogin`. API keys are sent as before, so use
+  `https` for a real one.
+- **Requests to a loopback host over plain `http` ignore the system's proxy
+  settings**, as a proxy would see the credential and the prompt.
+- **The debug log leaves out the user name and password of a URL.**
+
+### Breaking
+
+- **`Client::key` is now `Client::credential`**, a `Credential`, which can be
+  one that is renewed. `client.key = key.into()` becomes
+  `client.credential = key.into()`, and `client.key.read()` becomes
+  `client.credential.key().await?.read()`.
+- **`Client::request_raw` is async and returns a `Result`**, as a token may
+  have to be fetched. **`get_raw` and `post_raw` return the crate's
+  `client::Result`**, not `reqwest`'s.
+- **`Client` has a new public field, `loopback`**: the `reqwest::Client` for
+  plain `http` to this machine. What you set on an `inner` of your own, like a
+  timeout, does not apply there.
+
+### Added
+
+- **[Workload Identity Federation](https://platform.claude.com/docs/en/manage-claude/workload-identity-federation)**:
+  `Client::from_credential(Federation::new(rule, organization, identity))`
+  exchanges a token of your identity provider for a short-lived access token,
+  with no API key. `IdentityToken::file` is read again for every exchange;
+  `IdentityToken::from_fn` asks a provider. The exchange is only made over
+  `https`, or to a loopback host, follows no redirect, and has 30 seconds. No
+  error or log has any text of the token endpoint's in it. See the
+  `federation` module and the `federation_check` example.
+- **`credential::Source`**, for access tokens from anywhere else. Tokens are
+  shared by a client's clones, fetched once however many requests wait, and
+  renewed before they run out.
+- **A request whose token is refused (`401`) is sent once more with a new
+  one**, but not one that creates a batch, a file or a skill, or that has MCP
+  servers, nor `Client::post`: `ErrorInfo::token_replaced` says that the next
+  request has a new token. This is only for a credential that can be renewed.
+- **`client::Error::Credential`**, with a `credential::Error` that says why
+  there is no token; and **`Error::TokenRefused`**, for a token that the API
+  refused and that could not be replaced. `is_retryable` knows both.
+
+### Fixed
+
+- A response header that can't be read is no longer quoted in the log, nor is
+  the type of an unknown delta or the id of an unknown batch result: the
+  message or the batch has them.
+
 ## [1.0.0-alpha.33] — 2026-12-24
 
 A prompt that uses none of what is new here is sent byte for byte as before,

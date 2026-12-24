@@ -494,6 +494,15 @@ name = "triage_stream"
 required-features = ["client"]
 doc-scrape-examples = true
 
+# Makes a real token exchange, so only a person may run it: it refuses in CI,
+# and nothing in the repo runs it. `test = false`: compiled, never run, by
+# `cargo test`.
+[[example]]
+name = "federation_check"
+required-features = ["client"]
+doc-scrape-examples = true
+test = false
+
 [[example]]
 name = "advisor"
 required-features = ["client"]

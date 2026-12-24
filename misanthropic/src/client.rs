@@ -17,11 +17,14 @@ use serde::{Deserialize, Serialize};
 
 #[allow(unused_imports)] // because lots of conditional compilation
 use crate::{
-    ApiVersion, Beta, Key, Prompt, UserProfileId, WorkspaceId, beta, key,
+    ApiVersion, Beta, Key, Prompt, UserProfileId, WorkspaceId, beta,
+    key::{self, Sent},
     model::{self, Model, ModelInfo, Models},
     page::Query,
     response,
 };
+#[cfg(feature = "client")]
+use crate::{Credential, credential};
 
 #[cfg(all(feature = "batch", feature = "client"))]
 use crate::batch::{self, IdentifiedBatchResult, Prompts};
@@ -39,6 +42,19 @@ pub type Result<T> = std::result::Result<T, Error>;
 ///
 /// See [`Self::new`] for creating a new client and [`Self::message`] and
 /// [`Self::stream`] to get started.
+///
+/// ## Which [credential] to use
+///
+/// - An API key: [`Self::new`].
+/// - In CI, a cluster or a cloud, whose identity provider can say who your
+///   code is, [Workload Identity Federation](crate::federation):
+///   [`Self::from_credential`]. No secret to keep, and tokens are renewed.
+/// - An access token you already have, for as long as it lasts:
+///   [`Self::bearer`].
+/// - Tokens from anywhere else: a [`credential::Source`] of your own, in
+///   [`Self::from_credential`].
+///
+/// [credential]: <https://platform.claude.com/docs/en/manage-claude/authentication>
 #[derive(Clone)]
 #[cfg(feature = "client")]
 pub struct Client {
@@ -48,20 +64,29 @@ pub struct Client {
     /// ## Note:
     /// - The `anthropic-version` header is **set automatically on
     ///   requests**, from [`Self::api_version`].
-    /// - The API [`Key`] is **set automatically on requests**. Set
-    ///   [`Self::key`] to change the [`Key`].
-    /// - **Do not use** `client.inner.get` directly. Use `Self::get` instead
-    ///   to safely set the API [`Key`] as sensitive.
+    /// - The [`Credential`] is **set automatically on requests**. Set
+    ///   [`Self::credential`] to change it.
+    /// - **Do not use** `client.inner.get` directly. Use [`Self::get_raw`]
+    ///   instead to safely set the [`Credential`] as sensitive.
     /// - The default client **refuses a redirect to another host**, scheme or
     ///   port, which would hand it the [`Key`]: [`reqwest`] strips only the
     ///   standard credential headers, not `x-api-key`. Give one of your own a
     ///   [`redirect::Policy`](reqwest::redirect::Policy) that does the same,
-    ///   or `Policy::none()`.
+    ///   or `Policy::none()`. It is not only for the [`Key`]: under
+    ///   [`reqwest`]'s own policy a `307` or `308` sends **the whole request
+    ///   body**, prompts and all, on to the new host, whatever the credential.
     pub inner: reqwest::Client,
-    /// API [`Key`] for convenience. It can be set to a new [`Key`] to
-    /// change the key used for requests: those of this [`Client`], not of its
-    /// clones.
-    pub key: Arc<Key>,
+    /// [`Self::inner`]'s stand-in for plain `http` to a loopback host
+    /// (`localhost`, `127.0.0.1`, `[::1]`). It ignores the system's proxy
+    /// settings, as a proxy would be sent the [`Credential`] and the prompt in
+    /// the clear. What you set on an `inner` of your own, like a timeout, you
+    /// may want here too.
+    pub loopback: reqwest::Client,
+    /// What requests authenticate with. It can be set to another, from a
+    /// [`Key`] or a [`credential::Source`] with `.into()`, which changes the
+    /// requests of this [`Client`], not of its clones. They share a source,
+    /// and its token, until then.
+    pub credential: Credential,
     /// Custom endpoint for the Messages API. Defaults to [`Self::MESSAGES_URL`].
     pub messages_url: Arc<Url>,
     /// Custom endpoint for the Batch API. Defaults to [`Self::BATCH_URL`].
@@ -129,8 +154,9 @@ impl Client {
     }
 
     /// Create a new [`Client`] that authenticates with an [access token]
-    /// (`sk-ant-oat01-…`) where [`Self::new`] takes an API key. See
-    /// [`Key::bearer`], for replacing it when it expires too.
+    /// (`sk-ant-oat01-…`) where [`Self::new`] takes an API key. It is not
+    /// renewed: see [`Self::from_credential`] for that. Nor is it sent over
+    /// plain `http`, but to this machine: see [`Self::base_url`].
     ///
     /// ```rust
     /// # use misanthropic::Client;
@@ -148,6 +174,39 @@ impl Client {
 
     /// Create a new [`Client`] with the given [`Key`].
     pub fn from_key(key: Key) -> Self {
+        Self::from_credential(key)
+    }
+
+    /// Create a new [`Client`] with any [`Credential`]: a
+    /// [`Federation`](crate::Federation), a [`credential::Source`] of your
+    /// own, or a [`Key`].
+    ///
+    /// A source is asked for a token at the first request, and for the next
+    /// before that one runs out. Clones share the token.
+    ///
+    /// If the API refuses a token sooner (a `401`), and it is more than a
+    /// minute old, the next request gets a new one. A request for a message, a
+    /// stream or a token count, one that only reads, and one that deletes or
+    /// cancels is itself sent once more with it. **One that creates** a batch,
+    /// a file or a skill is not, nor one with
+    /// [MCP servers](Prompt::add_mcp_server), whose tools act on other
+    /// systems, nor [`Self::post`]: the API does nothing for a refused token,
+    /// but something on the way could have passed the request on before it
+    /// answered. Its error says so ([`ErrorInfo::token_replaced`]).
+    ///
+    /// ```rust
+    /// use misanthropic::{Client, Federation, federation::IdentityToken};
+    ///
+    /// let client = Client::from_credential(Federation::new(
+    ///     "fdrl_...",
+    ///     "00000000-0000-0000-0000-000000000000",
+    ///     IdentityToken::file("/var/run/secrets/anthropic.com/token"),
+    /// ));
+    /// ```
+    pub fn from_credential<C>(credential: C) -> Self
+    where
+        C: Into<Credential>,
+    {
         #[cfg(feature = "log")]
         {
             log::debug!(concat!(
@@ -159,22 +218,10 @@ impl Client {
             log::debug!("Anthropic version: {}", ApiVersion::default());
         }
 
-        // Headers for all requests.
-        let mut headers = reqwest::header::HeaderMap::new();
-
-        // Content type needs to be set to JSON.
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            reqwest::header::HeaderValue::from_static("application/json"),
-        );
-
         Self {
-            inner: reqwest::Client::builder()
-                .default_headers(headers)
-                .redirect(same_origin())
-                .build()
-                .unwrap(),
-            key: Arc::new(key),
+            inner: http().build().unwrap(),
+            loopback: loopback_http().build().unwrap(),
+            credential: credential.into(),
             messages_url: Arc::new(Url::parse(Self::MESSAGES_URL).unwrap()),
             batch_url: Arc::new(Url::parse(Self::BATCH_URL).unwrap()),
             models_url: Arc::new(Url::parse(Self::MODELS_URL).unwrap()),
@@ -308,6 +355,15 @@ impl Client {
     /// kept. Useful for pointing at Ollama's Anthropic-compatible endpoint,
     /// proxies, or test servers.
     ///
+    /// Use `https` for anything but this machine. An access token, or any
+    /// [renewable](credential::Source) credential, is never sent over plain
+    /// `http` to another ([`Error::InsecureUrl`]). **An API key is**, for the
+    /// sake of compatible servers on a local network, which mostly take any:
+    /// everyone on the way can read a real one, and the prompts.
+    ///
+    /// Nor can the URL have a user name or a password if the credential is a
+    /// token ([`Error::UrlLogin`]): both go in the `Authorization` header.
+    ///
     /// Accepts anything [`reqwest::IntoUrl`] does — `&str`, `String`, or an
     /// already-parsed [`Url`], the last of which skips a redundant reparse.
     ///
@@ -323,17 +379,7 @@ impl Client {
     ) -> reqwest::Result<Self> {
         let base = base.into_url()?;
 
-        let rebase = |endpoint: &Url| -> Arc<Url> {
-            let mut new = base.clone();
-            new.path_segments_mut()
-                // `into_url` rejects URLs without a host, and only those
-                // (`mailto:`, `data:`, …) can't be a base.
-                .expect("a URL with a host can be a base")
-                .pop_if_empty()
-                .extend(endpoint.path_segments().into_iter().flatten());
-            new.set_query(endpoint.query());
-            Arc::new(new)
-        };
+        let rebase = |endpoint: &Url| Arc::new(rebase(&base, endpoint));
 
         self.messages_url = rebase(&self.messages_url);
         self.batch_url = rebase(&self.batch_url);
@@ -345,27 +391,148 @@ impl Client {
         Ok(self)
     }
 
-    /// Create a [`reqwest::RequestBuilder`] with the API key set as a sensitive
-    /// header value.
-    pub fn request_raw<U>(
+    /// Create a [`reqwest::RequestBuilder`] with the [`Credential`] set as a
+    /// sensitive header value. This fetches a token if it is due.
+    ///
+    /// Send it soon, and yourself: a token the API refuses is not replaced, as
+    /// it is for every other method.
+    pub async fn request_raw<U>(
         &self,
         method: reqwest::Method,
         url: U,
-    ) -> reqwest::RequestBuilder
+    ) -> Result<reqwest::RequestBuilder>
     where
         U: reqwest::IntoUrl,
     {
+        let url = url.into_url()?;
+        self.check_url(&url)?;
+        let key = self.credential.key().await?;
+        Ok(self.request_with(self.http_for(&url), &key, method, url))
+    }
+
+    /// Refuse a URL that would show the credential to others: see
+    /// [`Self::base_url`]. The URLs are public and the credential can be
+    /// swapped, so this is for every request.
+    fn check_url(&self, url: &Url) -> Result<()> {
+        if !self.credential.is_token() {
+            return Ok(());
+        }
+        let host = || url.host_str().unwrap_or_default().into();
+        if url.scheme() != "https" && !is_loopback_http(url) {
+            return Err(Error::InsecureUrl { host: host() });
+        }
+        if has_login(url) {
+            return Err(Error::UrlLogin { host: host() });
+        }
+        Ok(())
+    }
+
+    fn http_for(&self, url: &Url) -> &reqwest::Client {
+        if is_loopback_http(url) {
+            &self.loopback
+        } else {
+            &self.inner
+        }
+    }
+
+    /// Send a request, with what `build` adds to it. If the API refuses a
+    /// token that may have run out, send it once more with a new one, if
+    /// `repeat` allows.
+    pub(crate) async fn send<U, B>(
+        &self,
+        repeat: Repeat,
+        method: reqwest::Method,
+        url: U,
+        build: B,
+    ) -> Result<reqwest::Response>
+    where
+        U: reqwest::IntoUrl,
+        B: FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    {
+        let url = url.into_url()?;
+        // Before a token is fetched for nothing.
+        self.check_url(&url)?;
+        let http = self.http_for(&url);
+        let key = self.credential.key().await?;
+        let request =
+            build(self.request_with(http, &key, method, url)).build()?;
+        // The body is shared, not copied.
+        let again = (repeat == Repeat::Once && self.credential.is_renewed())
+            .then(|| request.try_clone())
+            .flatten();
+
+        let sent = Sent::from(key.clone());
+        let mut response = http
+            .execute(request)
+            .await
+            .map_err(|e| unquoted(e, &sent))?;
+        response.extensions_mut().insert(sent);
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED
+            || !self.credential.reject(&key)
+        {
+            return Ok(response);
+        }
+        let request_id = response
+            .headers()
+            .get("request-id")
+            .and_then(|id| as_request_id(id.to_str().ok()?))
+            .filter(|id| !key::shares(id, key.read(), 8))
+            .map(str::to_owned);
+        #[cfg(feature = "log")]
+        log::warn!(
+            "The API refused the access token{}",
+            credential::request(request_id.as_deref())
+        );
+        let Some(mut again) = again else {
+            response.extensions_mut().insert(NotRepeated);
+            return Ok(response);
+        };
+        let new = match self.credential.key().await {
+            Ok(new) => new,
+            Err(error) => {
+                return Err(Error::TokenRefused { request_id, error });
+            }
+        };
+        let (name, credential) = new.header();
+        // A source can go from one kind of key to the other. Else it is only
+        // replaced, which leaves it in its place.
+        if key.is_bearer() != new.is_bearer() {
+            again.headers_mut().remove(key.header().0);
+        }
+        again.headers_mut().insert(name, credential);
+        let sent = Sent::from(new);
+        let mut response =
+            http.execute(again).await.map_err(|e| unquoted(e, &sent))?;
+        response.extensions_mut().insert(sent);
+        #[cfg(feature = "log")]
+        log::info!(
+            "The API answered {} to a new access token{}",
+            response.status(),
+            request_id
+                .map(|id| format!(" (after request {id})"))
+                .unwrap_or_default()
+        );
+        Ok(response)
+    }
+
+    /// A request with every header of the client's.
+    fn request_with(
+        &self,
+        http: &reqwest::Client,
+        key: &Key,
+        method: reqwest::Method,
+        url: Url,
+    ) -> reqwest::RequestBuilder {
         #[cfg(feature = "log")]
         {
             if !matches!(method, reqwest::Method::POST) {
                 // We log in the post method for POST requests.
-                log::debug!("{}({})", method, url.as_str());
+                log::debug!("{}({})", method, without_login(&url));
             }
         }
 
-        let (name, credential) = self.key.header();
-        let builder = self
-            .inner
+        let (name, credential) = key.header();
+        let builder = http
             .request(method, url)
             .header(name, credential)
             .header("anthropic-version", self.api_version.as_str());
@@ -395,18 +562,15 @@ impl Client {
         })
     }
 
-    /// Send a GET request with the API key set as a sensitive header value.
-    /// Returns a [`reqwest::Result`] for maximum flexibility.
-    pub async fn get_raw<U>(&self, url: U) -> reqwest::Result<reqwest::Response>
+    /// Send a GET request with the [`Credential`] set as a sensitive header
+    /// value. Any answer is `Ok`, whatever its status.
+    pub async fn get_raw<U>(&self, url: U) -> Result<reqwest::Response>
     where
         U: reqwest::IntoUrl,
     {
-        #[cfg(feature = "log")]
-        {
-            log::debug!("GET:{}", url.as_str());
-        }
-
-        self.request_raw(reqwest::Method::GET, url).send().await
+        let method = reqwest::Method::GET;
+        self.send(Repeat::Once, method, url, |request| request)
+            .await
     }
 
     /// Send a GET and return the response body as a `String`.
@@ -425,43 +589,69 @@ impl Client {
     /// `debug!` level — matching the `RECV:{body}` pattern used by
     /// `request_json` for POST responses. Previously GETs logged only
     /// the request URL.
-    pub(crate) async fn get<U>(&self, url: U) -> Result<String>
+    pub(crate) async fn get<U>(&self, url: U) -> Result<Body>
     where
         U: reqwest::IntoUrl,
     {
         ok_body(self.get_raw(url).await?).await
     }
 
-    /// Send a POST request with the API key set as a sensitive header value.
-    /// Returns a [`reqwest::Result`] for maximum flexibility.
+    /// Send a DELETE and return the response body.
+    pub(crate) async fn delete(&self, url: Url) -> Result<Body> {
+        let method = reqwest::Method::DELETE;
+        let send = self.send(Repeat::Once, method, url, |request| request);
+        ok_body(send.await?).await
+    }
+
+    /// Send a POST request with the [`Credential`] set as a sensitive header
+    /// value. Any answer is `Ok`, whatever its status.
+    ///
+    /// It is sent once, as is [`Self::post`]: this can't tell what it creates,
+    /// so one whose token is refused (a `401`) is yours to repeat. See
+    /// [`Self::from_credential`].
     pub async fn post_raw<U, B>(
         &self,
         url: U,
         body: B,
-    ) -> reqwest::Result<reqwest::Response>
+    ) -> Result<reqwest::Response>
+    where
+        U: reqwest::IntoUrl,
+        B: serde::Serialize,
+    {
+        self.post_json(Repeat::Never, url, body).await
+    }
+
+    async fn post_json<U, B>(
+        &self,
+        repeat: Repeat,
+        url: U,
+        body: B,
+    ) -> Result<reqwest::Response>
     where
         U: reqwest::IntoUrl,
         B: serde::Serialize,
     {
         let url: reqwest::Url = url.into_url()?;
+        // Before it is logged.
+        self.check_url(&url)?;
 
         // The copy to redact is made only for a reader: a body can be large.
         #[cfg(feature = "log")]
         if log::log_enabled!(log::Level::Debug) {
             if let Ok(json) = serde_json::to_string_pretty(&body) {
-                log::debug!("POST({}):{}", url, redact(&json));
+                log::debug!("POST({}):{}", without_login(&url), redact(&json));
             } else {
                 log::warn!("Could not serialize body. Request will fail.");
             }
         }
 
-        let req = self.request_raw(reqwest::Method::POST, url);
-
-        req.json(&body).send().await
+        let method = reqwest::Method::POST;
+        self.send(repeat, method, url, |request| request.json(&body))
+            .await
     }
 
-    /// Same as [`Self::post_raw`] but returns a crate [`Result`] instead of a
-    /// [`reqwest`] result. Parses [`AnthropicError`]s.
+    /// Same as [`Self::post_raw`] but a non-OK status is an error. Parses
+    /// [`AnthropicError`]s.
     ///
     /// On non-OK statuses, attempts to parse the body as an
     /// [`AnthropicError`]. If that fails (edge proxy returned HTML,
@@ -479,9 +669,23 @@ impl Client {
         U: reqwest::IntoUrl,
         B: serde::Serialize,
     {
+        self.post_checked(Repeat::Never, url, body).await
+    }
+
+    /// [`Self::post`], and once more if `repeat` allows.
+    async fn post_checked<U, B>(
+        &self,
+        repeat: Repeat,
+        url: U,
+        body: B,
+    ) -> Result<reqwest::Response>
+    where
+        U: reqwest::IntoUrl,
+        B: serde::Serialize,
+    {
         let body = serde_json::to_value(body)?;
         self.api_version.check(&body)?;
-        accepted(self.post_raw(url, body).await?).await
+        accepted(self.post_json(repeat, url, body).await?).await
     }
 
     /// [All available models], newest first, following every page. [`Models`]
@@ -593,9 +797,16 @@ impl Client {
     {
         let json = serde_json::to_value(prompt)?;
         let streaming = json["stream"].as_bool().unwrap_or(false);
-        let response: reqwest::Response = self.post(url, json).await?;
+        // The calls of an MCP server's tools act on other systems.
+        let mcp = json["mcp_servers"].as_array();
+        let repeat = match mcp.is_some_and(|servers| !servers.is_empty()) {
+            true => Repeat::Never,
+            false => Repeat::Once,
+        };
+        let response = self.post_checked(repeat, url, json).await?;
         // Now: reading the body consumes the response, headers and all.
-        let meta = response::Meta::from(response.headers());
+        let sent = sent(&response);
+        let meta = response_meta(response.headers(), &sent);
 
         if streaming {
             #[cfg(feature = "log")]
@@ -605,7 +816,8 @@ impl Client {
 
             // Get a stream and wrap it in our stream type.
             Ok(crate::Response::Stream {
-                stream: crate::Stream::new(
+                stream: crate::Stream::answering(
+                    sent,
                     response.bytes_stream().eventsource(),
                 )
                 .with_meta(meta),
@@ -630,7 +842,7 @@ impl Client {
                     .unwrap_or_else(|| {
                         String::from_utf8_lossy(&body).into_owned()
                     });
-                log::debug!("RECV:{}", redact(&body));
+                log::debug!("RECV:{}", sent.logged(&body));
             }
 
             // Get a single response message.
@@ -638,16 +850,17 @@ impl Client {
                 message: match serde_json::from_slice(&body) {
                     Ok(msg) => response::Message::with_meta(msg, meta),
                     Err(e) => {
+                        let body = String::from_utf8_lossy(&body);
                         #[cfg(feature = "log")]
                         {
                             log::error!(
                                 "ERROR:Could not parse {} from JSON: {}",
                                 stringify!(response::Message),
-                                redact(&String::from_utf8_lossy(&body))
+                                sent.logged(&body)
                             );
                         }
 
-                        return Err(e.into());
+                        return Err(parse_error(e, &body, &sent));
                     }
                 },
             })
@@ -786,6 +999,9 @@ impl Client {
     /// The prompt type `P` does not need to be [`Serialize`] — polling only
     /// downloads results, it never re-serializes prompts.
     ///
+    /// The results come from [`Self::batch_url`], whatever URL the API gives
+    /// for them ([`Pending::results_url`](batch::Pending::results_url)).
+    ///
     /// An error hands the batch back ([`batch::Error`]). All but one are
     /// worth another poll: [`Error::NoBatchResults`] is final, for a batch
     /// that ended and whose results are gone.
@@ -823,24 +1039,25 @@ impl Client {
             };
         }
 
-        let url =
-            bail!(self.batch_endpoint([pending.meta.id.as_str()]), pending);
+        // Both before the answer replaces the metadata, id and all.
+        let id = pending.meta.id.as_str();
+        let results = self.batch_endpoint([id, "results"]);
+        let url = bail!(self.batch_endpoint([id]), pending);
+        let results = bail!(results, pending);
 
         // Update the metadata with the latest status. `get` returns the
         // body as text and already surfaces non-JSON error bodies via
         // `Error::NonJsonResponse`, so any failure here is an actual
         // parse error on a body that was at least plausible JSON.
         let meta_body = bail!(self.get(url).await, pending);
-        pending.meta = bail!(serde_json::from_str(&meta_body), pending);
+        pending.meta = bail!(parse_json(&meta_body, "batch::Meta"), pending);
 
-        // Cloned up front so the immutable borrow of `pending` ends here —
-        // the error path below needs to move `pending` into `batch::Error`.
-        let results_url = pending.results_url().cloned();
-
-        // Check if we're done.
-        if let Some(url) = results_url {
+        // Its URL says that the results are there. It is not where they are
+        // fetched: it could name any host, which would be sent the credential,
+        // and behind a gateway it is not the gateway's.
+        if pending.results_url().is_some() {
             // Download the json lines file with `IdentifiedBatchResult`s.
-            let response = bail!(self.get(url).await, pending);
+            let response = bail!(self.get(results).await, pending);
 
             // A line that does not parse is skipped, not fatal: the results
             // it came with are paid for. `Ready::iter_missing` shows whose
@@ -859,8 +1076,8 @@ impl Client {
                         {
                             log::error!(
                                 "Could not parse line from batch result `{}` because: {}",
-                                redact(line),
-                                e
+                                response.sent.logged(line),
+                                parse_error(e, line, &response.sent)
                             );
                         }
                         None
@@ -989,11 +1206,11 @@ impl Client {
         B: AsRef<str>,
     {
         let url = self.batch_endpoint([batch.as_ref(), "results"])?;
-        self.get(url)
-            .await?
-            .lines()
+        let body = self.get(url).await?;
+        body.lines()
             .map(|line| {
-                let line = IdentifiedBatchResult::parse(line)?;
+                let line = IdentifiedBatchResult::parse(line)
+                    .map_err(|e| parse_error(e, line, &body.sent))?;
                 Ok((line.id, line.result))
             })
             .collect()
@@ -1016,12 +1233,15 @@ impl Client {
     {
         let url = self.batch_endpoint([batch.as_ref(), "cancel"])?;
         #[cfg(feature = "log")]
-        log::debug!("POST({url})");
+        log::debug!("POST({})", without_login(&url));
         // The endpoint takes no body.
-        let request = self
-            .request_raw(reqwest::Method::POST, url)
-            .header(reqwest::header::CONTENT_LENGTH, 0);
-        parse_json(&ok_body(request.send().await?).await?, "batch::Meta")
+        let response = self
+            // Canceling twice is fine.
+            .send(Repeat::Once, reqwest::Method::POST, url, |request| {
+                request.header(reqwest::header::CONTENT_LENGTH, 0)
+            })
+            .await?;
+        parse_json(&ok_body(response).await?, "batch::Meta")
     }
 
     /// [Delete] an ended `batch` and its results, by its id. One still
@@ -1038,8 +1258,7 @@ impl Client {
         B: AsRef<str>,
     {
         let url = self.batch_endpoint([batch.as_ref()])?;
-        let request = self.request_raw(reqwest::Method::DELETE, url);
-        parse_json(&ok_body(request.send().await?).await?, "batch::Deleted")
+        parse_json(&self.delete(url).await?, "batch::Deleted")
     }
 
     /// [`Self::batch_url`] with `segments` added to its path, each escaped,
@@ -1116,8 +1335,9 @@ impl Client {
             map.retain(|k, _| !NOT_COUNTABLE.contains(&k.as_str()));
         }
 
-        let response = self.post(self.count_tokens_url.as_str(), body).await?;
-        let meta = response::Meta::from(response.headers());
+        let url = self.count_tokens_url.as_str();
+        let response = self.post_checked(Repeat::Once, url, body).await?;
+        let meta = response_meta(response.headers(), &sent(&response));
         let count: response::TokenCount =
             parse_body(response, "response::TokenCount").await?;
 
@@ -1141,6 +1361,78 @@ impl From<Key> for Client {
 /// how much content was elided.
 #[cfg(any(feature = "client", test))]
 const NON_JSON_BODY_SNIPPET_LEN: usize = 2048;
+
+/// `endpoint`'s path and query, under `base`.
+#[cfg(feature = "client")]
+pub(crate) fn rebase(base: &Url, endpoint: &Url) -> Url {
+    let mut new = base.clone();
+    new.path_segments_mut()
+        // `into_url` rejects URLs without a host, and only those (`mailto:`,
+        // `data:`, …) can't be a base.
+        .expect("a URL with a host can be a base")
+        .pop_if_empty()
+        .extend(endpoint.path_segments().into_iter().flatten());
+    new.set_query(endpoint.query());
+    new
+}
+
+/// `url` for the log, without a [login](has_login).
+#[cfg(all(feature = "client", feature = "log"))]
+pub(crate) fn without_login(url: &Url) -> std::borrow::Cow<'_, Url> {
+    if !has_login(url) {
+        return Cow::Borrowed(url);
+    }
+    let mut url = url.clone();
+    // They fail only for a URL that has no host, and so no login.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Cow::Owned(url)
+}
+
+/// An HTTP client for JSON and credentials.
+#[cfg(feature = "client")]
+pub(crate) fn http() -> reqwest::ClientBuilder {
+    use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+
+    let json = HeaderValue::from_static("application/json");
+    reqwest::Client::builder()
+        .default_headers(HeaderMap::from_iter([(CONTENT_TYPE, json)]))
+        .redirect(same_origin())
+}
+
+/// [`http`], for plain `http` to this machine: see [`Client::loopback`].
+#[cfg(feature = "client")]
+pub(crate) fn loopback_http() -> reqwest::ClientBuilder {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    // Whatever a resolver or a hosts file says it is. 0 is for the URL's port.
+    let localhost: [SocketAddr; 2] = [
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        (Ipv6Addr::LOCALHOST, 0).into(),
+    ];
+    http().no_proxy().resolve_to_addrs("localhost", &localhost)
+}
+
+/// Whether `url` is plain `http`, and can only be this machine.
+#[cfg(feature = "client")]
+pub(crate) fn is_loopback_http(url: &Url) -> bool {
+    use url::Host;
+
+    url.scheme() == "http"
+        && match url.host() {
+            Some(Host::Domain(name)) => name == "localhost",
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+}
+
+/// Whether `url` has a user name or a password, which [`reqwest`] sends as an
+/// `Authorization` of its own.
+#[cfg(feature = "client")]
+pub(crate) fn has_login(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
 
 /// Follow a redirect only within the scheme, host and port of the request,
 /// as another would get its headers: the key among them.
@@ -1167,7 +1459,7 @@ fn same_origin() -> reqwest::redirect::Policy {
 
 /// The message of `error`, with what was wrong with the request or stopped a
 /// redirect, if that is what it is: [`reqwest`] leaves it out.
-fn describe(error: &reqwest::Error) -> String {
+pub(crate) fn describe(error: &reqwest::Error) -> String {
     match std::error::Error::source(error) {
         Some(reason) if error.is_redirect() || error.is_builder() => {
             format!("{error}: {reason}")
@@ -1175,6 +1467,21 @@ fn describe(error: &reqwest::Error) -> String {
         _ => error.to_string(),
     }
 }
+
+/// Whether [`Client::send`] can send a request a second time.
+#[cfg(feature = "client")]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Repeat {
+    /// Once more: a repeat does nothing that lasts.
+    Once,
+    /// Never: it creates something or acts on something, or could.
+    Never,
+}
+
+/// Marks a response that refused a token, to a request that was not repeated.
+#[cfg(feature = "client")]
+#[derive(Clone)]
+struct NotRepeated;
 
 /// The `response` if its status is OK, or the [`Error`] that it is.
 #[cfg(feature = "client")]
@@ -1187,8 +1494,19 @@ pub(crate) async fn accepted(
     }
     // Read the headers before `text()` consumes the response.
     let headers = response.headers().clone();
-    let body = response.text().await?;
-    Err(error_response(status, &headers, &body))
+    let token_replaced = response.extensions().get::<NotRepeated>().is_some();
+    let sent = sent(&response);
+    let mut body = response.text().await?;
+    // An error of the API's is left to be looked at field by field.
+    if sent.is_in(&body) && body_error(&body).is_err() {
+        body = Sent::QUOTED.into();
+    }
+    let mut error = error_response(status, &headers, &body);
+    if let Error::Anthropic(error) = &mut error {
+        error.leave_out(&sent);
+        error.info_mut().token_replaced = token_replaced;
+    }
+    Err(error)
 }
 
 /// `base` with `segments` added to its path, each one escaped, and no trailing
@@ -1233,14 +1551,74 @@ pub(crate) fn file_name(
     Ok(name)
 }
 
+/// The credential that `response` is the answer to.
+#[cfg(feature = "client")]
+fn sent(response: &reqwest::Response) -> Sent {
+    let sent = response.extensions().get::<Sent>();
+    sent.cloned().unwrap_or_default()
+}
+
+/// The [`Meta`](response::Meta) in `headers`, but for what quotes the
+/// credential.
+#[cfg(feature = "client")]
+fn response_meta(
+    headers: &reqwest::header::HeaderMap,
+    sent: &Sent,
+) -> response::Meta {
+    let mut meta = response::Meta::from(headers);
+    meta.leave_out(sent);
+    meta
+}
+
+/// The [`Error`] of a `body` that is not what it should be. That of
+/// [`serde_json`] quotes the string it did not expect.
+#[cfg(feature = "client")]
+fn parse_error(error: serde_json::Error, body: &str, sent: &Sent) -> Error {
+    if sent.is_in(body) {
+        return Error::Parse(serde::de::Error::custom(Sent::QUOTED));
+    }
+    error.into()
+}
+
+/// `error`, unless it names a host, to redirect to, that quotes the
+/// credential.
+#[cfg(feature = "client")]
+fn unquoted(error: reqwest::Error, sent: &Sent) -> Error {
+    if sent.is_in(&describe(&error)) {
+        return Error::UnexpectedResponse {
+            message: "a redirect that quotes the credential",
+        };
+    }
+    error.into()
+}
+
+/// The text of a response.
+#[cfg(feature = "client")]
+#[derive(derive_more::Deref)]
+pub(crate) struct Body {
+    #[deref]
+    text: String,
+    sent: Sent,
+}
+
+#[cfg(feature = "client")]
+impl Body {
+    /// Read a `response`, whatever its status.
+    async fn read(response: reqwest::Response) -> Result<Self> {
+        let sent = sent(&response);
+        let text = response.text().await?;
+        Ok(Self { text, sent })
+    }
+}
+
 /// The body of an [`accepted`] `response`.
 #[cfg(feature = "client")]
-pub(crate) async fn ok_body(response: reqwest::Response) -> Result<String> {
-    let body = accepted(response).await?.text().await?;
+pub(crate) async fn ok_body(response: reqwest::Response) -> Result<Body> {
+    let body = Body::read(accepted(response).await?).await?;
 
     #[cfg(feature = "log")]
     {
-        log::debug!("RECV:{}", redact(&body));
+        log::debug!("RECV:{}", body.sent.logged(&body));
     }
 
     Ok(body)
@@ -1265,14 +1643,14 @@ async fn parse_body<T>(response: reqwest::Response, context: &str) -> Result<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    parse_json(&response.text().await?, context)
+    parse_json(&Body::read(response).await?, context)
 }
 
 /// Parse a response `body` as JSON; the half of [`parse_body`] for one that
 /// is already read.
 #[cfg(feature = "client")]
 pub(crate) fn parse_json<T>(
-    body: &str,
+    body: &Body,
     #[cfg_attr(not(feature = "log"), allow(unused_variables))] context: &str,
 ) -> Result<T>
 where
@@ -1286,38 +1664,63 @@ where
                 log::error!(
                     "ERROR:Could not parse {} from JSON: {}",
                     context,
-                    truncate_body(&redact(body)),
+                    truncate_body(&body.sent.logged(body)),
                 );
             }
-            Err(e.into())
+            Err(parse_error(e, body, &body.sent))
         }
     }
 }
 
+/// The [`AnthropicError`] in the body of a response, if it is one.
+#[cfg(feature = "client")]
+pub(crate) fn body_error(body: &str) -> serde_json::Result<AnthropicError> {
+    let wrapper: AnthropicErrorWrapper = serde_json::from_str(body)?;
+    Ok(wrapper.error.or_request_id(wrapper.request_id))
+}
+
+/// `id`, if it has the shape of a [request id] (which has 28 characters), and
+/// so can be shown whoever sent it.
+///
+/// [request id]: <https://platform.claude.com/docs/en/api/errors#request-id>
+#[cfg(feature = "client")]
+pub(crate) fn as_request_id(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("req_")?;
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    ((1..=28).contains(&rest.len()) && rest.bytes().all(valid)).then_some(id)
+}
+
+/// The [`AnthropicError`] of a non-OK response, if its body is one, with what
+/// the headers say (see [`ErrorInfo`]) and, for an unrecognized `type`, the
+/// HTTP status (see [`AnthropicError::Unknown`]).
+#[cfg(feature = "client")]
+fn api_error(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> serde_json::Result<AnthropicError> {
+    let mut error = body_error(body)?;
+    let info = error.info_mut();
+    let request_id = info.meta.request_id.take();
+    info.meta = headers.into();
+    info.should_retry = parse_should_retry(headers);
+    // The body's own id wins.
+    info.meta.request_id = request_id.or(info.meta.request_id.take());
+    error.set_retry_after(parse_retry_after(headers));
+    error.set_status(status.as_u16());
+    Ok(error)
+}
+
 /// Build the [`Error`] for a non-OK response, shared by `Client::get` and
-/// [`Client::post`]. Tries the documented [`AnthropicError`] shape first,
-/// folding in what the headers say (see [`ErrorInfo`]) and, for an
-/// unrecognized `type`, the HTTP status (see [`AnthropicError::Unknown`]);
-/// anything else becomes [`Error::NonJsonResponse`].
+/// [`Client::post`]: an [`api_error`], or an [`Error::NonJsonResponse`].
 #[cfg(feature = "client")]
 fn error_response(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     body: &str,
 ) -> Error {
-    match serde_json::from_str::<AnthropicErrorWrapper>(body) {
-        Ok(wrapper) => {
-            let mut error = wrapper.error.or_request_id(wrapper.request_id);
-            let info = error.info_mut();
-            let request_id = info.meta.request_id.take();
-            info.meta = headers.into();
-            info.should_retry = parse_should_retry(headers);
-            // The body's own id wins.
-            info.meta.request_id = request_id.or(info.meta.request_id.take());
-            error.set_retry_after(parse_retry_after(headers));
-            error.set_status(status.as_u16());
-            error.into()
-        }
+    match api_error(status, headers, body) {
+        Ok(error) => error.into(),
         Err(_parse_err) => {
             #[cfg(feature = "log")]
             {
@@ -1337,7 +1740,9 @@ fn error_response(
 
 /// Parse the `x-should-retry` response header, `true` or `false`.
 #[cfg(feature = "client")]
-fn parse_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
+pub(crate) fn parse_should_retry(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<bool> {
     headers.get("x-should-retry")?.to_str().ok()?.parse().ok()
 }
 
@@ -1350,7 +1755,9 @@ fn parse_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
 /// via [`AnthropicError::set_retry_after`] and surfaced through
 /// [`AnthropicError::retry_after`].
 #[cfg(feature = "client")]
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u32> {
+pub(crate) fn parse_retry_after(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<u32> {
     headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -1442,18 +1849,78 @@ pub enum Error {
     /// the client itself.
     #[error(transparent)]
     Unknown(#[from] crate::response::UnknownError),
+    /// An access token, or any renewable [`Credential`], would have gone to
+    /// this host over plain `http`. Nothing was sent: see
+    /// [`Client::base_url`].
+    #[cfg(feature = "client")]
+    #[error(
+        "refused to send an access token to {host} without https, as others \
+         could read it on the way"
+    )]
+    #[allow(missing_docs)]
+    InsecureUrl { host: String },
+    /// The URL of this host has a user name or a password, which would go in
+    /// the same header as the access token. Nothing was sent.
+    #[cfg(feature = "client")]
+    #[error(
+        "refused to send an access token to {host} beside the user name or \
+         password in its URL: both go in the `Authorization` header"
+    )]
+    #[allow(missing_docs)]
+    UrlLogin { host: String },
+    /// There is no [`Credential`] to send, as a new token could not be had.
+    /// Requests that waited for the same one share the error. See
+    /// [`credential::Error::is_retryable`].
+    #[cfg(feature = "client")]
+    #[error("Credential error: {0}")]
+    Credential(#[from] Arc<credential::Error>),
+    /// The API refused (`401`) an access token that should still have been
+    /// good, in the request with this id, and a new one could not be had. The
+    /// token may have been revoked, or something on the way answers for the
+    /// API.
+    #[cfg(feature = "client")]
+    #[error(
+        "the API refused the access token{}, and there is no new one: {error}",
+        credential::request(.request_id.as_deref())
+    )]
+    #[allow(missing_docs)]
+    TokenRefused {
+        request_id: Option<String>,
+        #[source]
+        error: Arc<credential::Error>,
+    },
 }
 
 /// Whether the docs have a request with this status sent again. See
 /// [Retries](https://platform.claude.com/docs/en/api/errors#retries).
-fn is_retryable_status(status: u16) -> bool {
+pub(crate) fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 409 | 429 | 500..)
+}
+
+/// Whether a request that got no answer may get one if it is sent again.
+pub(crate) fn is_retryable_failure(error: &reqwest::Error) -> bool {
+    // It would be redirected again.
+    if error.is_redirect() {
+        return false;
+    }
+    // `is_request` is a send that failed, as when the connection is reset; one
+    // that couldn't be built is not among them.
+    #[cfg(not(target_arch = "wasm32"))]
+    let connect = error.is_connect();
+    #[cfg(target_arch = "wasm32")]
+    let connect = false;
+    let status = error.status().map(|status| status.as_u16());
+    connect
+        || error.is_timeout()
+        || error.is_request()
+        || status.is_some_and(is_retryable_status)
 }
 
 impl Error {
     /// Whether sending the same request again may work: after a failed
     /// connection or a timeout, for a response by its status, and for an error
-    /// of the API's as [`AnthropicError::is_retryable`] says. Not for one that
+    /// of the API's as [`AnthropicError::is_retryable`] says. Without an access
+    /// token, it is as `credential::Error::is_retryable` says. Not for one that
     /// was refused here, redirected to another host, or answered with
     /// something that can't be read.
     ///
@@ -1480,21 +1947,7 @@ impl Error {
             Self::NonJsonResponse { status, .. } => {
                 is_retryable_status(*status)
             }
-            // It would be redirected again.
-            Self::HTTP(error) if error.is_redirect() => false,
-            Self::HTTP(error) => {
-                // `is_request` is a send that failed, as when the connection
-                // is reset; one that couldn't be built is not among them.
-                #[cfg(not(target_arch = "wasm32"))]
-                let connect = error.is_connect();
-                #[cfg(target_arch = "wasm32")]
-                let connect = false;
-                let status = error.status().map(|status| status.as_u16());
-                connect
-                    || error.is_timeout()
-                    || error.is_request()
-                    || status.is_some_and(is_retryable_status)
-            }
+            Self::HTTP(error) => is_retryable_failure(error),
             // Exhaustive on purpose: a new kind must be classified.
             Self::Parse(_)
             | Self::UnexpectedResponse { .. }
@@ -1504,6 +1957,12 @@ impl Error {
             | Self::Unknown(_) => false,
             #[cfg(feature = "batch")]
             Self::BatchId(_) => false,
+            #[cfg(feature = "client")]
+            Self::Credential(error) | Self::TokenRefused { error, .. } => {
+                error.is_retryable()
+            }
+            #[cfg(feature = "client")]
+            Self::InsecureUrl { .. } | Self::UrlLogin { .. } => false,
         }
     }
 
@@ -1559,6 +2018,25 @@ enum ErrorRepr<'a> {
         message: String,
         error: &'a crate::response::UnknownError,
     },
+    #[cfg(feature = "client")]
+    Credential {
+        message: String,
+    },
+    #[cfg(feature = "client")]
+    TokenRefused {
+        message: String,
+        request_id: Option<&'a str>,
+    },
+    #[cfg(feature = "client")]
+    InsecureUrl {
+        message: String,
+        host: &'a str,
+    },
+    #[cfg(feature = "client")]
+    UrlLogin {
+        message: String,
+        host: &'a str,
+    },
 }
 
 impl Serialize for Error {
@@ -1611,6 +2089,25 @@ impl Serialize for Error {
                 message: self.to_string(),
                 error,
             },
+            #[cfg(feature = "client")]
+            Self::Credential(error) => ErrorRepr::Credential {
+                message: error.to_string(),
+            },
+            #[cfg(feature = "client")]
+            Self::TokenRefused { request_id, .. } => ErrorRepr::TokenRefused {
+                message: self.to_string(),
+                request_id: request_id.as_deref(),
+            },
+            #[cfg(feature = "client")]
+            Self::InsecureUrl { host } => ErrorRepr::InsecureUrl {
+                message: self.to_string(),
+                host,
+            },
+            #[cfg(feature = "client")]
+            Self::UrlLogin { host } => ErrorRepr::UrlLogin {
+                message: self.to_string(),
+                host,
+            },
         }
         .serialize(serializer)
     }
@@ -1636,7 +2133,7 @@ pub enum AnthropicError {
         message: String,
         info: Box<ErrorInfo>,
     },
-    #[error("authentication (401): {message}")]
+    #[error("authentication (401): {message}{}", .info.note())]
     Authentication {
         message: String,
         info: Box<ErrorInfo>,
@@ -1741,6 +2238,13 @@ pub struct ErrorInfo {
     ///
     /// [retry]: <https://platform.claude.com/docs/en/api/errors>
     pub should_retry: Option<bool>,
+    /// The API refused a token of a renewable credential, and the next request
+    /// gets a new one, but this one creates something, or calls MCP servers,
+    /// and was not repeated.
+    /// Repeat it yourself if that is safe: see
+    /// `Client::from_credential`. Like the meta, it is not serialized or
+    /// compared.
+    pub token_replaced: bool,
     /// The body's `error.details`, if it has any.
     pub details: Option<ErrorDetails>,
     /// The HTTP status of the response, where it isn't the one the error's
@@ -1753,12 +2257,25 @@ pub struct ErrorInfo {
     kind: Option<Cow<'static, str>>,
 }
 
+impl ErrorInfo {
+    /// What [`Self::token_replaced`] means, for the end of a message.
+    fn note(&self) -> &'static str {
+        if self.token_replaced {
+            " (the next request gets a new access token; this one was not \
+             sent again, as what it does could be done twice)"
+        } else {
+            ""
+        }
+    }
+}
+
 impl PartialEq for ErrorInfo {
     fn eq(&self, other: &Self) -> bool {
         // Every field by name: a new one must be classified here.
         let Self {
             meta,
             should_retry,
+            token_replaced: _,
             details,
             status,
             kind,
@@ -1889,6 +2406,41 @@ impl AnthropicError {
             | Self::Overloaded { info, .. }
             | Self::Timeout { info, .. }
             | Self::Unknown { info, .. } => info,
+        }
+    }
+
+    /// Leave out every text in it that quotes the credential.
+    pub(crate) fn leave_out(&mut self, sent: &Sent) {
+        let quoted = || Cow::Borrowed(Sent::QUOTED);
+        if sent.is_in(self.message()) {
+            *self.message_mut() = Sent::QUOTED.into();
+        }
+        let info = self.info_mut();
+        info.meta.leave_out(sent);
+        if info.kind.as_ref().is_some_and(|kind| sent.is_in(kind)) {
+            info.kind = Some(quoted());
+        }
+        // Whatever is in it, at any depth.
+        let details = serde_json::to_string(&info.details);
+        if details.is_ok_and(|details| sent.is_in(&details)) {
+            info.details = Some(ErrorDetails::new(quoted()));
+        }
+    }
+
+    fn message_mut(&mut self) -> &mut String {
+        match self {
+            Self::InvalidRequest { message, .. }
+            | Self::Authentication { message, .. }
+            | Self::Billing { message, .. }
+            | Self::Permission { message, .. }
+            | Self::NotFound { message, .. }
+            | Self::Conflict { message, .. }
+            | Self::RequestTooLarge { message, .. }
+            | Self::RateLimit { message, .. }
+            | Self::API { message, .. }
+            | Self::Overloaded { message, .. }
+            | Self::Timeout { message, .. }
+            | Self::Unknown { message, .. } => message,
         }
     }
 
@@ -2131,6 +2683,7 @@ impl From<AnthropicErrorWire> for AnthropicError {
                 ..Default::default()
             },
             should_retry,
+            token_replaced: false,
             details,
             status: None,
             kind: None,
@@ -2882,8 +3435,36 @@ mod tests {
             Error::from(response::UnknownError::Block { kind: "k".into() }),
             #[cfg(feature = "batch")]
             Error::from("a b".parse::<batch::Id>().unwrap_err()),
+            Error::InsecureUrl { host: "h".into() },
+            Error::UrlLogin { host: "h".into() },
         ] {
             assert!(!error.is_retryable(), "{error}");
+        }
+
+        // For want of a token, it goes by why there is none.
+        use credential::Error as Why;
+        let refused = http.get("http://127.0.0.1:1/").send().await;
+        for why in [
+            Why::TimedOut,
+            Why::Http(refused.unwrap_err()),
+            Why::Panicked,
+            Why::InvalidIdentity,
+            Why::Redirected { status: 307 },
+        ] {
+            let retryable = why.is_retryable();
+            assert_eq!(
+                retryable,
+                matches!(why, Why::TimedOut | Why::Http(_)),
+                "{why}"
+            );
+            let error = Arc::new(why);
+            let refused = Error::TokenRefused {
+                request_id: None,
+                error: error.clone(),
+            };
+            assert_eq!(refused.is_retryable(), retryable, "{refused}");
+            let error = Error::from(error);
+            assert_eq!(error.is_retryable(), retryable, "{error}");
         }
     }
 
@@ -3044,15 +3625,15 @@ mod tests {
             .ok();
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "client")]
-    fn test_client_new() {
+    async fn test_client_new() {
         #[cfg(feature = "log")]
         init_log();
 
         let client = Client::new(FAKE_API_KEY.to_string()).unwrap();
         assert_eq!(
-            AsRef::<[u8]>::as_ref(&client.key.read()),
+            client.credential.key().await.unwrap().read(),
             FAKE_API_KEY.as_bytes()
         );
 

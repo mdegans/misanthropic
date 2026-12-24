@@ -1,6 +1,8 @@
 //! [`Key`] is a wrapper around an Anthropic API key or access token: zeroized
 //! on drop, redacted in [`Debug`](std::fmt::Debug) output. [`Token`] is the
-//! same for an MCP server's token.
+//! same for a token that goes in the body of a request.
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -42,6 +44,115 @@ pub enum InvalidKey {
 #[non_exhaustive]
 pub struct InvalidToken;
 
+/// Whether `bytes` are RFC 6750's `b64token`, as a JWT's are too.
+pub(crate) fn is_token(bytes: &[u8]) -> bool {
+    let valid = |b: &u8| b.is_ascii_alphanumeric() || b"-._~+/=".contains(b);
+    !bytes.is_empty() && bytes.iter().all(valid)
+}
+
+/// Whether a run of `n` bytes of `secret` is in `text`, in any case.
+pub(crate) fn shares(text: &str, secret: &[u8], n: usize) -> bool {
+    let text = Zeroizing::new(text.to_ascii_lowercase());
+    let secret = Zeroizing::new(secret.to_ascii_lowercase());
+    let runs: std::collections::HashSet<&[u8]> = secret.windows(n).collect();
+    text.as_bytes().windows(n).any(|run| runs.contains(run))
+}
+
+/// Whether there is a token anywhere in `text`, by its looks: a JWT (three
+/// parts with dots between, the first two of at least 16 characters, or `eyJ`
+/// and 16 more), or an access token or key of the API's. No JWT is shorter:
+/// `{"alg":"ES256"}` alone makes 20.
+#[cfg(feature = "client")]
+pub(crate) fn has_a_token(text: &str) -> bool {
+    const LONG: usize = 16;
+
+    let base64url = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+    let run = |text: &str| text.chars().take_while(|c| base64url(*c)).count();
+    let three = text.split(|c| !base64url(c) && c != '.').any(|dotted| {
+        let parts: Vec<_> = dotted.split('.').map(str::len).collect();
+        parts
+            .windows(3)
+            .any(|p| p[0] >= LONG && p[1] >= LONG && p[2] > 0)
+    });
+    let after = |start| text.split(start).skip(1);
+    three
+        || after("eyJ").any(|rest| run(rest) >= LONG)
+        || after("sk-ant-").any(|rest| run(rest) >= LONG)
+}
+
+/// `text` with JSON's `\\u0041` and `\\/` as what they stand for, if it has
+/// any. Any text is taken: a body that is no JSON, or is cut off.
+fn unescape(text: &str) -> Option<Zeroizing<String>> {
+    let mut rest = text;
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    while let Some((before, after)) = rest.split_once('\\') {
+        out.push_str(before);
+        let code = after
+            .strip_prefix('u')
+            .and_then(|code| u32::from_str_radix(code.get(..4)?, 16).ok())
+            .and_then(char::from_u32);
+        rest = match code {
+            Some(char) => {
+                out.push(char);
+                &after[5..]
+            }
+            // The escaped character stays.
+            None => after,
+        };
+    }
+    out.push_str(rest);
+    (out.len() < text.len()).then_some(out)
+}
+
+/// What a response was the answer to: the credential that was sent, so that a
+/// text which quotes it is not shown or logged. No API needs to, but a proxy
+/// that shows what it got does.
+#[derive(Clone, Default)]
+pub(crate) struct Sent(Option<Arc<Key>>);
+
+impl Sent {
+    /// What stands in for a text that quotes the credential.
+    pub(crate) const QUOTED: &str = "[left out: it quotes the credential]";
+
+    /// Whether `text` has any 8 characters in a row of the credential, but for
+    /// the public start of it (`sk-ant-api03-`), which a message may name.
+    pub(crate) fn is_in(&self, text: &str) -> bool {
+        let Some(key) = &self.0 else {
+            return false;
+        };
+        let key = key.read();
+        let start = match key.strip_prefix(b"sk-ant-") {
+            Some(rest) => {
+                let kind = rest.iter().position(|b| *b == b'-');
+                kind.map_or(0, |end| b"sk-ant-".len() + end + 1)
+            }
+            None => 0,
+        };
+        let secret = &key[start..];
+        shares(text, secret, 8)
+            || unescape(text).is_some_and(|text| shares(&text, secret, 8))
+    }
+
+    /// `text`, or [`QUOTED`](Self::QUOTED) for all of it.
+    pub(crate) fn shown<'a>(&self, text: &'a str) -> &'a str {
+        if self.is_in(text) { Self::QUOTED } else { text }
+    }
+
+    /// `text`, a body, for the log: [`shown`](Self::shown), and without the
+    /// secrets that [`redact`](crate::utils::redact) knows by their names.
+    /// Every line that logs an answer goes through this.
+    #[cfg(feature = "log")]
+    pub(crate) fn logged(&self, text: &str) -> String {
+        crate::utils::redact(self.shown(text))
+    }
+}
+
+impl From<Arc<Key>> for Sent {
+    fn from(key: Arc<Key>) -> Self {
+        Self(Some(key))
+    }
+}
+
 /// Stores an Anthropic API key securely, or an [access token](Self::bearer).
 /// It is zeroized on drop and its [`Debug`] output is redacted; use
 /// [`Key::read`] to get at the bytes.
@@ -73,30 +184,16 @@ impl Key {
     /// where an API key goes in `x-api-key`. The token is zeroized if it is
     /// refused.
     ///
-    /// Tokens are short-lived and this does not renew one. Swap it in the
-    /// client's `key` field when it expires. That changes this `Client` only:
-    /// clones made of it before keep the old one.
+    /// Tokens are short-lived and this does not renew one: a
+    /// [`credential::Source`] does, such as a [`Federation`].
     ///
-    /// ```rust
-    /// # #[cfg(feature = "client")]
-    /// # fn renew(
-    /// #     client: &mut misanthropic::Client,
-    /// #     token: String,
-    /// # ) -> Result<(), misanthropic::key::InvalidToken> {
-    /// use misanthropic::Key;
-    ///
-    /// client.key = Key::bearer(token)?.into();
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// [`credential::Source`]: crate::credential::Source
+    /// [`Federation`]: crate::Federation
     ///
     /// [access token]: <https://platform.claude.com/docs/en/manage-claude/authentication>
     pub fn bearer(token: String) -> Result<Self, InvalidToken> {
         let mut token = Zeroizing::new(token.into_bytes());
-        // RFC 6750's `b64token`.
-        let valid =
-            |b: &u8| b.is_ascii_alphanumeric() || b"-._~+/=".contains(b);
-        if token.is_empty() || !token.iter().all(valid) {
+        if !is_token(&token) {
             return Err(InvalidToken);
         }
         Ok(Self {
@@ -108,6 +205,12 @@ impl Key {
     /// Read the key. The key is zeroized on drop.
     pub fn read(&self) -> &[u8] {
         &self.mem
+    }
+
+    /// Whether this is an access token, not an API key.
+    #[cfg(feature = "client")]
+    pub(crate) fn is_bearer(&self) -> bool {
+        matches!(self.scheme, Scheme::Bearer)
     }
 
     /// The header that carries this credential, marked sensitive.
@@ -176,8 +279,9 @@ impl std::fmt::Debug for Key {
 }
 
 /// An OAuth bearer token for an MCP server
-/// ([`McpServer::authorization_token`]). Like a [`Key`] it is zeroized on drop
-/// and redacted in [`Debug`]; use [`Token::read`] to get at it.
+/// ([`McpServer::authorization_token`]), or an identity token to exchange
+/// ([`IdentityToken`]). Like a [`Key`] it is zeroized on drop and
+/// redacted in [`Debug`]; use [`Token::read`] to get at it.
 ///
 /// Unlike a [`Key`] it is part of the request body, so it **serializes in the
 /// clear**: see [`McpServer`] before saving a [`Prompt`] that has one.
@@ -185,6 +289,7 @@ impl std::fmt::Debug for Key {
 /// [`McpServer`]: crate::tool::McpServer
 /// [`McpServer::authorization_token`]: crate::tool::McpServer::authorization_token
 /// [`Prompt`]: crate::Prompt
+/// [`IdentityToken`]: crate::federation::IdentityToken
 /// [`Debug`]: std::fmt::Debug
 #[derive(Clone, ZeroizeOnDrop)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
@@ -339,6 +444,36 @@ mod tests {
         let key = Key::bearer(TOKEN.to_string()).unwrap();
         assert_eq!(key.read(), TOKEN.as_bytes());
         assert_eq!(format!("{key:?}"), "Key([REDACTED])");
+    }
+
+    #[test]
+    fn a_text_that_quotes_the_credential_is_known() {
+        let sent = |secret: &str| -> Sent {
+            Arc::new(Key::bearer(secret.into()).unwrap()).into()
+        };
+        let sent = sent("sk-ant-oat01-Abc_Def-Ghi123456789");
+        for quotes in [
+            "got sk-ant-oat01-Abc_Def-Ghi123456789!",
+            "sk-ant-oat01-Abc_Def-",
+            "...ABC_DEF-...",
+            r"\u0041bc_Def-",
+            r"\u0041\u0062\u0063\u005f\u0044\u0065\u0066\u002d",
+        ] {
+            assert!(sent.is_in(quotes), "{quotes}");
+            assert_eq!(sent.shown(quotes), Sent::QUOTED);
+        }
+        for other in [
+            "an access token starts with `sk-ant-oat01-`",
+            "sk-ant-oat01-Abc_Def",
+            "",
+            r"\",
+            r"\u",
+            r"\u00é",
+            r"\ud800",
+        ] {
+            assert_eq!(sent.shown(other), other);
+        }
+        assert!(!Sent::default().is_in("sk-ant-oat01-Abc_Def-"));
     }
 
     /// Refused where it is read, and without quoting it.

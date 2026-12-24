@@ -36,6 +36,16 @@ pub mod client;
 #[cfg(feature = "client")]
 pub use client::Client;
 
+#[cfg(feature = "client")]
+pub mod credential;
+#[cfg(feature = "client")]
+pub use credential::Credential;
+
+#[cfg(feature = "client")]
+pub mod federation;
+#[cfg(feature = "client")]
+pub use federation::Federation;
+
 #[cfg(feature = "dioxus")]
 pub mod dioxus;
 

@@ -8,8 +8,8 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-/// An id sent in a header: a string on the wire, a type of its own here.
-macro_rules! header_id {
+/// An id that is a string on the wire, and a type of its own here.
+macro_rules! string_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
         #[derive(
@@ -57,8 +57,10 @@ macro_rules! header_id {
         }
     };
 }
+#[cfg(feature = "client")]
+pub(crate) use string_id;
 
-header_id! {
+string_id! {
     /// The id (`wrkspc_…`) of a [workspace]. Select one with
     /// [`Client::workspace_id`](crate::Client); a response says which it ran
     /// in with [`Meta::workspace_id`](crate::response::Meta::workspace_id).
@@ -67,7 +69,7 @@ header_id! {
     WorkspaceId
 }
 
-header_id! {
+string_id! {
     /// The id (`uprof_…`) of a [user profile]: one end customer of yours.
     /// Attribute requests to it with
     /// [`Client::user_profile_id`](crate::Client).

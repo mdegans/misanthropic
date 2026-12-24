@@ -1367,6 +1367,9 @@ match client.message(prompt).await {
 | Variant | Description |
 |---------|-------------|
 | `Error::HTTP` | Network / reqwest error |
+| `Error::Credential` | No access token could be had (Workload Identity Federation): `credential::Error` says why, and `is_retryable()` whether to try again |
+| `Error::TokenRefused` | The API refused (`401`) an access token that should still be good, and no new one could be had |
+| `Error::InsecureUrl` / `Error::UrlLogin` | An access token is never sent over plain `http` (but to this machine), nor to a URL with a user name or password |
 | `Error::Parse` | JSON deserialization failed |
 | `Error::Anthropic(AnthropicError::*)` | API error (see below) |
 | `Error::UnexpectedResponse` | Wrong response type (should not happen) |
@@ -1642,7 +1645,35 @@ your task — they're the most current, compiler-checked usage.
   `2026-10-21` removed `temperature` / `top_p` / `top_k`, and Claude 4.7 and
   later models reject non-default values on any version.
 - **API keys** are zeroized on drop. The `x-api-key` header is marked sensitive.
-  An access token (`sk-ant-oat01-…`) goes in `Client::bearer(token)` instead.
+  An access token (`sk-ant-oat01-…`) goes in `Client::bearer(token)` instead,
+  which does not renew it.
+- **No API key** — where an identity provider can vouch for the code
+  (Kubernetes, GitHub Actions, a cloud), use Workload Identity Federation. The
+  token is fetched at the first request, shared by clones and renewed in time:
+
+  ```rust
+  use misanthropic::{Client, Federation, federation::IdentityToken};
+
+  let client = Client::from_credential(
+      Federation::new(
+          "fdrl_...",
+          "00000000-0000-0000-0000-000000000000",
+          // Read again for every exchange; `IdentityToken::from_fn` asks a
+          // provider instead.
+          IdentityToken::file("/var/run/secrets/anthropic.com/token"),
+      )
+      // Only if the rule covers more than one workspace.
+      .workspace_id("wrkspc_..."),
+  );
+  ```
+
+  A request whose token is refused (`401`) is sent once more with a new one,
+  but not one that creates a batch, a file or a skill, or has MCP servers:
+  repeat that yourself
+  (`error.info().token_replaced` says that the next has a new token).
+
+  Implement `credential::Source` for tokens from anywhere else. To swap the
+  credential of a client, set `client.credential = key.into()`.
 - **No `unsafe` code** — the crate uses `#[forbid(unsafe_code)]`.
 - **Rate limits** are reported, not enforced: `message.meta()` (and
   `stream.meta()`) has the `request_id` to quote to support, and

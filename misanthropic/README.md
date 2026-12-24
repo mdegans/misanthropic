@@ -205,6 +205,8 @@ element as it's generated.
 - [x] JSON Schemas (`schemars`) for the request, response, and batch types,
   for documenting APIs that embed them (`json-schema` feature)
 - [x] API keys zeroized on drop
+- [x] Workload Identity Federation: short-lived tokens in place of an API key,
+  renewed before they run out
 - [ ] Amazon Bedrock support
 - [ ] Vertex AI support
 
