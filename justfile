@@ -52,6 +52,12 @@ test-no-default:
 test-chat-backend:
     CHAT_BACKEND_STRICT=1 cargo test -p chat-backend
 
+# Feed broken streams to the parser, then to everything up to the assembled
+# message, for `seconds` each. Needs `cargo install cargo-fuzz` and nightly.
+fuzz seconds="60":
+    cd misanthropic && cargo +nightly fuzz run sse -- -max_total_time={{seconds}} -timeout=10
+    cd misanthropic && cargo +nightly fuzz run stream -- -max_total_time={{seconds}} -timeout=10
+
 # Build the docs with broken intra-doc links (and any rustdoc warning) treated as
 # errors — the doc half of the gate. Covers the lib (incl. the `__skills` skill
 # files) and the examples. `--no-deps` so only our own docs are checked.

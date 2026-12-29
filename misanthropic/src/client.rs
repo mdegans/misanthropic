@@ -10,8 +10,6 @@ use std::{
 };
 
 #[cfg(feature = "client")]
-use eventsource_stream::Eventsource;
-#[cfg(feature = "client")]
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
@@ -870,7 +868,7 @@ impl Client {
             Ok(crate::Response::Stream {
                 stream: crate::Stream::answering(
                     sent,
-                    response.bytes_stream().eventsource(),
+                    crate::sse::events(response.bytes_stream()),
                 )
                 .with_meta(meta),
             })

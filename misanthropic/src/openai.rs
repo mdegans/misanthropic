@@ -28,6 +28,8 @@
 //! [`Block::Other`]: crate::prompt::message::Block::Other
 //! [`Prompt::has_unknown`]: crate::Prompt::has_unknown
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::CowStr;
@@ -313,7 +315,9 @@ pub struct ChatFunctionCallDelta {
 #[derive(Debug, Default)]
 pub struct ChatStreamAccumulator {
     content: String,
-    tool_calls: Vec<AccumulatedToolCall>,
+    /// By the index the server gives each, which may be any number: a list
+    /// long enough to hold it could fill the memory.
+    tool_calls: BTreeMap<u32, AccumulatedToolCall>,
     finish_reason: Option<String>,
 }
 
@@ -345,14 +349,8 @@ impl ChatStreamAccumulator {
 
             if let Some(calls) = delta.tool_calls {
                 for call_delta in calls {
-                    let idx = call_delta.index as usize;
-
-                    // Extend the vec if needed
-                    while self.tool_calls.len() <= idx {
-                        self.tool_calls.push(AccumulatedToolCall::default());
-                    }
-
-                    let acc = &mut self.tool_calls[idx];
+                    let acc =
+                        self.tool_calls.entry(call_delta.index).or_default();
 
                     if let Some(id) = call_delta.id {
                         acc.id = id;
@@ -396,7 +394,7 @@ impl ChatStreamAccumulator {
             });
         }
 
-        for call in self.tool_calls {
+        for call in self.tool_calls.into_values() {
             let input: serde_json::Value =
                 serde_json::from_str(&call.arguments)
                     .unwrap_or(serde_json::Value::Null);
@@ -1107,6 +1105,31 @@ mod tests {
     fn empty_accumulator_returns_none() {
         let acc = ChatStreamAccumulator::new();
         assert!(acc.into_message().is_none());
+    }
+
+    /// A list as long as the index would be tens of gigabytes.
+    #[test]
+    fn a_tool_call_may_have_any_index() {
+        let chunk = serde_json::from_value(serde_json::json!({
+            "choices": [{"delta": {"tool_calls": [
+                {"index": u32::MAX, "id": "b", "function": {"name": "last"}},
+                {"index": 7, "id": "a", "function": {"name": "first"}},
+            ]}}],
+        }))
+        .unwrap();
+        let mut acc = ChatStreamAccumulator::new();
+        acc.process_chunk(chunk);
+
+        let message = acc.into_message().unwrap();
+        let names: Vec<_> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                Block::ToolUse { call } => Some(call.name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["first", "last"]);
     }
 
     #[test]

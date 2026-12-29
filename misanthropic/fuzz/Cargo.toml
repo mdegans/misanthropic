@@ -1,0 +1,33 @@
+# Fuzz targets, run with `just fuzz`. Its own workspace, so that nothing here
+# reaches the crate or its users.
+[package]
+name = "misanthropic-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+futures = "0.3"
+libfuzzer-sys = "0.4"
+misanthropic = { path = ".." }
+# A second reader of the same format, to compare with
+sse-core = { version = "0.3", default-features = false }
+
+[[bin]]
+name = "sse"
+path = "fuzz_targets/sse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream"
+path = "fuzz_targets/stream.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

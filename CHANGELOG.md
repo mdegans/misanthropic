@@ -15,6 +15,52 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0-alpha.36] — 2026-12-29
+
+The crate reads Server-Sent Events itself, in place of `eventsource-stream`.
+Requests are sent byte for byte as in the section below.
+
+**This is the first release since alpha.29.** Alpha.30 to alpha.35 were not
+published separately: their sections below, breaking changes included, are part
+of this one.
+
+### Security
+
+- **A stream that starts with a byte order mark no longer panics.**
+  `eventsource-stream` 0.2.3 does (RUSTSEC-2026-0733), and has no fixed
+  release. It is no longer a dependency.
+- **A tool call's index can no longer fill the memory.**
+  `openai::ChatStreamAccumulator` made a list as long as the largest index
+  the server sent, up to 2³². Indexes that are skipped no longer make empty
+  tool calls, either.
+- Fuzz targets for a streamed reply, from bytes to assembled message: `just
+  fuzz`.
+
+### Breaking
+
+- **`stream::Error::Stream` holds a `reqwest::Error`**, where it held an
+  `eventsource_stream::EventStreamError` around one. Its message loses the
+  inner "Transport error: ". The `Utf8` and `Parser` cases are gone: invalid
+  UTF-8 is replaced with U+FFFD, as the format says, where it held the stream
+  up and failed it at its end.
+- **`stream::Error::Parse` and `stream::Error::Anthropic` hold an
+  `sse::Event`**, with the same fields as the `eventsource_stream::Event` it
+  replaces, except that `id` is an `Arc<str>`. `Stream::new` takes a stream of
+  `Result<sse::Event, reqwest::Error>`, as `sse::events` makes.
+- **`exports::eventsource_stream` is removed.** In place of
+  `bytes.eventsource()`, call `misanthropic::sse::events(bytes)`.
+
+### Added
+
+- **`sse`**: `sse::events` for a stream of byte chunks, `sse::Parser` for
+  chunks pushed by hand, and `sse::Event`. In every build, with no feature.
+
+### Fixed
+
+- An event whose blank line ends in `\r` is delivered at once. It used to wait
+  for the next byte.
+- A `retry:` with a sign (`+5`) is ignored: the format takes digits only.
+
 ## [1.0.0-alpha.35] — 2026-12-24
 
 `reqwest` 0.13, from 0.12. Every request is sent byte for byte as before,
