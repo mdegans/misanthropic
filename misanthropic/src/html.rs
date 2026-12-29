@@ -6,12 +6,52 @@ use crate::markdown::ToMarkdown;
 
 pub use crate::markdown::{DEFAULT_OPTIONS, Options, VERBOSE_OPTIONS};
 
+/// Where a link or image leads when its own URL is blocked. See [`Html`].
+const BLOCKED: &str = "about:blank#blocked";
+
 /// Immutable wrapper around a [`String`]. Guaranteed to be valid HTML.
+///
+/// Raw HTML in the Markdown is escaped, and shown as text. A link or image
+/// whose URL can run a script (`javascript:`, `vbscript:`) or reach out of the
+/// web (`file:`, or `data:` other than a PNG, GIF, JPEG or WebP image) leads to
+/// `about:blank#blocked` in its place: the schemes [`cmark`] leaves out. Any
+/// other is kept. A heading's event handlers (`onclick`) are left out.
+///
+/// [`cmark`]: <https://github.com/commonmark/cmark#security>
 #[derive(derive_more::Display)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[display("{inner}")]
 pub struct Html {
     inner: String,
+}
+
+/// Whether `url`'s scheme is one that [`Html`] blocks.
+fn is_blocked(url: &str) -> bool {
+    // Browsers skip these before a scheme, and some of them within it.
+    let url: String = url
+        .chars()
+        .filter(|c| !c.is_ascii_control() && *c != ' ')
+        // Enough for the longest prefix below.
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let is = |prefix: &&str| url.starts_with(*prefix);
+    ["javascript:", "vbscript:", "file:"].iter().any(is)
+        || (is(&"data:")
+            && ![
+                "data:image/png",
+                "data:image/gif",
+                "data:image/jpeg",
+                "data:image/webp",
+            ]
+            .iter()
+            .any(is))
+}
+
+/// Whether an HTML attribute holds a script to run.
+fn is_event_handler(name: &str) -> bool {
+    name.get(..2)
+        .is_some_and(|on| on.eq_ignore_ascii_case("on"))
 }
 
 impl<'a> FromIterator<&'a str> for Html {
@@ -46,9 +86,9 @@ impl Html {
         use std::borrow::Cow;
         use xml::escape::escape_str_pcdata;
 
-        // We must escape the HTML to prevent XSS attacks and other issues
-        // related to rendering untrusted HTML. We escape all text and code
-        // blocks.
+        // What is rendered can be untrusted, so raw HTML is escaped to prevent
+        // XSS. Only that: `push_html` writes it as it is, and escapes all else
+        // (text, code, math, attributes) itself.
         let escape_pcdata = |cow_str: CowStr<'a>| -> CowStr<'a> {
             // This is necessary because `escape_str_pcdata` does not have
             // lifetime annotations, although it could since it doesn't copy the
@@ -58,11 +98,15 @@ impl Html {
                 Cow::Owned(s) => s.into(),
             }
         };
+        // Nor does it look at where a link leads.
+        let allow = |url: CowStr<'a>| match is_blocked(&url) {
+            true => BLOCKED.into(),
+            false => url,
+        };
 
         let raw: It = events.into_iter();
         let escaped = raw.map(|e| {
             match e {
-                Event::Text(cow_str) => Event::Text(escape_pcdata(cow_str)),
                 // Without this the escaping test fails because the paragraph
                 // tags are missing because of how the markdown is parsed. We
                 // always want message content to be in paragraphs.
@@ -70,24 +114,46 @@ impl Html {
                     pulldown_cmark::CodeBlockKind::Fenced("html".into()),
                 )),
                 Event::End(TagEnd::HtmlBlock) => Event::End(TagEnd::CodeBlock),
-                Event::Code(cow_str) => Event::Code(escape_pcdata(cow_str)),
-                Event::InlineMath(cow_str) => {
-                    Event::InlineMath(escape_pcdata(cow_str))
-                }
-                Event::DisplayMath(cow_str) => {
-                    Event::DisplayMath(escape_pcdata(cow_str))
-                }
                 Event::Html(cow_str) => Event::Html(escape_pcdata(cow_str)),
                 Event::InlineHtml(cow_str) => {
                     Event::InlineHtml(escape_pcdata(cow_str))
                 }
-                Event::FootnoteReference(cow_str) => {
-                    Event::FootnoteReference(escape_pcdata(cow_str))
+                Event::Start(Tag::Link {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                }) => Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: allow(dest_url),
+                    title,
+                    id,
+                }),
+                Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                }) => Event::Start(Tag::Image {
+                    link_type,
+                    dest_url: allow(dest_url),
+                    title,
+                    id,
+                }),
+                Event::Start(Tag::Heading {
+                    level,
+                    id,
+                    classes,
+                    mut attrs,
+                }) => {
+                    attrs.retain(|(name, _)| !is_event_handler(name));
+                    Event::Start(Tag::Heading {
+                        level,
+                        id,
+                        classes,
+                        attrs,
+                    })
                 }
-                // No other events have text or attributes that need to be
-                // escaped. Heading attributes are already escaped by
-                // pulldown-cmark when rendering to HTML, so we don't need to
-                // escape them here or we double escape them.
                 e => e,
             }
         });
@@ -368,6 +434,106 @@ mod tests {
         assert_eq!(
             string,
             "<h3 role=\"user\">User</h3>\n<p>Hello, <strong>world</strong>!</p>\n"
+        );
+    }
+
+    /// Text is escaped once: `push_html` does it, so doing it here too shows
+    /// the reader `&lt;` for `<`.
+    #[test]
+    fn text_is_escaped_once() {
+        use pulldown_cmark::{Event, Options as Inner};
+
+        let html = |text: &str| -> Html {
+            let inner = Inner::ENABLE_MATH | Inner::ENABLE_FOOTNOTES;
+            let options = Options::from(inner);
+            crate::prompt::message::Content::from(text).html_custom(options)
+        };
+        for (text, expected) in [
+            ("a < b && c", "<p>a &lt; b &amp;&amp; c</p>\n"),
+            ("`x < y`", "<p><code>x &lt; y</code></p>\n"),
+            ("```\na<b>\n```", "<pre><code>a&lt;b&gt;\n</code></pre>\n"),
+            (
+                "$x < y$",
+                "<p><span class=\"math math-inline\">x &lt; y</span></p>\n",
+            ),
+            (
+                "$$x < y$$",
+                "<p><span class=\"math math-display\">x &lt; y</span></p>\n",
+            ),
+        ] {
+            assert_eq!(html(text).as_ref(), expected, "{text}");
+        }
+
+        let footnote = Event::FootnoteReference("a&b".into());
+        assert_eq!(
+            Html::from_events([footnote].into_iter()).as_ref(),
+            "<sup class=\"footnote-reference\"><a href=\"#a&amp;b\">1</a></sup>",
+        );
+    }
+
+    /// A reply's link can't run a script, however the scheme is written.
+    #[test]
+    fn script_urls_are_blocked() {
+        use pulldown_cmark::{Event, LinkType, Tag};
+
+        for text in [
+            "[click](javascript:alert(1))",
+            "[click](JavaScript:alert(1))",
+            "[click](java&Tab;script:alert(1))",
+            "[click](&#1;javascript:alert(1))",
+            "<javascript:alert(1)>",
+            "[click][a]\n\n[a]: vbscript:alert(1)",
+            "[click](data:text/html,<script>alert(1)</script>)",
+            "[click](data:image/svg+xml;base64,AAAA)",
+            "[click](file:///etc/passwd)",
+            "![image](javascript:alert(1))",
+        ] {
+            let html = Message::new(Role::Assistant, text).html();
+            assert!(html.contains(&format!("=\"{BLOCKED}\"")), "{html}");
+        }
+
+        for (text, url) in [
+            (
+                "[a](https://example.com/?a=1:2)",
+                "https://example.com/?a=1:2",
+            ),
+            ("[a](HTTP://example.com)", "HTTP://example.com"),
+            ("[a](/docs/a:b#c)", "/docs/a:b#c"),
+            ("[a](#javascript:x)", "#javascript:x"),
+            ("[a](mailto:a@example.com)", "mailto:a@example.com"),
+            ("<a@example.com>", "mailto:a@example.com"),
+            ("[a](zed://file)", "zed://file"),
+            (
+                "![a](data:image/png;base64,AAAA)",
+                "data:image/png;base64,AAAA",
+            ),
+        ] {
+            let html = Message::new(Role::Assistant, text).html();
+            assert!(html.contains(&format!("=\"{url}\"")), "{html}");
+        }
+
+        // Not only what the parser makes: any event.
+        let link = Event::Start(Tag::Link {
+            link_type: LinkType::Inline,
+            dest_url: "java\nscript:alert(1)".into(),
+            title: "".into(),
+            id: "".into(),
+        });
+        assert_eq!(
+            Html::from_events([link].into_iter()).as_ref(),
+            format!("<a href=\"{BLOCKED}\">"),
+        );
+    }
+
+    /// Nor can a heading's attributes, if the caller parses them.
+    #[test]
+    fn event_handlers_are_left_out() {
+        let inner = pulldown_cmark::Options::ENABLE_HEADING_ATTRIBUTES;
+        let content: crate::prompt::message::Content =
+            "# Hi {onclick=alert(1) OnFocus=alert(2) lang=en}".into();
+        assert_eq!(
+            content.html_custom(inner.into()).as_ref(),
+            "<h1 lang=\"en\">Hi</h1>\n",
         );
     }
 

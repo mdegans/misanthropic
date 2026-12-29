@@ -493,6 +493,141 @@ pub fn contains_ref(schema: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether a schema describes an object, or an object or `null`.
+fn is_object_schema(
+    schema: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let object = serde_json::Value::from("object");
+    schema.contains_key("properties")
+        || schema.get("type").is_some_and(|kind| match kind {
+            serde_json::Value::Array(kinds) => kinds.contains(&object),
+            kind => *kind == object,
+        })
+}
+
+/// Move what an object schema says of its properties into each branch of an
+/// `anyOf` (or `oneOf`) beside them, as for a `#[serde(flatten)]`ed enum. Both
+/// describe one object, so with `additionalProperties: false` on each, neither
+/// would allow the other's properties.
+///
+/// Left as it is where the branches define no properties, or one is a `$ref`,
+/// which can't take any.
+fn distribute_over_branches(
+    schema: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::{Map, Value};
+
+    const UNIONS: [&str; 2] = ["anyOf", "oneOf"];
+
+    /// Whether closing `branch` would shut out properties beside it.
+    fn defines(branch: &Map<String, Value>) -> bool {
+        is_object_schema(branch) || branches(branch).any(defines)
+    }
+
+    fn branches(
+        schema: &Map<String, Value>,
+    ) -> impl Iterator<Item = &Map<String, Value>> {
+        UNIONS
+            .iter()
+            .filter_map(|of| schema.get(*of)?.as_array())
+            .flatten()
+            .filter_map(Value::as_object)
+    }
+
+    let Some(union) = UNIONS.into_iter().find(|of| schema.contains_key(*of))
+    else {
+        return;
+    };
+    // With an `anyOf` and a `oneOf`, the branches of the one take the other.
+    let other = UNIONS.into_iter().find(|of| *of != union);
+    let other = other.filter(|of| schema.contains_key(*of));
+    let takes = |branch: &Value| {
+        branch.as_object().is_some_and(|branch| {
+            !branch.contains_key("$ref")
+                && !other.is_some_and(|of| branch.contains_key(of))
+        })
+    };
+    let distributes = is_object_schema(schema)
+        && !schema.contains_key("additionalProperties")
+        && branches(schema).any(defines)
+        && schema[union]
+            .as_array()
+            .is_some_and(|branches| branches.iter().all(takes));
+    if !distributes {
+        return;
+    }
+
+    // Drained to keep the order, as in `sanitize_for_anthropic`.
+    let (shared, rest): (Map<_, _>, Map<_, _>) =
+        std::mem::take(schema).into_iter().partition(|(key, _)| {
+            matches!(key.as_str(), "type" | "properties" | "required")
+                || Some(key.as_str()) == other
+        });
+    *schema = rest;
+    let branches = schema.get_mut(union).and_then(Value::as_array_mut);
+    for branch in branches.into_iter().flatten() {
+        if let Value::Object(own) = branch {
+            *own = merge_object_schemas(shared.clone(), std::mem::take(own));
+        }
+    }
+}
+
+/// The schema of an object that fits both `shared` and `own`, whose other
+/// keywords win. Required properties come first, as
+/// [`ToolArgs::definition`](crate::tool::ToolArgs::definition) wants them.
+fn merge_object_schemas(
+    shared: serde_json::Map<String, serde_json::Value>,
+    own: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::{Map, Value};
+
+    let mut merged = shared;
+    for (key, value) in own {
+        match (key.as_str(), merged.get_mut(&key), value) {
+            (
+                "properties",
+                Some(Value::Object(ours)),
+                Value::Object(theirs),
+            ) => {
+                for (name, schema) in theirs {
+                    let schema = match ours.get(&name) {
+                        Some(other) if *other != schema => {
+                            let both = vec![other.clone(), schema];
+                            Map::from_iter([("allOf".to_owned(), both.into())])
+                                .into()
+                        }
+                        _ => schema,
+                    };
+                    ours.insert(name, schema);
+                }
+            }
+            ("required", Some(Value::Array(ours)), Value::Array(theirs)) => {
+                for name in theirs {
+                    if !ours.contains(&name) {
+                        ours.push(name);
+                    }
+                }
+            }
+            (_, _, value) => {
+                merged.insert(key, value);
+            }
+        }
+    }
+
+    let required = merged.get("required").cloned().unwrap_or_default();
+    let is_required = |name: &String| {
+        let mut names = required.as_array().into_iter().flatten();
+        names.any(|required| required == name.as_str())
+    };
+    if let Some(Value::Object(properties)) = merged.get_mut("properties") {
+        let (first, last): (Map<_, _>, Map<_, _>) = std::mem::take(properties)
+            .into_iter()
+            .partition(|(name, _)| is_required(name));
+        *properties = first.into_iter().chain(last).collect();
+    }
+    merged
+}
+
 /// Recursively transform a JSON Schema produced by [`schemars`] into the
 /// subset Anthropic's structured output accepts. Exposed publicly so
 /// callers who construct schemas manually can apply the same fixups; the
@@ -503,6 +638,10 @@ pub fn contains_ref(schema: &serde_json::Value) -> bool {
 /// * Adds `additionalProperties: false` to every object schema that
 ///   doesn't already set it — Anthropic requires it to be explicitly
 ///   `false` on all objects.
+/// * Moves an object's properties into the branches of an `anyOf` or `oneOf`
+///   beside them, as a `#[serde(flatten)]`ed enum has: closed each on its own,
+///   no object would fit both. Not into a `$ref`, where nothing then fits:
+///   leave `schema-inline` on, and don't flatten a recursive enum.
 /// * Renames `oneOf` → `anyOf`. Anthropic supports `anyOf` but not
 ///   `oneOf`; for schemars-emitted enum schemas the variants are
 ///   mutually exclusive by construction so the two are semantically
@@ -567,14 +706,11 @@ pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
 
     match value {
         serde_json::Value::Object(map) => {
+            distribute_over_branches(map);
             // Computed before the drain empties `map`. Neither `type` nor
             // `properties` is in UNSUPPORTED, so this is equivalent to the
             // post-removal check it replaces.
-            let is_object_schema = map
-                .get("type")
-                .and_then(|t| t.as_str())
-                .is_some_and(|t| t == "object")
-                || map.contains_key("properties");
+            let is_object_schema = is_object_schema(map);
             let has_additional = map.contains_key("additionalProperties");
             let has_any_of = map.contains_key("anyOf");
             let nullable = map
@@ -1711,5 +1847,151 @@ mod tests {
             "\nproperties order (in place): zulu → alpha → mike\n\
              required-hoisted:            zulu → mike → alpha\n"
         );
+    }
+
+    /// `Option<T>` has a list for a `type`: still an object to close. (Not
+    /// inlined it is a `$ref` beside a `null`.)
+    #[cfg(feature = "schema-inline")]
+    #[test]
+    fn sanitize_closes_an_optional_empty_struct() {
+        #[derive(schemars::JsonSchema)]
+        struct Empty {}
+        #[derive(schemars::JsonSchema)]
+        #[allow(dead_code)]
+        struct Outer {
+            empty: Option<Empty>,
+            text: Option<String>,
+        }
+
+        let schema = schema_for::<Outer>();
+        let property = |name: &str| &schema["properties"][name];
+        assert_eq!(property("empty")["additionalProperties"], false);
+        assert_eq!(property("text").get("additionalProperties"), None);
+    }
+
+    #[derive(Serialize, schemars::JsonSchema)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Shape {
+        Dot { x: i32 },
+        Name { y: String },
+    }
+
+    #[derive(Serialize, schemars::JsonSchema)]
+    struct Drawn<T> {
+        note: Option<String>,
+        s: String,
+        #[serde(flatten)]
+        shape: T,
+    }
+
+    /// Whether `value` fits a sanitized `schema`, by the keywords these tests
+    /// have in theirs.
+    fn fits(schema: &serde_json::Value, value: &serde_json::Value) -> bool {
+        let Some(map) = value.as_object() else {
+            let kinds = &schema["type"];
+            let kind = match value {
+                serde_json::Value::Null => "null",
+                serde_json::Value::String(_) => "string",
+                _ => "integer",
+            };
+            return (*kinds == kind
+                || kinds.as_array().is_some_and(|k| k.contains(&json!(kind))))
+                && schema.get("const").is_none_or(|only| only == value);
+        };
+        let required = schema["required"].as_array();
+        let closed = schema.get("additionalProperties") == Some(&json!(false));
+        required
+            .into_iter()
+            .flatten()
+            .all(|key| map.contains_key(key.as_str().unwrap()))
+            && map.iter().all(|(key, value)| {
+                match schema["properties"].get(key) {
+                    Some(schema) => fits(schema, value),
+                    None => !closed,
+                }
+            })
+            && ["anyOf", "oneOf"].iter().all(|of| {
+                schema.get(of).is_none_or(|branches| {
+                    branches.as_array().unwrap().iter().any(|b| fits(b, value))
+                })
+            })
+    }
+
+    /// A flattened enum's branches describe the object its struct does, so
+    /// closing both would leave nothing that fits.
+    #[test]
+    fn sanitize_keeps_a_flattened_enum_satisfiable() {
+        let shapes = || [Shape::Dot { x: 1 }, Shape::Name { y: "n".into() }];
+        fn value<T: Serialize>(shape: T) -> serde_json::Value {
+            serde_json::to_value(Drawn {
+                note: None,
+                s: "s".into(),
+                shape,
+            })
+            .unwrap()
+        }
+
+        let schema = schema_for::<Drawn<Shape>>();
+        for shape in shapes() {
+            assert!(fits(&schema, &value(shape)), "{schema:#}");
+        }
+        // Closed still, and still in need of what each part requires.
+        for refused in [
+            json!({"s": "s", "kind": "dot", "x": 1, "more": 1}),
+            json!({"s": "s", "kind": "dot"}),
+            json!({"kind": "dot", "x": 1}),
+            json!({"s": "s"}),
+        ] {
+            assert!(!fits(&schema, &refused), "{refused}: {schema:#}");
+        }
+        // Applying it again changes nothing.
+        let mut again = schema.clone();
+        sanitize_for_anthropic(&mut again);
+        assert_eq!(again, schema);
+
+        // An optional one, one in another, and two in one.
+        let optional = schema_for::<Drawn<Option<Shape>>>();
+        for shape in shapes() {
+            assert!(fits(&optional, &value(Some(shape))), "{optional:#}");
+        }
+        assert!(fits(&optional, &json!({"s": "s"})), "{optional:#}");
+
+        #[derive(Serialize, schemars::JsonSchema)]
+        #[serde(untagged)]
+        enum Size {
+            Wide { width: i32 },
+            High { height: i32 },
+        }
+        #[derive(Serialize, schemars::JsonSchema)]
+        struct Both {
+            #[serde(flatten)]
+            size: Size,
+            #[serde(flatten)]
+            shape: Shape,
+        }
+        let both = schema_for::<Drawn<Both>>();
+        for size in [Size::Wide { width: 1 }, Size::High { height: 2 }] {
+            let fit = value(Both {
+                size,
+                shape: Shape::Dot { x: 1 },
+            });
+            assert!(fits(&both, &fit), "{both:#}");
+        }
+        let unshaped = json!({"s": "s", "width": 1});
+        assert!(!fits(&both, &unshaped), "{both:#}");
+    }
+
+    /// Branches that only narrow the object beside them are left alone.
+    #[test]
+    fn sanitize_leaves_narrowing_branches() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+        });
+        let mut closed = schema.clone();
+        closed["additionalProperties"] = false.into();
+        sanitize_for_anthropic(&mut schema);
+        assert_eq!(schema, closed);
     }
 }

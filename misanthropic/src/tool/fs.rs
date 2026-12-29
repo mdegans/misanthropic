@@ -69,6 +69,60 @@ pub(crate) fn with_line_numbers(
         .collect()
 }
 
+/// [`with_line_numbers`], for at most `max` characters of the file's own text
+/// (from the start of `range`, which it chooses first). Cuts at a line's end,
+/// unless the first line alone is too long, and says in a last line what was
+/// left out and how to read on.
+#[cfg_attr(not(feature = "text-editor-fs"), allow(dead_code))]
+pub(crate) fn with_line_numbers_capped(
+    content: &str,
+    range: Option<[u64; 2]>,
+    max: usize,
+) -> String {
+    let n_lines = content.lines().count() as u64;
+    let [start, end] = range.unwrap_or([1, u64::MAX]);
+    let (start, end) = (start.max(1), end.min(n_lines));
+    let shown = content
+        .lines()
+        .skip(usize::try_from(start - 1).unwrap_or(usize::MAX))
+        .take((end + 1).saturating_sub(start) as usize)
+        // Each line with the line break before it, if any.
+        .scan(None, |used: &mut Option<usize>, line| {
+            let before = used.map_or(0, |used| used + 1);
+            *used = Some(before + line.chars().count());
+            *used
+        })
+        .take_while(|used| *used <= max)
+        .count() as u64;
+    if start > end || start + shown > end {
+        return with_line_numbers(content, Some([start, end]));
+    }
+
+    let next = start + shown;
+    if shown > 0 {
+        let lines = with_line_numbers(content, Some([start, next - 1]));
+        return format!(
+            "{lines}[Cut at the limit of {max} characters: lines {next} to \
+             {end} are not shown. To read on, view with view_range \
+             [{next}, {end}].]\n"
+        );
+    }
+    let line = content.lines().nth(start as usize - 1).unwrap_or_default();
+    let head: String = line.chars().take(max).collect();
+    let rest = match next < end {
+        true => format!(
+            " To read on after it, view with view_range [{}, {end}].",
+            next + 1
+        ),
+        false => String::new(),
+    };
+    format!(
+        "{start:6}\t{head}\n[Cut at the limit of {max} characters: line \
+         {start} has {}, too many to view whole.{rest}]\n",
+        line.chars().count()
+    )
+}
+
 /// The 1-indexed line numbers at which `needle` occurs verbatim in `content`.
 /// None (`[]`), unique (one entry), or ambiguous (several) drives the caller's
 /// `str_replace` branch and its error message.
@@ -81,22 +135,56 @@ pub(crate) fn match_lines(content: &str, needle: &str) -> Vec<usize> {
 
 /// Insert `text` after (0-indexed-from-top) line `insert_line` (`0` =
 /// beginning), returning the rewritten content, or `None` if `insert_line`
-/// exceeds the file's line count. A single trailing newline on `text` is
-/// dropped (the join re-adds breaks) and the result ends with a newline.
+/// exceeds the file's line count. `text` becomes whole lines, ended as the
+/// file's first line is (`\r\n` or `\n`); nothing else changes, but that a
+/// last line without an ending gets one if `text` follows it.
 pub(crate) fn insert_after(
     content: &str,
     insert_line: u64,
     text: &str,
 ) -> Option<String> {
-    let mut lines: Vec<&str> = content.lines().collect();
-    if insert_line as usize > lines.len() {
+    let insert_line = usize::try_from(insert_line).ok()?;
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let before = lines.get(..insert_line)?.concat();
+    let after = &content[before.len()..];
+
+    let ending = match lines.first() {
+        Some(line) if line.ends_with("\r\n") => "\r\n",
+        _ => "\n",
+    };
+    let text = text.replace("\r\n", "\n");
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let text = text.replace('\n', ending);
+    let gap = match before.is_empty() || before.ends_with('\n') {
+        true => "",
+        false => ending,
+    };
+    Some(format!("{before}{gap}{text}{ending}{after}"))
+}
+
+/// Why a call to one of a tool's own commands (`names`) didn't parse as `K`,
+/// from the fields its `Unknown` arm kept. `None` if `command` isn't one, so
+/// that only such a command is called unsupported.
+pub(crate) fn malformed<K: serde::de::DeserializeOwned>(
+    names: &[&str],
+    command: &str,
+    mut rest: serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Error> {
+    if !names.contains(&command) {
         return None;
     }
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    lines.insert(insert_line as usize, text);
-    let mut out = lines.join("\n");
-    out.push('\n');
-    Some(out)
+    rest.insert("command".into(), command.into());
+    serde_json::from_value::<K>(rest.into()).err()
+}
+
+/// Normalize a wire `view_range` into the range [`with_line_numbers`] expects:
+/// a negative end (`-1`) reads to the end.
+pub(crate) fn normalize_range(range: Option<[i64; 2]>) -> Option<[u64; 2]> {
+    range.map(|[start, end]| {
+        let start = start.max(1) as u64;
+        let end = if end < 0 { u64::MAX } else { end as u64 };
+        [start, end]
+    })
 }
 
 #[cfg(test)]
@@ -159,6 +247,44 @@ mod tests {
         assert_eq!(with_line_numbers(body, Some([0, 1])), "     1\talpha\n");
     }
 
+    /// The range is chosen before the cap applies, and the reader is told
+    /// what the cap left out.
+    #[test]
+    fn capped_view_says_what_it_cut() {
+        let body: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        let view = |range, max| with_line_numbers_capped(&body, range, max);
+
+        let cut = view(None, 19);
+        assert!(
+            cut.starts_with("     1\tline 1\n     2\tline 2\n["),
+            "{cut}"
+        );
+        assert!(cut.contains("lines 3 to 50 are not shown"), "{cut}");
+        assert!(cut.contains("view_range [3, 50]"), "{cut}");
+
+        // Three lines of 7 with two breaks: 23 fit exactly.
+        let range = Some([30, 32]);
+        assert_eq!(view(range, 23), with_line_numbers(&body, range));
+        let cut = view(range, 22);
+        assert!(cut.contains("    31\tline 31\n["), "{cut}");
+        assert!(cut.contains("lines 32 to 32"), "{cut}");
+
+        // Nothing cut, nothing said; and a range past the end is empty.
+        assert_eq!(view(None, 10_000), with_line_numbers(&body, None));
+        assert_eq!(view(Some([60, u64::MAX]), 20), "");
+        assert_eq!(view(Some([5, 2]), 20), "");
+        assert_eq!(with_line_numbers_capped("", None, 0), "");
+
+        // A line longer than the cap can only be shown in part.
+        let cut = with_line_numbers_capped("abcdef\nx\n", None, 3);
+        assert_eq!(
+            cut,
+            "     1\tabc\n[Cut at the limit of 3 characters: line 1 has 6, too \
+             many to view whole. To read on after it, view with view_range \
+             [2, 2].]\n"
+        );
+    }
+
     #[test]
     fn match_lines_counts_occurrences() {
         assert_eq!(match_lines("dup\ndup\nx\n", "dup"), vec![1, 2]);
@@ -178,5 +304,23 @@ mod tests {
         );
         // Out of range.
         assert_eq!(insert_after("a\nb\n", 3, "x"), None);
+        assert_eq!(insert_after("", 0, "x"), Some("x\n".to_string()));
+    }
+
+    /// The other lines keep their bytes, and the new ones match them.
+    #[test]
+    fn insert_after_keeps_line_endings() {
+        for (content, line, text, want) in [
+            ("a\r\nb\r\n", 1, "x", "a\r\nx\r\nb\r\n"),
+            ("a\r\nb\r\n", 0, "x\ny\n", "x\r\ny\r\na\r\nb\r\n"),
+            ("a\r\nb", 2, "x\r\n", "a\r\nb\r\nx\r\n"),
+            // Mixed: the untouched line is untouched.
+            ("a\nb\r\nc\n", 2, "x", "a\nb\r\nx\nc\n"),
+            // No final newline is invented.
+            ("a\nb", 1, "x", "a\nx\nb"),
+        ] {
+            let got = insert_after(content, line, text);
+            assert_eq!(got.as_deref(), Some(want), "{content:?}");
+        }
     }
 }

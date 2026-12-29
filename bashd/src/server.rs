@@ -39,7 +39,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::session::{RunParams, run_command};
+use crate::session::{RunParams, Until, run_command};
 
 /// Static configuration the server runs commands under (from the daemon's CLI).
 pub struct ServeConfig {
@@ -227,7 +227,24 @@ fn run_foreground(
     let max = s.max_output_bytes;
     let grace = s.grace;
     let start_cwd = if persist {
-        lock(&s.cwd).clone()
+        let mut cwd = lock(&s.cwd);
+        // Without the workdir there is nowhere to go, as the spawn will say.
+        if !cwd.is_dir() && *cwd != s.workdir {
+            // Refused, not run elsewhere: `rm -r *` was meant for there.
+            let gone = std::mem::replace(&mut *cwd, s.workdir.clone());
+            return sse_one(Outcome {
+                running: false,
+                error: Some(ProtocolError {
+                    kind: ErrorKind::Spawn,
+                    message: format!(
+                        "the command was not run: {}",
+                        cwd_reset(&gone, &s.workdir)
+                    ),
+                }),
+                ..Default::default()
+            });
+        }
+        cwd.clone()
     } else {
         s.workdir.clone()
     };
@@ -246,16 +263,24 @@ fn run_foreground(
                 max_output_bytes: max,
                 grace,
                 cwd_capture: cwd_capture.as_deref(),
+                until: Until::ShellExits,
             },
             0,
             &tx,
             Some(cancel_rx),
         )
         .await;
-        if persist && let Some(cwd) = &done.new_cwd {
-            *lock(&state.cwd) = cwd.clone();
+        let new_cwd = done.new_cwd.clone();
+        let mut outcome = outcome_from(done);
+        match new_cwd {
+            Some(cwd) if cwd.is_dir() => *lock(&state.cwd) = cwd,
+            Some(gone) if gone != state.workdir => {
+                *lock(&state.cwd) = state.workdir.clone();
+                advise(&mut outcome, cwd_reset(&gone, &state.workdir));
+            }
+            _ => {}
         }
-        let _ = tx.send(Reply::Outcome(outcome_from(done)));
+        let _ = tx.send(Reply::Outcome(outcome));
     });
 
     let body = stream! {
@@ -264,6 +289,10 @@ fn run_foreground(
         let _cancel = cancel_tx;
         while let Some(reply) = rx.recv().await {
             yield Ok::<Event, Infallible>(reply_event(&reply));
+            // What the command left behind may still be writing.
+            if matches!(reply, Reply::Outcome(_)) {
+                break;
+            }
         }
     };
     Sse::new(body).into_response()
@@ -294,22 +323,24 @@ fn spawn_job(
 
     let handle = tokio::spawn(async move {
         let (tx, mut rx) = mpsc::unbounded_channel::<Reply>();
-        // Writer: append each Reply as an NDJSON line to the job file.
+        // Writer: append each Reply as an NDJSON line to the job file. At the
+        // first error it stops, and what follows is discarded.
         let writer = tokio::spawn(async move {
-            let Ok(mut f) = tokio::fs::OpenOptions::new()
+            let mut f = tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&out_path)
-                .await
-            else {
-                return;
-            };
+                .await?;
             while let Some(reply) = rx.recv().await {
-                let line = serde_json::to_string(&reply).unwrap_or_default();
-                let _ = f.write_all(line.as_bytes()).await;
-                let _ = f.write_all(b"\n").await;
-                let _ = f.flush().await;
+                let mut line = serde_json::to_vec(&reply)?;
+                line.push(b'\n');
+                f.write_all(&line).await?;
+                f.flush().await?;
+                if matches!(reply, Reply::Outcome(_)) {
+                    break;
+                }
             }
+            std::io::Result::Ok(())
         });
 
         let done = run_command(
@@ -321,6 +352,7 @@ fn spawn_job(
                 max_output_bytes: max,
                 grace,
                 cwd_capture: None,
+                until: Until::OutputCloses,
             },
             id,
             &tx,
@@ -332,7 +364,14 @@ fn spawn_job(
         outcome.job = Some(id);
         let _ = tx.send(Reply::Outcome(outcome.clone()));
         drop(tx);
-        let _ = writer.await;
+        let written = writer.await.unwrap_or_else(|e| Err(e.into()));
+        if let Err(e) = written {
+            outcome.truncated = true;
+            advise(
+                &mut outcome,
+                format!("part of the output could not be saved: {e}"),
+            );
+        }
         let _ = done_tx.send(Some(outcome));
     });
 
@@ -357,9 +396,11 @@ async fn poll(
     let Some(shared) = lookup(&s, id) else {
         return sse_one(no_such_job(id));
     };
+    // Before the read: once it's set, everything is in the file.
+    let done = shared.done.borrow().clone();
     let (replies, cursor) =
         read_job_since(&shared.out_path, q.cursor.unwrap_or(0)).await;
-    let mut term = shared.done.borrow().clone().unwrap_or(Outcome {
+    let mut term = done.unwrap_or(Outcome {
         running: true,
         ..Default::default()
     });
@@ -392,6 +433,9 @@ async fn wait(
 
     let body = stream! {
         loop {
+            // Before the read: once it's set, everything is in the file. Set
+            // after it, the next pass reads the rest.
+            let done = shared.done.borrow().clone();
             let (replies, nc) = read_job_since(&shared.out_path, cursor).await;
             cursor = nc;
             for reply in replies {
@@ -399,7 +443,6 @@ async fn wait(
                     yield Ok::<Event, Infallible>(reply_event(&reply));
                 }
             }
-            let done = shared.done.borrow().clone();
             if let Some(mut term) = done {
                 term.job = Some(id);
                 term.cursor = Some(cursor);
@@ -426,18 +469,21 @@ async fn kill(
     State(s): State<Arc<AppState>>,
     UrlPath(id): UrlPath<u64>,
 ) -> Json<Outcome> {
-    let cancel = lock(&s.jobs).get_mut(&id).and_then(|e| e.cancel.take());
-    match cancel {
-        Some(tx) => {
-            let _ = tx.send(());
-            Json(Outcome {
-                job: Some(id),
-                running: false,
-                ..Default::default()
-            })
-        }
-        None => Json(no_such_job(id)),
-    }
+    let mut jobs = lock(&s.jobs);
+    let Some(job) = jobs.get_mut(&id) else {
+        return Json(no_such_job(id));
+    };
+    // The runner holds the receiver for as long as there is a job to signal.
+    let signalled = job.cancel.take().is_some_and(|tx| tx.send(()).is_ok());
+    Json(Outcome {
+        job: Some(id),
+        running: false,
+        error: (!signalled).then(|| ProtocolError {
+            kind: ErrorKind::NoSuchJob,
+            message: format!("job {id} has already finished or been killed"),
+        }),
+        ..Default::default()
+    })
 }
 
 /// `POST /killall` — signal every live job; returns how many were signalled.
@@ -447,15 +493,11 @@ async fn killall(State(s): State<Arc<AppState>>) -> Json<usize> {
 
 /// Take and fire every job's cancel; returns the count signalled.
 fn signal_all(s: &Arc<AppState>) -> usize {
-    let cancels: Vec<_> = lock(&s.jobs)
+    lock(&s.jobs)
         .values_mut()
         .filter_map(|e| e.cancel.take())
-        .collect();
-    let n = cancels.len();
-    for tx in cancels {
-        let _ = tx.send(());
-    }
-    n
+        .filter_map(|tx| tx.send(()).ok())
+        .count()
 }
 
 /// Clone a job's shared handles out from under the registry lock.
@@ -529,9 +571,32 @@ fn outcome_from(done: crate::session::RunDone) -> Outcome {
             running: false,
             timed_out: done.timed_out,
             truncated: done.truncated,
+            advice: done.left_behind.then(|| {
+                "a process this command started is still running; its output \
+                 from here on is discarded, unless it is sent to a file"
+                    .to_string()
+            }),
             ..Default::default()
         },
     }
+}
+
+/// Add `advice` to what `outcome` has already.
+fn advise(outcome: &mut Outcome, advice: String) {
+    outcome.advice = Some(match outcome.advice.take() {
+        Some(first) => format!("{first}; {advice}"),
+        None => advice,
+    });
+}
+
+/// What the model is told when the persisted cwd is `gone`.
+fn cwd_reset(gone: &Path, workdir: &Path) -> String {
+    format!(
+        "the working directory {} no longer exists; the next command starts \
+         in {}",
+        gone.display(),
+        workdir.display()
+    )
 }
 
 /// A `no_such_job` error outcome.
@@ -562,6 +627,7 @@ struct WaitQuery {
 
 #[cfg(test)]
 mod tests {
+    use misanthropic::tool::bash::Stream;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -570,18 +636,26 @@ mod tests {
     /// base URL. These exercise the router/handlers directly — the mutual-TLS
     /// serving path has its own end-to-end test in [`crate::tls`].
     async fn start() -> String {
+        start_with(config()).await
+    }
+
+    fn config() -> ServeConfig {
+        ServeConfig {
+            shell: PathBuf::from("/bin/bash"),
+            workdir: std::env::temp_dir(),
+            persist_cwd: false,
+            max_output_bytes: 1 << 20,
+            grace: Duration::from_secs(2),
+        }
+    }
+
+    async fn start_with(config: ServeConfig) -> String {
+        start_state(Arc::new(AppState::new(config).unwrap())).await
+    }
+
+    async fn start_state(state: Arc<AppState>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::new(
-            AppState::new(ServeConfig {
-                shell: PathBuf::from("/bin/bash"),
-                workdir: std::env::temp_dir(),
-                persist_cwd: false,
-                max_output_bytes: 1 << 20,
-                grace: Duration::from_secs(2),
-            })
-            .unwrap(),
-        );
         tokio::spawn(async move {
             axum::serve(listener, router(state)).await.unwrap();
         });
@@ -607,6 +681,85 @@ mod tests {
             .send()
             .await
             .unwrap()
+    }
+
+    /// Run `command` in the foreground: its stdout and [`Outcome`].
+    async fn foreground(
+        base: &str,
+        command: &str,
+        timeout_secs: Option<u64>,
+    ) -> (String, Outcome) {
+        let command = Known::Run {
+            command: command.to_string().into(),
+            background: None,
+            timeout_secs,
+        };
+        let sse = post_run(base, serde_json::to_value(command).unwrap())
+            .await
+            .text()
+            .await
+            .unwrap();
+        parse(&sse)
+    }
+
+    /// Start `command` as a background job.
+    async fn background(base: &str, command: &str) -> u64 {
+        let command = Known::Run {
+            command: command.to_string().into(),
+            background: Some(true),
+            timeout_secs: None,
+        };
+        let receipt = post_run(base, serde_json::to_value(command).unwrap())
+            .await
+            .text()
+            .await
+            .unwrap();
+        job_id(&receipt).expect("job id")
+    }
+
+    async fn wait_job(base: &str, job: u64, secs: u64) -> (String, Outcome) {
+        let sse = http()
+            .get(format!("{base}/jobs/{job}/wait?timeout={secs}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        parse(&sse)
+    }
+
+    async fn kill_job(base: &str, job: u64) -> Outcome {
+        http()
+            .post(format!("{base}/jobs/{job}/kill"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    /// The stdout and the terminal [`Outcome`] of a whole SSE response.
+    fn parse(sse: &str) -> (String, Outcome) {
+        let replies = sse
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|data| serde_json::from_str::<Reply>(data.trim()).unwrap());
+        let mut stdout = String::new();
+        let mut outcome = None;
+        for reply in replies {
+            match reply {
+                Reply::Chunk(chunk)
+                    if matches!(chunk.stream, Stream::Stdout) =>
+                {
+                    stdout.push_str(&chunk.data)
+                }
+                Reply::Outcome(last) => outcome = Some(last),
+                _ => {}
+            }
+        }
+        (stdout, outcome.expect("an outcome"))
     }
 
     /// Pull the `job` id out of an SSE response's outcome `data:` line.
@@ -739,5 +892,175 @@ mod tests {
             !marker.exists(),
             "kill should stop the job before its sentinel"
         );
+    }
+
+    /// The bug: the pipes were read to their end with neither the timeout nor
+    /// the cancel, so a command that left a process behind never returned.
+    #[tokio::test]
+    async fn a_process_left_behind_does_not_hold_the_command() {
+        let base = start().await;
+        let marker = sentinel("left-behind");
+        let command = format!(
+            "(sleep 3; echo late; echo late > {}; sleep 20) & echo started",
+            marker.display()
+        );
+        let begun = Instant::now();
+        let (stdout, outcome) = foreground(&base, &command, None).await;
+        assert!(begun.elapsed() < Duration::from_secs(3), "held");
+        assert_eq!(stdout, "started\n");
+        assert_eq!((outcome.exit, outcome.running), (Some(0), false));
+        let advice = outcome.advice.expect("says output is lost from here");
+        assert!(advice.contains("still running"), "{advice}");
+
+        // It lives on, and writing to the pipe it holds doesn't kill it.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(marker.exists(), "the process left behind should live on");
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// The bug: SIGKILL was sent only if the shell itself outlived SIGTERM.
+    #[tokio::test]
+    async fn a_timeout_kills_what_ignores_sigterm() {
+        let base = start().await;
+        let marker = sentinel("trap");
+        let command = format!(
+            "(trap '' TERM; sleep 5; echo done > {}) & wait",
+            marker.display()
+        );
+        let begun = Instant::now();
+        let (_, outcome) = foreground(&base, &command, Some(1)).await;
+        assert!(begun.elapsed() < Duration::from_secs(5), "held");
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.advice, None, "nothing is left");
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "it outlived the timeout");
+    }
+
+    /// The bug: once a job's shell had exited, `kill` said it killed the job
+    /// and signalled nothing.
+    #[tokio::test]
+    async fn kill_reaches_a_job_whose_shell_has_exited() {
+        let base = start().await;
+        let marker = sentinel("kill-late");
+        let command =
+            format!("(sleep 4; echo done > {}) & echo up", marker.display());
+        let job = background(&base, &command).await;
+        let (stdout, outcome) = wait_job(&base, job, 1).await;
+        assert_eq!(stdout, "up\n");
+        assert!(outcome.running, "its output is still open");
+
+        assert!(kill_job(&base, job).await.error.is_none());
+        let (_, outcome) = wait_job(&base, job, 3).await;
+        assert!(!outcome.running, "killed");
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "it outlived the kill");
+    }
+
+    /// The bug: `kill` of a job that had ended claimed success.
+    #[tokio::test]
+    async fn kill_of_a_finished_job_says_so() {
+        let base = start().await;
+        let job = background(&base, "true").await;
+        assert!(!wait_job(&base, job, 5).await.1.running);
+        for _ in 0..2 {
+            let error = kill_job(&base, job).await.error.expect("an error");
+            assert!(error.message.contains("finished"), "{}", error.message);
+        }
+    }
+
+    /// The bug: `wait` read the output and then asked if the job was done, so
+    /// what it wrote in between was lost.
+    #[tokio::test]
+    async fn wait_keeps_what_a_job_writes_last() {
+        let base = start_with(ServeConfig {
+            max_output_bytes: 64 << 20,
+            ..config()
+        })
+        .await;
+        let job = background(
+            &base,
+            "head -c 12000000 /dev/zero | tr '\\0' x; sleep 2; echo THE-END",
+        )
+        .await;
+        // Hold the stream open unread, so `wait` stalls midway through what
+        // it read while the job ends.
+        let response = http()
+            .get(format!("{base}/jobs/{job}/wait"))
+            .send()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (stdout, outcome) = parse(&response.text().await.unwrap());
+        assert_eq!(outcome.exit, Some(0));
+        assert!(stdout.ends_with("THE-END\n"), "{} bytes", stdout.len());
+    }
+
+    /// The bug: output that could not be saved (a full `/tmp`) was dropped
+    /// without a word.
+    #[tokio::test]
+    async fn output_that_cannot_be_saved_is_reported() {
+        let state = Arc::new(AppState::new(config()).unwrap());
+        std::fs::remove_dir(&state.jobs_dir).unwrap();
+        let base = start_state(state).await;
+        let job = background(&base, "echo lost").await;
+        let (stdout, outcome) = wait_job(&base, job, 5).await;
+        assert_eq!((stdout.as_str(), outcome.exit), ("", Some(0)));
+        assert!(outcome.truncated);
+        let advice = outcome.advice.expect("says why");
+        assert!(advice.contains("could not be saved"), "{advice}");
+    }
+
+    /// The bugs: `exit` skipped the capture of the working directory, and
+    /// deleting it left a session no command could start in.
+    #[tokio::test]
+    async fn a_persisted_cwd_survives_exit_and_its_deletion() {
+        let home = tempdir("persist");
+        let base = start_with(ServeConfig {
+            persist_cwd: true,
+            workdir: home.clone(),
+            ..config()
+        })
+        .await;
+        let pwd = async || foreground(&base, "pwd", None).await.0;
+        let dir = home.join("t1");
+        let (home, dir) = (home.display(), dir.display());
+
+        // A trap of the command's own runs, and the exit code is its own.
+        let (stdout, outcome) = foreground(
+            &base,
+            "mkdir t1; cd t1; trap 'echo bye' EXIT; (exit 3)",
+            None,
+        )
+        .await;
+        assert_eq!((stdout.as_str(), outcome.exit), ("bye\n", Some(3)));
+        assert_eq!(pwd().await, format!("{dir}\n"));
+        let (_, outcome) = foreground(&base, "cd ..; exit 4", None).await;
+        assert_eq!(outcome.exit, Some(4));
+        assert_eq!(pwd().await, format!("{home}\n"));
+
+        // Deleted by the command itself: it is told where the next starts.
+        let (_, outcome) = foreground(&base, "cd t1; rm -r ../t1", None).await;
+        assert_eq!(outcome.exit, Some(0));
+        let advice = outcome.advice.expect("says the directory is gone");
+        assert!(advice.contains("no longer exists"), "{advice}");
+        assert_eq!(pwd().await, format!("{home}\n"));
+
+        // Deleted by something else since: a command written for one
+        // directory doesn't run in another.
+        foreground(&base, "mkdir t1; cd t1", None).await;
+        std::fs::remove_dir(home.to_string() + "/t1").unwrap();
+        let (_, outcome) = foreground(&base, "touch ran", None).await;
+        let error = outcome.error.expect("refused");
+        assert!(error.message.contains("was not run"), "{}", error.message);
+        assert!(!Path::new(&home.to_string()).join("ran").exists());
+        assert_eq!(pwd().await, format!("{home}\n"));
+        std::fs::remove_dir_all(home.to_string()).unwrap();
+    }
+
+    /// A fresh directory, by its real path (as `pwd` prints it).
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = sentinel(tag);
+        std::fs::create_dir(&dir).unwrap();
+        dir.canonicalize().unwrap()
     }
 }

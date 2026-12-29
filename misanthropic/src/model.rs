@@ -891,34 +891,96 @@ impl Default for Model {
 #[non_exhaustive]
 pub enum Id {
     // ── Claude 3.x ───────────────────────────────────────────────────────
-    /// Sonnet 3.7 (latest)
+    // Gone from `/v1/models`, which lists deprecated models too: see
+    // `test/data/models/list.response.json`.
+    /// Sonnet 3.7 (latest). Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-7-sonnet-latest")]
     Sonnet37,
-    /// Sonnet 3.7 2025-02-19
+    /// Sonnet 3.7 2025-02-19. Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-7-sonnet-20250219")]
     Sonnet37_20250219,
-    /// Sonnet 3.5 (latest)
+    /// Sonnet 3.5 (latest). Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-5-sonnet-latest")]
     Sonnet35,
-    /// Sonnet 3.5 2024-06-20
+    /// Sonnet 3.5 2024-06-20. Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-5-sonnet-20240620")]
     Sonnet35_20240620,
-    /// Sonnet 3.5 2024-10-22
+    /// Sonnet 3.5 2024-10-22. Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-5-sonnet-20241022")]
     Sonnet35_20241022,
-    /// Opus 3.0 (latest)
+    /// Opus 3.0 (latest). Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-opus-latest")]
     Opus30,
-    /// Opus 3.0 2024-02-29
+    /// Opus 3.0 2024-02-29. Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-opus-20240229")]
     Opus30_20240229,
-    /// Haiku 3.5 (latest)
+    /// Haiku 3.5 (latest). Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-5-haiku-latest")]
     Haiku35,
-    /// Haiku 3.5 2024-10-22
+    /// Haiku 3.5 2024-10-22. Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(rename = "claude-3-5-haiku-20241022")]
     Haiku35_20241022,
-    /// Haiku 3.0 2024-03-07
+    /// Haiku 3.0 2024-03-07. Retired.
+    #[deprecated(
+        since = "1.0.0-alpha.36",
+        note = "retired from Anthropic's first-party API; will be removed \
+                in 2.0. Third-party hosts may still serve this id via a \
+                custom Client::base_url."
+    )]
     #[serde(
         rename = "claude-3-haiku-20240307",
         alias = "claude-3-haiku-latest"

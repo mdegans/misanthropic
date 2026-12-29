@@ -157,9 +157,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // but this shows the traditional approach still works.
     let mut chat = Prompt::default()
         .model(if args.sonnet {
-            Id::Sonnet35
+            Id::Sonnet56
         } else {
-            Id::Haiku30
+            Id::Haiku45
         })
         .add_tool(
             CustomMethodDef::builder("python")

@@ -59,9 +59,9 @@ pub(crate) fn shares(text: &str, secret: &[u8], n: usize) -> bool {
 }
 
 /// Whether there is a token anywhere in `text`, by its looks: a JWT (three
-/// parts with dots between, the first two of at least 16 characters, or `eyJ`
-/// and 16 more), or an access token or key of the API's. No JWT is shorter:
-/// `{"alg":"ES256"}` alone makes 20.
+/// parts with dots between, the first two of at least 16 characters and the
+/// first the start of a JSON object, or `eyJ` and 16 more), or an access token
+/// or key of the API's. No JWT is shorter: `{"alg":"ES256"}` alone makes 20.
 #[cfg(feature = "client")]
 pub(crate) fn has_a_token(text: &str) -> bool {
     const LONG: usize = 16;
@@ -69,15 +69,43 @@ pub(crate) fn has_a_token(text: &str) -> bool {
     let base64url = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
     let run = |text: &str| text.chars().take_while(|c| base64url(*c)).count();
     let three = text.split(|c| !base64url(c) && c != '.').any(|dotted| {
-        let parts: Vec<_> = dotted.split('.').map(str::len).collect();
-        parts
-            .windows(3)
-            .any(|p| p[0] >= LONG && p[1] >= LONG && p[2] > 0)
+        let parts: Vec<_> = dotted.split('.').collect();
+        parts.windows(3).any(|p| {
+            p[0].len() >= LONG
+                && p[1].len() >= LONG
+                && !p[2].is_empty()
+                && is_object(p[0])
+        })
     });
     let after = |start| text.split(start).skip(1);
     three
         || after("eyJ").any(|rest| run(rest) >= LONG)
         || after("sk-ant-").any(|rest| run(rest) >= LONG)
+}
+
+/// Whether the base64url `text` is of a JSON object, by how it starts: a name
+/// with dashes in it is all base64url too.
+#[cfg(feature = "client")]
+fn is_object(text: &str) -> bool {
+    let sextet = |b: u8| match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'-' => 62,
+        _ => 63,
+    };
+    text.as_bytes()
+        .chunks(4)
+        .filter(|four| four.len() == 4)
+        .flat_map(|four| {
+            let bits = four
+                .iter()
+                .fold(0, |bits, b| bits << 6 | u32::from(sextet(*b)));
+            let [_, bytes @ ..] = bits.to_be_bytes();
+            bytes
+        })
+        .find(|byte| !b" \t\r\n".contains(byte))
+        == Some(b'{')
 }
 
 /// `text` with JSON's `\\u0041` and `\\/` as what they stand for, if it has

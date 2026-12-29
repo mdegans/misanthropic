@@ -1,4 +1,4 @@
-//! `bashd` — a persistent-session bash daemon for the misanthropic bash tool.
+//! `bashd` — a bash daemon for the misanthropic bash tool.
 //!
 //! It runs *inside* a sandbox container, owns the session, and serves the
 //! [`misanthropic::tool::bash`] HTTP/SSE protocol (see [`server`]) on a TCP port

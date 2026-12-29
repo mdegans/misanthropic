@@ -437,12 +437,14 @@ pub fn error(error: impl Into<client::Error>) -> Outcome {
 
 /// A scripted failure as the [`Client`](crate::Client) reports a non-OK
 /// `status` response: the [`AnthropicError`] variant the API sends for
-/// it, carrying `retry_after` (seconds) where that variant can (`429`,
-/// `529`); any other status becomes [`AnthropicError::Unknown`] with the
-/// status as its code.
+/// it, carrying `retry_after` (seconds); any other status becomes
+/// [`AnthropicError::Unknown`] with the status as its code.
 pub fn http_error(status: u16, retry_after: Option<u32>) -> Outcome {
     let message = format!("mock HTTP {status}");
-    let info = Box::<ErrorInfo>::default();
+    let mut info = Box::<ErrorInfo>::default();
+    if !matches!(status, 429 | 529) {
+        info.retry_after = retry_after;
+    }
     error(match status {
         400 => AnthropicError::InvalidRequest { message, info },
         401 => AnthropicError::Authentication { message, info },
@@ -725,10 +727,11 @@ mod tests {
         assert_eq!(overloaded.status().map(|s| s.get()), Some(529));
         assert_eq!(overloaded.retry_after(), None);
 
-        // No variant for 502: the status survives on `Unknown`, and
-        // `retry_after` has nowhere to go.
+        // No variant for 502: the status survives on `Unknown`.
         let gateway = anthropic(block_on(mock.send(&prompt("c"))).unwrap_err());
         assert_eq!(gateway.status().map(|s| s.get()), Some(502));
+        let second = std::time::Duration::from_secs(1);
+        assert_eq!(gateway.retry_after(), Some(second));
         assert!(matches!(gateway, AnthropicError::Unknown { .. }));
 
         let bad = anthropic(block_on(mock.send(&prompt("d"))).unwrap_err());

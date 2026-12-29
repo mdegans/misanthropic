@@ -204,7 +204,9 @@ impl DockerSandbox {
 
     /// A provisioning script run **with network** in a build phase, then
     /// committed into the image the session runs from. Use it to `apk add`/`pip
-    /// install` what the agent will need.
+    /// install` what the agent will need. It runs under `/bin/sh -c`, and
+    /// if it fails, so does [`start`](Self::start). Its exit code is its last
+    /// command's, so begin a script of several with `set -e`.
     pub fn setup(mut self, script: impl Into<String>) -> Self {
         self.setup = Some(script.into());
         self
@@ -329,7 +331,7 @@ impl DockerSandbox {
     /// Start-time invariants the fluent builders can't enforce (they return
     /// `Self`, not `Result`). Pure — called at the top of [`start`](Self::start).
     fn validate(&self) -> Result<(), BashError> {
-        // Both reach commands as data (see `provision_script`), but a hostile
+        // Both reach commands as data (see `PROVISION`), but a hostile
         // value could still aim them: `chown -R` of `/`, a flag for a name.
         if let Some(user) = self.user.as_deref()
             && !is_portable_username(user)
@@ -377,14 +379,13 @@ impl DockerSandbox {
         }
 
         let prov = format!("misan-bashd-prov-{}", unique());
-        // `user` and `workdir` reach the script as positional arguments, never
-        // spliced into its text, so no value can be parsed as shell. `setup`
-        // is the caller's own shell, by design.
+        // All three reach the script as positional arguments, never spliced
+        // into its text. `setup` is the caller's own shell, by design, and
+        // runs in one of its own.
         let user = match self.user.as_deref() {
             Some("root") | None => "",
             Some(user) => user,
         };
-        let script = provision_script(self.setup.as_deref());
         let run = capture(
             &self.runtime,
             [
@@ -394,17 +395,19 @@ impl DockerSandbox {
                 &self.base_image,
                 "/bin/sh",
                 "-c",
-                &script,
+                PROVISION,
                 "sh", // $0
                 user,
                 &self.workdir,
+                self.setup.as_deref().unwrap_or_default(),
             ],
         )
         .await?;
         if !run.status.success() {
             let _ = capture(&self.runtime, ["rm", "-f", &prov]).await;
             return Err(BashError::Backend(format!(
-                "provisioning failed: {}",
+                "provisioning failed ({}): {}",
+                run.status,
                 String::from_utf8_lossy(&run.stderr).trim()
             )));
         }
@@ -717,6 +720,8 @@ impl DockerSandbox {
     async fn remove_container(&mut self) {
         // Drop the HTTP client; bashd dies with the container removed below.
         let http = self.http.take();
+        // The next bashd numbers its jobs from 1 again.
+        self.cursors.clear();
         if let Some(container) = self.container.take() {
             // `-v` reaps the anonymous $HOME volume; a named (persistent) one is
             // spared (only anonymous/attached volumes are removed).
@@ -820,7 +825,8 @@ impl BashSandbox for DockerSandbox {
             .send()
             .await
             .map_err(|e| BashError::Backend(e.to_string()))?;
-        let outcome: Outcome = resp
+        let outcome: Outcome = accepted(resp)
+            .await?
             .json()
             .await
             .map_err(|e| BashError::Backend(e.to_string()))?;
@@ -883,37 +889,73 @@ impl Drop for DockerSandbox {
     }
 }
 
+/// The response, or what `bashd` answered instead of running the command (a
+/// body over its size limit, say).
+async fn accepted(
+    resp: reqwest::Response,
+) -> Result<reqwest::Response, BashError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp
+        .text()
+        .await
+        .unwrap_or_else(|e| format!("its body could not be read: {e}"));
+    Err(BashError::Protocol(format!(
+        "HTTP {status}: {}",
+        body.trim()
+    )))
+}
+
 /// Aggregate a `POST /run` SSE response into an [`ExecResult`]: `chunk` events
-/// append to stdout/stderr; the terminal `outcome` event sets the flags.
+/// append to stdout/stderr; the terminal `outcome` event sets the flags. A
+/// response without an outcome is an error, as the command may not have run.
 async fn aggregate(resp: reqwest::Response) -> Result<ExecResult, BashError> {
-    let mut events = crate::sse::events(resp.bytes_stream());
-    let mut result = ExecResult::default();
+    fn decode<T: serde::de::DeserializeOwned>(
+        data: &str,
+    ) -> Result<T, BashError> {
+        serde_json::from_str(data)
+            .map_err(|e| BashError::Protocol(format!("malformed event: {e}")))
+    }
+
+    let mut events = crate::sse::events(accepted(resp).await?.bytes_stream());
+    let (mut stdout, mut stderr) = (String::new(), String::new());
     while let Some(event) = events.next().await {
         let event = event.map_err(|e| BashError::Protocol(e.to_string()))?;
-        if event.event == event::CHUNK {
-            if let Ok(chunk) = serde_json::from_str::<Chunk>(&event.data) {
+        match event.event.as_str() {
+            event::CHUNK => {
+                let chunk: Chunk = decode(&event.data)?;
                 match chunk.stream {
-                    Stream::Stdout => result.stdout.push_str(&chunk.data),
-                    Stream::Stderr => result.stderr.push_str(&chunk.data),
+                    Stream::Stdout => stdout.push_str(&chunk.data),
+                    Stream::Stderr => stderr.push_str(&chunk.data),
                 }
             }
-        } else if event.event == event::OUTCOME {
-            if let Ok(outcome) = serde_json::from_str::<Outcome>(&event.data) {
+            event::OUTCOME => {
+                let outcome: Outcome = decode(&event.data)?;
                 if let Some(err) = outcome.error {
                     return Err(BashError::Protocol(err.message));
                 }
-                result.exit = outcome.exit;
-                result.running = outcome.running;
-                result.timed_out = outcome.timed_out;
-                result.truncated = outcome.truncated;
-                result.job = outcome.job;
-                result.advice = outcome.advice;
-                result.cursor = outcome.cursor;
+                return Ok(ExecResult {
+                    stdout,
+                    stderr,
+                    exit: outcome.exit,
+                    running: outcome.running,
+                    timed_out: outcome.timed_out,
+                    truncated: outcome.truncated,
+                    job: outcome.job,
+                    advice: outcome.advice,
+                    cursor: outcome.cursor,
+                });
             }
-            break;
+            // A newer daemon's: not ours to read.
+            _ => {}
         }
     }
-    Ok(result)
+    Err(BashError::Protocol(format!(
+        "the response ended without an outcome ({} bytes of output discarded)",
+        stdout.len() + stderr.len()
+    )))
 }
 
 /// A cloned, stateless handle to `bashd` for an out-of-band completion-watcher:
@@ -1045,17 +1087,21 @@ fn is_container_workdir(workdir: &str) -> bool {
         && parts.all(|p| p != "..")
 }
 
-/// The provisioning script: create the run user (`$1`, empty for none), run
-/// `setup`, and make the working directory (`$2`) exist and belong to them.
-/// The values are only ever read from the positional parameters, quoted.
-fn provision_script(setup: Option<&str>) -> String {
-    // Best-effort user creation across Alpine (adduser) and Debian (useradd).
-    const CREATE_USER: &str = r#"if [ -n "$1" ]; then (adduser -D -- "$1" 2>/dev/null || useradd -m -- "$1" 2>/dev/null || true); fi; "#;
-    const OWN_WORKDIR: &str = r#"mkdir -p -- "$2"; if [ -n "$1" ]; then chown -R -- "$1" "$2" 2>/dev/null || true; fi"#;
-
-    let setup = setup.map(|setup| format!("{setup}; ")).unwrap_or_default();
-    [CREATE_USER, &setup, OWN_WORKDIR].concat()
-}
+/// The provisioning script: create the run user (`$1`, empty for none), run the
+/// setup script (`$3`), and make the working directory (`$2`) exist and belong
+/// to them. All three are only ever read from the positional parameters, quoted;
+/// a failing setup ends the script with its exit code.
+const PROVISION: &str = r#"
+# Best-effort user creation across Alpine (adduser) and Debian (useradd).
+if [ -n "$1" ]; then
+    adduser -D -- "$1" 2>/dev/null || useradd -m -- "$1" 2>/dev/null || true
+fi
+/bin/sh -c "$3" || exit
+mkdir -p -- "$2" || exit
+if [ -n "$1" ]; then
+    chown -R -- "$1" "$2" 2>/dev/null || true
+fi
+"#;
 
 /// A `--mount` value binding host `source` read-only at `target`. Unlike
 /// `-v source:target`, a colon in the path (a Windows drive, say) can't split
@@ -1132,9 +1178,9 @@ mod tests {
         let workdir = dir.path().join("-a b; touch pwned");
         let status = std::process::Command::new("/bin/sh")
             .current_dir(dir.path())
-            .args(["-c", &provision_script(Some("true"))])
-            .args(["sh", "x; touch pwned"])
+            .args(["-c", PROVISION, "sh", "x; touch pwned"])
             .arg(&workdir)
+            .arg("true")
             .status()
             .unwrap();
 
@@ -1143,12 +1189,37 @@ mod tests {
         assert!(!pwned.exists(), "a value ran as shell");
     }
 
+    /// The bugs: a setup that failed was ignored, and one ending in a newline
+    /// (any file) or a comment broke the script.
+    #[cfg(unix)]
     #[test]
-    fn provision_script_splices_only_setup() {
-        let script = provision_script(Some("apk add git"));
-        assert!(script.contains("apk add git; "));
-        assert!(script.contains(r#"mkdir -p -- "$2""#));
-        assert!(!provision_script(None).contains("; ; "));
+    fn provision_script_ends_as_the_setup_does() {
+        for (setup, code) in [
+            ("", 0),
+            ("touch made", 0),
+            ("touch made\n", 0),
+            ("touch made # done", 0),
+            ("cat > made <<EOF\nhi\nEOF", 0),
+            ("touch made; exit 0", 0),
+            ("exit 3", 3),
+            ("no-such-command 2>/dev/null", 127),
+            ("set -e\nfalse\ntouch made", 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let workdir = dir.path().join("work");
+            let status = std::process::Command::new("/bin/sh")
+                .current_dir(dir.path())
+                .args(["-c", PROVISION, "sh", ""])
+                .arg(&workdir)
+                .arg(setup)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code), "{setup:?}");
+            assert_eq!(workdir.is_dir(), code == 0, "{setup:?}");
+            let makes = setup.contains("made");
+            let made = dir.path().join("made").exists();
+            assert_eq!(made, makes && code == 0, "{setup:?}");
+        }
     }
 
     #[test]
@@ -1263,6 +1334,89 @@ mod tests {
         }
         succeeds(["image", "inspect", DEFAULT_IMAGE]).await
             || succeeds(["pull", DEFAULT_IMAGE, "--quiet"]).await
+    }
+
+    /// A sandbox whose `bashd` is a mock server answering everything with
+    /// `response`, and whose container runtime does nothing.
+    #[cfg(unix)]
+    async fn connected(
+        response: wiremock::ResponseTemplate,
+    ) -> (wiremock::MockServer, DockerSandbox) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let mut sandbox = DockerSandbox::default().runtime("true");
+        sandbox.http = Some(Http {
+            // No roots to trust: it builds on a host with none, too.
+            client: reqwest::Client::builder()
+                .tls_certs_only([])
+                .build()
+                .unwrap(),
+            base: server.uri(),
+            exec: Command::new("true").spawn().unwrap(),
+        });
+        (server, sandbox)
+    }
+
+    /// The bug: the read cursors outlived the container, whose successor
+    /// numbers its jobs from 1 again, so their first output was skipped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn teardown_forgets_the_read_cursors() {
+        let polled = "event: outcome\ndata: {\"id\":0,\"running\":true,\
+                      \"timed_out\":false,\"truncated\":false,\
+                      \"job\":1,\"cursor\":4096}\n\n";
+        let response = wiremock::ResponseTemplate::new(200)
+            .set_body_raw(polled, "text/event-stream");
+        let (server, mut sandbox) = connected(response).await;
+        sandbox.poll(1).await.unwrap();
+        sandbox.poll(1).await.unwrap();
+        sandbox.teardown().await.unwrap();
+        assert!(sandbox.cursors.is_empty());
+
+        let requests = server.received_requests().await.unwrap();
+        let queries = requests.iter().map(|r| r.url.query());
+        assert!(queries.eq([Some("cursor=0"), Some("cursor=4096")]));
+    }
+
+    /// The bug: a response that wasn't a result (a body over the size limit,
+    /// a stream that just ended) was an empty success.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_response_without_an_outcome_is_an_error() {
+        use wiremock::ResponseTemplate;
+
+        let sse = |body: &str| {
+            ResponseTemplate::new(200)
+                .set_body_raw(body.to_string(), "text/event-stream")
+        };
+        let chunk = r#"{"id":0,"stream":"stdout","data":"partial"}"#;
+        for (response, says) in [
+            (
+                ResponseTemplate::new(413)
+                    .set_body_string("length limit exceeded"),
+                "413 Payload Too Large: length limit exceeded",
+            ),
+            (sse(""), "without an outcome"),
+            (
+                sse(&format!("event: chunk\ndata: {chunk}\n\n")),
+                "without an outcome (7 bytes of output discarded)",
+            ),
+            (sse("event: chunk\ndata: {}\n\n"), "missing field"),
+            (sse("event: outcome\ndata: {}\n\n"), "missing field"),
+        ] {
+            let (_server, mut sandbox) = connected(response).await;
+            let error = sandbox.exec(run("true")).await.unwrap_err();
+            assert!(error.to_string().contains(says), "{says}: {error}");
+        }
+
+        let (_server, mut sandbox) =
+            connected(ResponseTemplate::new(500).set_body_string("oh no"))
+                .await;
+        let error = sandbox.kill(1).await.unwrap_err();
+        assert!(error.to_string().contains("oh no"), "{error}");
     }
 
     fn run(cmd: &str) -> crate::tool::bash::Command {

@@ -159,7 +159,7 @@ the methods compose by chaining.
 | `.text()` | `Stream<Result<String, Error>>` | Only text deltas, as owned `String`s (built on `.deltas()`). |
 | `.with_message()` | `Stream<Result<Event, Error>>` | Assembles a complete `response::Message` and yields it as `Event::Message` at stream end (implies `with_tool_use`). |
 | `.with_message_ip(&mut Option<Message>)` | `Stream<Result<Event, Error>>` | Same, but assembles *in place* so you can break early and keep the partial message. |
-| `.with_tool_use()` | `Stream<Result<Event, Error>>` | Assembles complete `tool::Use` from JSON deltas and yields it as `Event::ToolUse` (skips raw `input_json_delta` events). Fires *before* the stop reason — display only; dispatch from `Event::Message` (below). |
+| `.with_tool_use()` | `Stream<Result<Event, Error>>` | Assembles complete `tool::Use` from JSON deltas and yields it as `Event::ToolUse` (skips raw `input_json_delta` events, and the call's `ContentBlockStop`). Fires *before* the stop reason — display only; dispatch from `Event::Message` (below). |
 | `.with_json()` | `Stream<Result<Event, Error>>` | Incrementally scans text / tool-input JSON and yields each completed element of the outermost array as `Event::JsonObject`, as its bytes arrive. Apply *upstream* of `with_tool_use` / `with_message`. |
 | `.deny_unknown()` | `Stream<Result<Event, Error>>` | Ends the stream with `Error::Unknown` at the first thing this crate would keep without understanding. Put it *before* `with_message`. |
 | `.json_items::<T>()` | `Stream<Result<T, Error>>` | Typed `with_json`: each element deserialized to `T`. Pair with `structured_output::<Items<T>>()`. |
@@ -182,7 +182,9 @@ let events = stream.with_tool_use();
 # }
 ```
 
-Errors pass through every combinator.
+Errors pass through every combinator. A stream that ends before `message_stop`
+ends with `Error::Unfinished`, so collecting `.text()` never passes half an
+answer for a whole one.
 
 ### Types newer than the crate
 
@@ -191,7 +193,8 @@ is an ordinary item, never an error: `Event::Other`, `Delta::Other`, or a
 `ContentBlockStart` with a `Block::Other`, each holding the JSON as it came.
 `with_message()` keeps what it can't place, and `message.has_unknown()` says
 so. But an unknown delta for a tool call is an `Err` item, and the call is not
-in the message: its input can't be known. An unknown block that was streamed
+in the message: its input can't be known. The same goes for a call with a frame
+that doesn't parse (`Error::Parse`) in the middle of its input. An unknown block that was streamed
 in pieces is its opening plus the raw deltas (`UnknownBlock::is_unassembled`):
 it can be saved, but a `Prompt` refuses it (`TurnOrderError::Unassembled`).
 `.text()` leaves out the text of an unknown block.
@@ -316,6 +319,7 @@ match error {
     Error::MessageAssembly { message, delta } => {} // e.g. a delta before MessageStart
     Error::Delta { error } => {}                    // a delta could not be applied
     Error::JsonAssembly { message, index } => {}    // with_json(): bad element or truncated block
+    Error::Unfinished => {}                         // it ended before message_stop: cut short
     Error::Unknown { error } => {}                  // deny_unknown(): what it was, by name
     _ => {}                                         // #[non_exhaustive]
 }
@@ -330,7 +334,8 @@ a call on `Event::ToolUse`**: it fires as the block closes, *before*
 `message_delta` carries the stop reason, and a `StopSequence` can cut a call
 off mid-input. A `MaxTokens` clip never closes the call's block: it is never
 shown, but `Event::Message` seats it closed, with its completed arguments —
-as the non-streaming response does.
+as the non-streaming response does. (With `eager_input_streaming`, a number at
+the very end of that input may itself be cut.)
 `response::Message::tool_uses()` yields every call in the turn — parallel
 calls included — and is empty unless the stop reason is `ToolUse`. See the
 misan-messages-api skill for the full macro walk-through; the runnable example
@@ -510,7 +515,7 @@ while passing all other events through — it also scans tool-input
 `input_json_delta`s, so a list-shaped tool argument streams the same way.
 Apply it upstream of `with_tool_use()` / `with_message()` (those consume the
 input JSON deltas). A block that ends mid-value (e.g. `max_tokens`) yields
-`Error::JsonAssembly`.
+`Error::JsonAssembly`, a call cut off there included.
 
 ## Server-Sent Events (SSE) backend
 

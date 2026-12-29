@@ -54,8 +54,9 @@ jobs:
   # Merging is releasing (release.yaml publishes when `v<version>` is not
   # tagged yet), so the gate checks both halves before anything merges:
   #
-  # 1. **That a merge will release.** A PR that changes what the crates ship
-  #    must carry a version not yet released, with its CHANGELOG section;
+  # 1. **That a merge will release.** A PR that changes what the crates or the
+  #    misan-bashd image (bashd/, Dockerfile) ship must carry a version not yet
+  #    released, with its CHANGELOG section;
   #    otherwise the merge ships nothing and whoever waits on it waits for a
   #    release that never comes (#168 merged at the already-published
   #    alpha.21). A PR that changes no shipped file (CI, docs, tests)
@@ -81,14 +82,15 @@ jobs:
           SHIPPED=$(git diff --name-only "$BASE"...HEAD -- \
             Cargo.toml \
             misanthropic/Cargo.toml misanthropic/src misanthropic/build.rs \
-            misanthropic-derive/Cargo.toml misanthropic-derive/src)
+            misanthropic-derive/Cargo.toml misanthropic-derive/src \
+            bashd Dockerfile)
           if [ -z "$SHIPPED" ]; then
             echo "No shipped file changes; nothing to release."
             exit 0
           fi
           echo "Shipped files changed:"; echo "$SHIPPED"
           if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-            echo "::error::This PR changes what the crates ship, but v$VERSION is already released, so merging would publish nothing. Bump the workspace version (and the misanthropic-derive pin) in this PR, as a chore(release) commit does."
+            echo "::error::This PR changes what a release ships, but v$VERSION is already released, so merging would publish nothing. Bump the workspace version (and the misanthropic-derive pin) in this PR, as a chore(release) commit does."
             exit 1
           fi
           if ! grep -qF "## [$VERSION]" CHANGELOG.md; then
@@ -253,13 +255,14 @@ jobs:
   # Keep `needs` and the checks below listing every other job in this file.
   ci-ok:
     if: ${{ !cancelled() }}
-    needs: [main-lint, release-ready, bashd-musl, build]
+    needs: [main-lint, audit, release-ready, bashd-musl, build]
     runs-on: ubuntu-latest
     steps:
       - name: Require this event's jobs to succeed
         if: >-
           (github.event_name == 'pull_request' && (
             needs.build.result != 'success' ||
+            needs.audit.result != 'success' ||
             needs.release-ready.result != 'success' ||
             needs.bashd-musl.result != 'success')) ||
           (github.event_name == 'push' &&

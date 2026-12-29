@@ -8,6 +8,7 @@ use super::{
     MAX_CACHE_CONTROLS_PER_REQUEST, Prompt,
     index::{BlockIndex, Index, IndexMut},
     message::{Block, CacheControl, CacheTtl},
+    tool_change::is_deferred,
 };
 
 /// Where a `cache_control` marker sits in a [`Prompt`]. The derived [`Ord`]
@@ -108,6 +109,15 @@ pub enum CacheError {
     )]
     OnToolAndBlock {
         /// The tool addition.
+        at: Breakpoint,
+    },
+    /// A marker on a [deferred] tool, in [`Prompt::tools`] or offered by a
+    /// message, which takes none. Mark one that isn't deferred.
+    ///
+    /// [deferred]: crate::tool::CustomMethodDef::defer_loading
+    #[error("{at}: a tool with defer_loading takes no cache_control")]
+    Deferred {
+        /// The marked tool, or the tool addition that offers it.
         at: Breakpoint,
     },
     /// More markers than Anthropic accepts — each marked block counts (a
@@ -220,7 +230,8 @@ impl Prompt {
     /// Check this request's `cache_control` markers against the rules
     /// Anthropic rejects a request for (see [`CacheError`]): one per tool
     /// result or document, on it or on one block of its content (which counts
-    /// as its own); at most 4, counting the automatic slot; no 1-hour
+    /// as its own); none on a deferred tool; at most 4, counting the
+    /// automatic slot; no 1-hour
     /// marker after a 5-minute one, in `tools` → `system` → `messages`
     /// order with the automatic slot last; and an automatic slot landing on
     /// a marked block matches its TTL.
@@ -231,7 +242,7 @@ impl Prompt {
     ///
     /// [`Block::cache_with`]: super::message::Block::cache_with
     pub fn check_cache(&self) -> Result<(), CacheError> {
-        if let Some(error) = self.nested().next() {
+        if let Some(error) = self.misplaced().next() {
             return Err(error);
         }
         let marks = self.marks();
@@ -302,15 +313,31 @@ impl Prompt {
         }
     }
 
-    /// Each tool result or document marked twice (see [`CacheError::Nested`]),
-    /// naming its first marked content block, as Anthropic's error does, and
-    /// each offered tool ([`CacheError::OnToolAndBlock`]).
-    fn nested(&self) -> impl Iterator<Item = CacheError> + '_ {
-        self.messages.iter().enumerate().flat_map(|(m, message)| {
+    /// Each deferred tool marked ([`CacheError::Deferred`]), each tool result
+    /// or document marked twice (see [`CacheError::Nested`]), naming its first
+    /// marked content block, as Anthropic's error does, and each offered tool
+    /// ([`CacheError::OnToolAndBlock`]).
+    fn misplaced(&self) -> impl Iterator<Item = CacheError> + '_ {
+        let tools = self.tools.iter().flatten().enumerate();
+        let deferred = tools
+            .filter(|(_, tool)| tool.is_cached() && is_deferred(tool))
+            .map(|(i, _)| CacheError::Deferred {
+                at: Breakpoint::Tool(i),
+            });
+        let messages = self.messages.iter().enumerate();
+        let blocks = messages.flat_map(|(m, message)| {
             let blocks = message.content.iter().enumerate();
             blocks.filter_map(move |(b, block)| {
                 let at = Breakpoint::Block(BlockIndex::Message((m, b)));
                 let own = block.cache_slot().is_some_and(Option::is_some);
+                if block.definition_cache_control().is_some()
+                    && matches!(
+                        block,
+                        Block::ToolAddition { tool, .. } if tool.is_deferred()
+                    )
+                {
+                    return Some(CacheError::Deferred { at });
+                }
                 if own && block.definition_cache_control().is_some() {
                     return Some(CacheError::OnToolAndBlock { at });
                 }
@@ -319,7 +346,8 @@ impl Prompt {
                 (own || inner.len() > 1)
                     .then_some(CacheError::Nested { at, block: first })
             })
-        })
+        });
+        deferred.chain(blocks)
     }
 
     /// How many `cache_control` markers this request carries, as Anthropic
@@ -477,7 +505,7 @@ impl Prompt {
         marks.retain(|mark| kept.contains(&mark.at));
         fresh.retain(|at| kept.contains(at));
         // Marking a tool result or evicting its marker clears its content's.
-        let nested = self.nested().find(|error| {
+        let nested = self.misplaced().find(|error| {
             let (CacheError::Nested { at, .. }
             | CacheError::OnToolAndBlock { at }) = error
             else {
@@ -1500,5 +1528,41 @@ mod tests {
         // A tool marker takes a slot too.
         let full = with_tool(short, hour());
         assert_eq!(full.check_window_prefix(&window), Ok(()));
+    }
+
+    /// A deferred tool with a marker is a 400 ([tool search]).
+    ///
+    /// [tool search]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>
+    #[test]
+    fn a_deferred_tool_takes_no_marker() {
+        use crate::{prompt::message::SystemMessage, tool::ServerMethodDef};
+
+        let mut tool = CustomMethodDef::simple("b", "b");
+        tool.defer_loading = Some(true);
+        let prompt = Prompt::default()
+            .add_tool(ServerMethodDef::tool_search_regex())
+            .add_tool(tool.clone());
+        for cached in [prompt.clone().cache(), prompt.cache_1h().unwrap()] {
+            let marked: Vec<_> = cached.tools.iter().flatten().collect();
+            assert!(marked[0].is_cached());
+            assert!(!marked[1].is_cached());
+            cached.check_cache().unwrap();
+        }
+
+        // With no other tool, there is nothing to mark.
+        let cached = Prompt::default().add_tool(tool.clone()).cache();
+        assert_eq!(cached.cache_markers(), 0);
+
+        // One marked by hand is found.
+        tool.cache_control = five();
+        let marked = Prompt::default().add_tool(tool.clone());
+        let deferred = |at| Err(CacheError::Deferred { at });
+        assert_eq!(marked.check_cache(), deferred(Breakpoint::Tool(0)));
+        assert!(marked.auto_cache().is_err());
+
+        let offered = SystemMessage::add_tool(tool);
+        let prompt = Prompt::user("Hi").add_message(offered).unwrap();
+        let at = Breakpoint::Block(BlockIndex::Message((1, 0)));
+        assert_eq!(prompt.check_cache(), deferred(at));
     }
 }

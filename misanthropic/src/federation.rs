@@ -59,7 +59,7 @@ use std::{
     collections::VecDeque,
     fs::{self, File},
     future::Future,
-    io::Read,
+    io::{ErrorKind, Read},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     pin::pin,
@@ -518,8 +518,8 @@ impl IdentityToken {
     /// [Kubernetes]: <https://platform.claude.com/docs/en/manage-claude/wif-providers/kubernetes>
     ///
     /// This takes the path, not the token. One with what looks like a token
-    /// anywhere in it is wiped and never shown, and every exchange fails with
-    /// an error that says so.
+    /// anywhere in it (a JWT, whose first part is a JSON object) is wiped and
+    /// never shown, and every exchange fails with an error that says so.
     pub fn file<P>(path: P) -> Self
     where
         P: Into<PathBuf>,
@@ -686,7 +686,8 @@ impl TokenFile {
     }
 }
 
-/// Read a token file, or just enough of it to tell that it is too large.
+/// Read a token file, or just enough of it to tell that it is too large, as
+/// is one with anything but whitespace beyond the limit.
 fn read_blocking(path: &Path) -> Result<Token, Error> {
     let unreadable = |source| Error::IdentityFile {
         path: path.into(),
@@ -699,15 +700,35 @@ fn read_blocking(path: &Path) -> Result<Token, Error> {
     // Before it is opened, as opening a pipe waits for a writer, and again
     // after, as it could have been replaced.
     regular(fs::metadata(path).map_err(unreadable)?)?;
-    let file = File::open(path).map_err(unreadable)?;
+    let mut file = File::open(path).map_err(unreadable)?;
     regular(file.metadata().map_err(unreadable)?)?;
 
     // One more than allowed. Never grown, which would leave a copy behind.
     let limit = MAX_IDENTITY_TOKEN_LEN + 1;
     let mut bytes = Zeroizing::new(Vec::with_capacity(limit + 1));
-    file.take(limit as u64)
+    // Whitespace doesn't count, before the token or after it. Read byte by
+    // byte, as there is seldom any, and a buffer would keep a copy.
+    let next = |file: &mut File| {
+        let mut byte = [0];
+        loop {
+            match file.read_exact(&mut byte) {
+                Ok(()) if byte[0].is_ascii_whitespace() => {}
+                Ok(()) => return Ok(Some(byte[0])),
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(unreadable(e)),
+            }
+        }
+    };
+    bytes.extend(next(&mut file)?);
+    file.by_ref()
+        .take((limit - bytes.len()) as u64)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
+    if bytes.len() == limit && next(&mut file)?.is_some() {
+        return Err(Error::IdentityTooLarge);
+    }
     let text = std::str::from_utf8(&bytes).map_err(|_| match bytes.len() {
         // Cut in the middle of a character.
         len if len == limit => Error::IdentityTooLarge,
@@ -1545,9 +1566,18 @@ mod tests {
         let mock = MockFederation::start().await;
         let longest = "j".repeat(MAX_IDENTITY_TOKEN_LEN);
         mock.exchange(granted(ACCESS, 600)).await;
+        mock.exchange(granted(ACCESS, 600)).await;
         for (contents, error) in [
             (format!("{longest}\r\n"), None),
             (format!("{longest}j"), Some("longer than 16 KiB")),
+            // Whitespace before it is no part of it, nor makes one that is
+            // too long shorter.
+            (format!("\n\n{longest}{}", " ".repeat(99)), None),
+            (format!("  {longest}jjj"), Some("longer than 16 KiB")),
+            (
+                format!("j{}j", " ".repeat(MAX_IDENTITY_TOKEN_LEN)),
+                Some("longer than 16 KiB"),
+            ),
             (
                 "é".repeat(MAX_IDENTITY_TOKEN_LEN),
                 Some("longer than 16 KiB"),
@@ -1570,7 +1600,11 @@ mod tests {
         let error = missing.exchange().await.unwrap_err();
         assert!(matches!(error, Error::IdentityFile { .. }));
         assert!(error.to_string().contains("/no/such/token"), "{error}");
-        assert_eq!(mock.exchanges().await.len(), 1);
+        // Both whole.
+        for exchange in mock.exchanges().await {
+            assert_eq!(exchange["assertion"], longest);
+        }
+        assert_eq!(mock.exchanges().await.len(), 2);
     }
 
     /// A pipe with no writer would block whoever opens it, and a runtime of
@@ -1756,6 +1790,8 @@ mod tests {
             "id.token.txt",
             "/run/a.b.jwt",
             "eyJ.jwt",
+            "/etc/tokens/claude-batch-worker.production-us-east-1.jwt",
+            "/run/my-long-service-name.my-long-namespace-name.token",
             "C:\\tokens\\a.b.jwt",
         ] {
             let path = Path::new(path);

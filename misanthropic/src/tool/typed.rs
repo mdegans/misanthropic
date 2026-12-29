@@ -296,10 +296,23 @@ pub async fn dispatch_methods<M: Methods + Send>(
     call: Use,
 ) -> tool::Result {
     let handlers = tool.methods();
-    // `call.name` is the fully-qualified (`box__tool__method`) name; the bare
-    // method name is its last `SEP`-delimited segment.
-    let target = call.name.rsplit(ToolBox::SEP).next().unwrap_or(&call.name);
-    match handlers.iter().find(|m| m.name() == target) {
+    // `call.name` is the fully-qualified (`box__tool__method`) name, or a part
+    // of it. A method's own name can have a `SEP` in it, or start with half of
+    // one, so the name isn't split: the longest that ends it, after a `SEP`,
+    // is meant. This tool's name before it settles it.
+    let named = |prefix: &str, method: &str| {
+        call.name.strip_suffix(method).is_some_and(|before| {
+            before.strip_suffix(prefix).is_some_and(|before| {
+                before.is_empty() || before.ends_with(ToolBox::SEP)
+            })
+        })
+    };
+    let own = format!("{}{}", M::NAME, ToolBox::SEP);
+    let target = handlers
+        .iter()
+        .filter(|m| named("", m.name()))
+        .max_by_key(|m| (named(&own, m.name()), m.name().len()));
+    match target {
         Some(method) => {
             // `dispatch` takes the call: what answers it is filled in after.
             let mut result = call.result(Content(Vec::new()));

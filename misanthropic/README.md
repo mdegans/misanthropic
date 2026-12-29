@@ -197,8 +197,13 @@ element as it's generated.
 - [x] Image support with or without the `image` crate
 - [x] Markdown and HTML formatting of messages, including images
 - [x] Dioxus support
-- [x] [Sanitization](https://crates.io/crates/langsan) of input and output to mitigate [injection attacks](https://arstechnica.com/security/2024/10/ai-chatbots-can-read-and-write-invisible-text-creating-an-ideal-covert-channel/)
-- [x] Wasm support (without the Client itself, just the data structures and stream types, extensions, tools, and so on)
+- [x] [Sanitization](https://crates.io/crates/langsan) of input and output to mitigate [injection attacks](https://arstechnica.com/security/2024/10/ai-chatbots-can-read-and-write-invisible-text-creating-an-ideal-covert-channel/):
+  the default `langsan` feature, which replaces everything from the first
+  disallowed character of a text to the last (`\r` is one) with
+  `[N BYTES SANITIZED]`
+- [x] Wasm support (without the Client itself, just the data structures and stream types, extensions, tools, and so on).
+  For `wasm32-unknown-unknown`, add [`uuid`](https://docs.rs/uuid) to your own
+  dependencies with a source of randomness: `features = ["js"]` in a browser
 - [x] Custom request and endpoint support
 - [x] A scripted, recording `MockTransport` for offline tests (`mock`
   feature)

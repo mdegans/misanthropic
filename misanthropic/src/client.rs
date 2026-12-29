@@ -27,7 +27,7 @@ use crate::{Credential, credential};
 #[cfg(all(feature = "batch", feature = "client"))]
 use crate::batch::{self, IdentifiedBatchResult, Prompts};
 
-#[cfg(all(feature = "client", feature = "log"))]
+#[cfg(feature = "client")]
 use crate::utils::redact;
 
 mod error_code;
@@ -155,7 +155,8 @@ pub struct Client {
 /// Claude client. Uses the Messages API.
 #[cfg(feature = "client")]
 impl Client {
-    /// Our user agent.
+    /// The `User-Agent` of every request, but for those of an
+    /// [`inner`](Self::inner) of your own.
     pub const USER_AGENT: &'static str =
         concat!(env!("CARGO_PKG_NAME"), "-", env!("CARGO_PKG_VERSION"));
     /// Default URL for the Messages API.
@@ -401,9 +402,12 @@ impl Client {
     ///
     /// Each endpoint's path is appended to the base's, so a gateway mounted
     /// under a path works: `https://gw.example/anthropic` serves messages at
-    /// `https://gw.example/anthropic/v1/messages`. Endpoint query strings are
-    /// kept. Useful for pointing at Ollama's Anthropic-compatible endpoint,
-    /// proxies, or test servers.
+    /// `https://gw.example/anthropic/v1/messages`. Useful for pointing at
+    /// Ollama's Anthropic-compatible endpoint, proxies, or test servers.
+    ///
+    /// A second base takes the place of the first, path and all. Endpoint
+    /// query strings are kept, and the base's is added to each (so that of a
+    /// first base stays, but for what the second has of the same name).
     ///
     /// Use `https` for anything but this machine. An access token, or any
     /// [renewable](credential::Source) credential, is never sent over plain
@@ -429,14 +433,22 @@ impl Client {
     ) -> reqwest::Result<Self> {
         let base = base.into_url()?;
 
-        let rebase = |endpoint: &Url| Arc::new(rebase(&base, endpoint));
+        let rebase = |endpoint: &mut Arc<Url>, default: &str| {
+            let default = Url::parse(default).expect("one of our constants");
+            let mut url = Url::clone(endpoint);
+            // Without the path of a base set before.
+            if url.path().ends_with(default.path()) {
+                url.set_path(default.path());
+            }
+            *endpoint = Arc::new(rebase(&base, &url));
+        };
 
-        self.messages_url = rebase(&self.messages_url);
-        self.batch_url = rebase(&self.batch_url);
-        self.models_url = rebase(&self.models_url);
-        self.count_tokens_url = rebase(&self.count_tokens_url);
-        self.files_url = rebase(&self.files_url);
-        self.skills_url = rebase(&self.skills_url);
+        rebase(&mut self.messages_url, Self::MESSAGES_URL);
+        rebase(&mut self.batch_url, Self::BATCH_URL);
+        rebase(&mut self.models_url, Self::MODELS_URL);
+        rebase(&mut self.count_tokens_url, Self::COUNT_TOKENS_URL);
+        rebase(&mut self.files_url, Self::FILES_URL);
+        rebase(&mut self.skills_url, Self::SKILLS_URL);
 
         Ok(self)
     }
@@ -815,7 +827,8 @@ impl Client {
     /// serialized but it should conform to the Messages API. The return will be
     /// either a [`Response`] of a single [`response::Message`] or a [`Stream`]
     /// of events depending on whether `stream` is set to `true` in the
-    /// `prompt`.
+    /// `prompt`, and the server heeds it: an answer that says it is JSON or
+    /// HTML is not read as a stream.
     ///
     /// See also [`Self::message`] and [`Self::stream`] for convenience methods
     /// as well as [`Self::request_custom`] for a custom URL.
@@ -857,8 +870,10 @@ impl Client {
         // Now: reading the body consumes the response, headers and all.
         let sent = sent(&response);
         let meta = response_meta(response.headers(), &sent);
+        let retry_after = parse_retry_after(response.headers());
+        let should_retry = parse_should_retry(response.headers());
 
-        if streaming {
+        if streaming && !is_no_stream(response.headers()) {
             #[cfg(feature = "log")]
             {
                 log::debug!("RECV:Stream");
@@ -910,6 +925,14 @@ impl Client {
                             );
                         }
 
+                        // Some servers send one with a 200.
+                        if let Ok(mut error) = body_error(&body) {
+                            error.info_mut().set_meta(meta);
+                            error.info_mut().should_retry = should_retry;
+                            error.set_retry_after(retry_after);
+                            error.leave_out(&sent);
+                            return Err(error.into());
+                        }
                         return Err(parse_error(e, &body, &sent));
                     }
                 },
@@ -925,8 +948,7 @@ impl Client {
     where
         P: Serialize,
     {
-        let mut json = serde_json::to_value(prompt)?;
-        json["stream"] = serde_json::Value::Bool(false);
+        let json = with_stream(prompt, false)?;
 
         if let crate::Response::Message { message } = self.request(json).await?
         {
@@ -951,15 +973,16 @@ impl Client {
     }
 
     /// Make a [`request`] to the Messages API forcing `stream=true`. This
-    /// function will always return a [`crate::Stream`].
+    /// function will always return a [`crate::Stream`]. A server that answers
+    /// with a whole message all the same is an [`Error::UnexpectedResponse`];
+    /// [`request`] takes either.
     ///
     /// [`request`]: Self::request
     pub async fn stream<P>(&self, prompt: P) -> Result<crate::Stream>
     where
         P: Serialize,
     {
-        let mut json = serde_json::to_value(prompt)?;
-        json["stream"] = serde_json::Value::Bool(true);
+        let json = with_stream(prompt, true)?;
 
         if let crate::Response::Stream { stream } = self.request(json).await? {
             Ok(stream)
@@ -983,7 +1006,8 @@ impl Client {
     /// can be used to track the progress of the batch.
     ///
     /// The prompt type `P` can be any [`Serialize`] type — typically
-    /// [`Prompt`] or [`CachedPrompt`](crate::CachedPrompt).
+    /// [`Prompt`] or [`CachedPrompt`](crate::CachedPrompt). Its
+    /// [`stream`](Prompt::stream) is not sent: nothing streams in a batch.
     ///
     /// [`Prompts`]: crate::batch::Prompts
     #[cfg(feature = "batch")]
@@ -994,11 +1018,7 @@ impl Client {
     where
         P: Serialize,
     {
-        let prompts: Prompts<P> = prompts.into_iter().collect();
-        let response = self.post(self.batch_endpoint([])?, &prompts).await?;
-        let meta = parse_body(response, "batch::Metadata").await?;
-
-        Ok(batch::Pending { prompts, meta })
+        self.submit(prompts.into_iter().collect()).await
     }
 
     /// Same as [`Self::batch`] but with your own [`batch::Id`]s, or anything
@@ -1033,8 +1053,24 @@ impl Client {
         Id: TryInto<batch::Id>,
         batch::IdError: From<Id::Error>,
     {
-        let prompts = Prompts::tagged(prompts)?;
-        let response = self.post(self.batch_endpoint([])?, &prompts).await?;
+        self.submit(Prompts::tagged(prompts)?).await
+    }
+
+    /// Send a batch, without the `stream` of any prompt: the API refuses each
+    /// that has one, and only says so once the batch has ended.
+    #[cfg(feature = "batch")]
+    async fn submit<P>(&self, prompts: Prompts<P>) -> Result<batch::Pending<P>>
+    where
+        P: Serialize,
+    {
+        let mut body = serde_json::to_value(&prompts)?;
+        body["requests"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(|request| request["params"].as_object_mut())
+            .for_each(|params| drop(params.remove("stream")));
+        let response = self.post(self.batch_endpoint([])?, body).await?;
         let meta = parse_body(response, "batch::Metadata").await?;
 
         Ok(batch::Pending { prompts, meta })
@@ -1052,9 +1088,12 @@ impl Client {
     /// The results come from [`Self::batch_url`], whatever URL the API gives
     /// for them ([`Pending::results_url`](batch::Pending::results_url)).
     ///
-    /// An error hands the batch back ([`batch::Error`]). All but one are
-    /// worth another poll: [`Error::NoBatchResults`] is final, for a batch
-    /// that ended and whose results are gone.
+    /// An error hands the batch back ([`batch::Error`]). Poll again if its
+    /// `client_error` [is retryable](Error::is_retryable). Any other comes
+    /// back at every poll: [`Error::NoBatchResults`], for a batch that ended
+    /// and whose results are gone, but also a `404` for one that was deleted,
+    /// or a `401` for a key that was revoked. Keep the batch and stop, as a
+    /// key can be replaced.
     ///
     /// [`Batch`]: batch::Batch
     // The `Ok` variant (`Batch<P>`) carries the same `Pending<P>` the `Err`
@@ -1412,17 +1451,21 @@ impl From<Key> for Client {
 #[cfg(any(feature = "client", test))]
 const NON_JSON_BODY_SNIPPET_LEN: usize = 2048;
 
-/// `endpoint`'s path and query, under `base`.
+/// `endpoint`'s path and query, under `base` and after its.
 #[cfg(feature = "client")]
 pub(crate) fn rebase(base: &Url, endpoint: &Url) -> Url {
     let mut new = base.clone();
-    new.path_segments_mut()
-        // `into_url` rejects URLs without a host, and only those (`mailto:`,
-        // `data:`, …) can't be a base.
-        .expect("a URL with a host can be a base")
-        .pop_if_empty()
-        .extend(endpoint.path_segments().into_iter().flatten());
-    new.set_query(endpoint.query());
+    // Both are escaped, which `path_segments_mut` would do again.
+    let path = base.path();
+    let path = path.strip_suffix('/').unwrap_or(path);
+    new.set_path(&(path.to_owned() + endpoint.path()));
+    if let Some(query) = endpoint.query() {
+        new.set_query(Some(query));
+        let ours: Vec<_> = base.query_pairs().into_owned().collect();
+        let names: Vec<_> = ours.iter().map(|(name, _)| &**name).collect();
+        let pairs = ours.iter().map(|(n, value)| (&**n, value.into()));
+        crate::page::set_query(&mut new, &names, pairs);
+    }
     new
 }
 
@@ -1467,6 +1510,7 @@ pub(crate) fn http() -> reqwest::ClientBuilder {
 
     let json = HeaderValue::from_static("application/json");
     builder()
+        .user_agent(Client::USER_AGENT)
         .default_headers(HeaderMap::from_iter([(CONTENT_TYPE, json)]))
         .redirect(same_origin())
 }
@@ -1563,21 +1607,52 @@ pub(crate) async fn accepted(
     if status == reqwest::StatusCode::OK {
         return Ok(response);
     }
-    // Read the headers before `text()` consumes the response.
+    // Now: reading the body consumes the response, headers and all.
     let headers = response.headers().clone();
     let token_replaced = response.extensions().get::<NotRepeated>().is_some();
     let sent = sent(&response);
-    let mut body = response.text().await.map_err(unnamed)?;
+    let (mut body, cut) = text_that_came(response).await;
     // An error of the API's is left to be looked at field by field.
     if sent.is_in(&body) && body_error(&body).is_err() {
         body = Sent::QUOTED.into();
     }
     let mut error = error_response(status, &headers, &body);
-    if let Error::Anthropic(error) = &mut error {
-        error.leave_out(&sent);
-        error.info_mut().token_replaced = token_replaced;
+    match &mut error {
+        Error::Anthropic(error) => {
+            error.leave_out(&sent);
+            error.info_mut().token_replaced = token_replaced;
+        }
+        Error::NonJsonResponse { body, .. } => {
+            if let Some(cut) = cut {
+                body.push_str(&format!("... [cut off: {cut}]"));
+            }
+        }
+        _ => {}
     }
     Err(error)
+}
+
+/// The body of a failed `response`, as much of it as came, and what cut it
+/// off, if anything did: the status says more than that, and is not to be lost
+/// for it.
+#[cfg(feature = "client")]
+async fn text_that_came(
+    mut response: reqwest::Response,
+) -> (String, Option<reqwest::Error>) {
+    let mut bytes = Vec::new();
+    let cut = loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(None) => break None,
+            // See `unnamed`.
+            Err(error) => break Some(error.without_url()),
+        }
+    };
+    #[cfg(feature = "log")]
+    if let Some(cut) = &cut {
+        log::warn!("The body of a failed response was cut off: {cut}");
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), cut)
 }
 
 /// `base` with `segments` added to its path, each one escaped, and no trailing
@@ -1620,6 +1695,47 @@ pub(crate) fn file_name(
         });
     }
     Ok(name)
+}
+
+/// `prompt` as JSON, with its `stream` set to this.
+#[cfg(feature = "client")]
+fn with_stream<P>(prompt: P, stream: bool) -> Result<serde_json::Value>
+where
+    P: Serialize,
+{
+    use serde_json::Value;
+
+    let mut json = serde_json::to_value(prompt)?;
+    let kind = match &mut json {
+        Value::Object(fields) => {
+            fields.insert("stream".into(), stream.into());
+            return Ok(json);
+        }
+        Value::Array(_) => "an array",
+        Value::String(_) => "a string",
+        Value::Number(_) => "a number",
+        Value::Bool(_) => "a boolean",
+        Value::Null => "null",
+    };
+    Err(Error::InvalidInput {
+        what: "prompt, which has to serialize to a JSON object",
+        value: kind.into(),
+    })
+}
+
+/// Whether a response says that it is JSON or a web page, which has no events
+/// to find. Any other type, or none, is taken for a stream if one was asked
+/// for: not every server names it right.
+#[cfg(feature = "client")]
+fn is_no_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|kind| kind.to_str().ok()?.split(';').next())
+        .is_some_and(|kind| {
+            ["application/json", "text/html"]
+                .iter()
+                .any(|no| kind.trim().eq_ignore_ascii_case(no))
+        })
 }
 
 /// The credential that `response` is the answer to.
@@ -1779,11 +1895,8 @@ fn api_error(
 ) -> serde_json::Result<AnthropicError> {
     let mut error = body_error(body)?;
     let info = error.info_mut();
-    let request_id = info.meta.request_id.take();
-    info.meta = headers.into();
+    info.set_meta(headers.into());
     info.should_retry = parse_should_retry(headers);
-    // The body's own id wins.
-    info.meta.request_id = request_id.or(info.meta.request_id.take());
     error.set_retry_after(parse_retry_after(headers));
     error.set_status(status.as_u16());
     Ok(error)
@@ -1800,17 +1913,20 @@ fn error_response(
     match api_error(status, headers, body) {
         Ok(error) => error.into(),
         Err(_parse_err) => {
+            // A proxy can quote the request, secrets and all.
+            let body = redact(body);
+            let body = truncate_body(&body).into_owned();
             #[cfg(feature = "log")]
             {
                 log::error!(
-                    "ERROR:non-JSON error body (status {}): {}",
+                    "ERROR:non-JSON error body (status {}): {body}",
                     status.as_u16(),
-                    truncate_body(&redact(body)),
                 );
             }
             Error::NonJsonResponse {
                 status: status.as_u16(),
-                body: truncate_body(body).into_owned(),
+                body,
+                retry_after: parse_retry_after(headers),
             }
         }
     }
@@ -1858,12 +1974,10 @@ pub(crate) fn parse_should_retry(
 
 /// Parse the `retry-after` response header as a whole number of seconds.
 ///
-/// Anthropic sends seconds on `429`/`529` responses. The HTTP-date form
-/// of `retry-after` is legal per the spec but Anthropic does not use it,
-/// so we treat anything that isn't a plain integer as `None` rather than
-/// pulling in a date parser. Folded into the parsed [`AnthropicError`]
-/// via [`AnthropicError::set_retry_after`] and surfaced through
-/// [`AnthropicError::retry_after`].
+/// Anthropic sends seconds. The HTTP-date form of `retry-after` is legal per
+/// the spec but Anthropic does not use it, so we treat anything that isn't a
+/// plain integer as `None` rather than pulling in a date parser. Surfaced
+/// through [`Error::retry_after`].
 #[cfg(feature = "client")]
 pub(crate) fn parse_retry_after(
     headers: &reqwest::header::HeaderMap,
@@ -1918,10 +2032,18 @@ pub enum Error {
     /// (Cloudflare, gateway timeout) returning HTML or plaintext instead
     /// of the documented JSON error shape. The body is truncated to
     /// `NON_JSON_BODY_SNIPPET_LEN` bytes so the error fits in a log
-    /// line.
+    /// line, and says so at its end, as it does if the connection was lost
+    /// before all of it came. The value of a JSON key that names a token is
+    /// left out.
     #[error("non-JSON error response (status {status}): {body}")]
     #[allow(missing_docs)]
-    NonJsonResponse { status: u16, body: String },
+    NonJsonResponse {
+        status: u16,
+        body: String,
+        /// Seconds to wait before retrying, from the `retry-after` header.
+        /// See [`Self::retry_after`].
+        retry_after: Option<u32>,
+    },
     /// Unexpected response from the API. These should never happen unless the
     /// server is misbehaving (for example, returning a stream when a message is
     /// expected).
@@ -1941,7 +2063,8 @@ pub enum Error {
     /// An id or a file name that can't be sent as one: an empty id, or `.` or
     /// `..`, would name another endpoint, and a line break would end the
     /// header a file name is in. Or a [thread]'s continuation to count, which
-    /// is not the whole conversation. Nothing was sent.
+    /// is not the whole conversation, or a prompt that isn't a JSON object.
+    /// Nothing was sent.
     ///
     /// [thread]: crate::prompt::Thread::Continue
     #[error("{value:?} is not a valid {what}")]
@@ -2046,7 +2169,7 @@ impl Error {
     ///         Err(error) if error.is_retryable() && tries < 3 => tries += 1,
     ///         reply => break reply?,
     ///     }
-    ///     // Wait here: `AnthropicError::retry_after`, or longer each time.
+    ///     // Wait here: `Error::retry_after`, or longer each time.
     /// };
     /// # Ok(())
     /// # }
@@ -2076,11 +2199,32 @@ impl Error {
         }
     }
 
+    /// How long the server asks to wait before the request is sent again, in
+    /// the `retry-after` header of any failed response, the API's or not. For
+    /// whether to send it at all, see [`Self::is_retryable`].
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Anthropic(error) => error.retry_after(),
+            Self::NonJsonResponse { retry_after, .. } => {
+                retry_after.map(seconds)
+            }
+            #[cfg(feature = "client")]
+            Self::Credential(error) | Self::TokenRefused { error, .. } => {
+                error.retry_after()
+            }
+            _ => None,
+        }
+    }
+
     /// Whether a message thread was lost and the full conversation should be
     /// replayed. See [`AnthropicError::thread_lost`].
     pub fn thread_lost(&self) -> bool {
         matches!(self, Self::Anthropic(error) if error.thread_lost())
     }
+}
+
+fn seconds(seconds: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(seconds.into())
 }
 
 /// The serialized shape of an [`Error`], tagged by `type`. The wrapped
@@ -2102,6 +2246,8 @@ enum ErrorRepr<'a> {
     NonJsonResponse {
         status: u16,
         body: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_after: Option<u32>,
     },
     UnexpectedResponse {
         message: &'static str,
@@ -2159,7 +2305,7 @@ impl Serialize for Error {
     {
         match self {
             Self::HTTP(e) => ErrorRepr::Http {
-                message: e.to_string(),
+                message: describe(e),
             },
             Self::Parse(e) => ErrorRepr::Parse {
                 message: e.to_string(),
@@ -2168,12 +2314,15 @@ impl Serialize for Error {
                 message: error.to_string(),
                 error,
             },
-            Self::NonJsonResponse { status, body } => {
-                ErrorRepr::NonJsonResponse {
-                    status: *status,
-                    body,
-                }
-            }
+            Self::NonJsonResponse {
+                status,
+                body,
+                retry_after,
+            } => ErrorRepr::NonJsonResponse {
+                status: *status,
+                body,
+                retry_after: *retry_after,
+            },
             Self::UnexpectedResponse { message } => {
                 ErrorRepr::UnexpectedResponse { message }
             }
@@ -2238,43 +2387,47 @@ impl Serialize for Error {
 #[cfg_attr(test, derive(strum::VariantNames))]
 #[non_exhaustive]
 pub enum AnthropicError {
-    #[error("invalid request (400): {message}")]
+    #[error("invalid request{}: {message}", self.shown_status())]
     InvalidRequest {
         message: String,
         info: Box<ErrorInfo>,
     },
-    #[error("authentication (401): {message}{}", .info.note())]
+    #[error(
+        "authentication{}: {message}{}",
+        self.shown_status(),
+        .info.note()
+    )]
     Authentication {
         message: String,
         info: Box<ErrorInfo>,
     },
-    #[error("billing: {message}")]
+    #[error("billing{}: {message}", self.shown_status())]
     Billing {
         message: String,
         info: Box<ErrorInfo>,
     },
-    #[error("permission (403): {message}")]
+    #[error("permission{}: {message}", self.shown_status())]
     Permission {
         message: String,
         info: Box<ErrorInfo>,
     },
-    #[error("not found (404): {message}")]
+    #[error("not found{}: {message}", self.shown_status())]
     NotFound {
         message: String,
         info: Box<ErrorInfo>,
     },
     /// The request conflicts with the current state of a resource.
-    #[error("conflict (409): {message}")]
+    #[error("conflict{}: {message}", self.shown_status())]
     Conflict {
         message: String,
         info: Box<ErrorInfo>,
     },
-    #[error("request too large (413): {message}")]
+    #[error("request too large{}: {message}", self.shown_status())]
     RequestTooLarge {
         message: String,
         info: Box<ErrorInfo>,
     },
-    #[error("rate limit (429): {message}")]
+    #[error("rate limit{}: {message}", self.shown_status())]
     RateLimit {
         message: String,
         /// Seconds to wait before retrying, taken from the `retry-after`
@@ -2285,12 +2438,12 @@ pub enum AnthropicError {
         retry_after: Option<u32>,
         info: Box<ErrorInfo>,
     },
-    #[error("api error (500): {message}")]
+    #[error("api error{}: {message}", self.shown_status())]
     API {
         message: String,
         info: Box<ErrorInfo>,
     },
-    #[error("overloaded (529): {message}")]
+    #[error("overloaded{}: {message}", self.shown_status())]
     Overloaded {
         message: String,
         /// Seconds to wait before retrying, taken from the `retry-after`
@@ -2301,7 +2454,7 @@ pub enum AnthropicError {
         retry_after: Option<u32>,
         info: Box<ErrorInfo>,
     },
-    #[error("timeout: {message}")]
+    #[error("timeout{}: {message}", self.shown_status())]
     Timeout {
         message: String,
         info: Box<ErrorInfo>,
@@ -2312,7 +2465,7 @@ pub enum AnthropicError {
     /// for cancelled/expired items).
     #[error(
         "unknown error{}: {}{message}",
-        code.map(|c| format!(" ({c})")).unwrap_or_default(),
+        self.shown_status(),
         info.kind.as_ref().map(|k| format!("{k}: ")).unwrap_or_default(),
     )]
     Unknown {
@@ -2348,6 +2501,10 @@ pub struct ErrorInfo {
     ///
     /// [retry]: <https://platform.claude.com/docs/en/api/errors>
     pub should_retry: Option<bool>,
+    /// Seconds to wait before retrying, from the `retry-after` header, for an
+    /// error of a kind that has no field of its own for it.
+    /// [`AnthropicError::retry_after`] is the one to read, whichever it is.
+    pub retry_after: Option<u32>,
     /// The API refused a token of a renewable credential, and the next request
     /// gets a new one, but this one creates something, or calls MCP servers,
     /// and was not repeated.
@@ -2368,6 +2525,15 @@ pub struct ErrorInfo {
 }
 
 impl ErrorInfo {
+    /// Set the [`meta`](Self::meta) to the response's. The body's own request
+    /// id wins.
+    #[cfg(feature = "client")]
+    fn set_meta(&mut self, meta: response::Meta) {
+        let request_id = self.meta.request_id.take();
+        self.meta = meta;
+        self.meta.request_id = request_id.or(self.meta.request_id.take());
+    }
+
     /// What [`Self::token_replaced`] means, for the end of a message.
     fn note(&self) -> &'static str {
         if self.token_replaced {
@@ -2385,6 +2551,7 @@ impl PartialEq for ErrorInfo {
         let Self {
             meta,
             should_retry,
+            retry_after,
             token_replaced: _,
             details,
             status,
@@ -2392,6 +2559,7 @@ impl PartialEq for ErrorInfo {
         } = self;
         meta.request_id == other.meta.request_id
             && *should_retry == other.should_retry
+            && *retry_after == other.retry_after
             && *details == other.details
             && *status == other.status
             && *kind == other.kind
@@ -2587,6 +2755,13 @@ impl AnthropicError {
         self.info().status.or_else(|| self.usual_status())
     }
 
+    /// The [`status`](Self::status) for after the kind in a message, if there
+    /// is one.
+    fn shown_status(&self) -> String {
+        self.status()
+            .map_or_else(String::new, |status| format!(" ({status})"))
+    }
+
     /// The status the docs give this kind of error.
     fn usual_status(&self) -> Option<NonZeroU16> {
         let status = match self {
@@ -2607,22 +2782,22 @@ impl AnthropicError {
     }
 
     /// Suggested wait before retrying, parsed from the `retry-after`
-    /// response header. Only [`RateLimit`] (429) and [`Overloaded`]
-    /// (529) carry one; every other variant — and any error whose
-    /// header was absent or unparseable — returns `None`.
+    /// response header, which an error of any kind can have. `None` if the
+    /// header was absent or not a plain integer.
     ///
     /// Only how long to wait: whether to retry at all is
     /// [`is_retryable`](Self::is_retryable)'s to say.
-    ///
-    /// [`RateLimit`]: Self::RateLimit
-    /// [`Overloaded`]: Self::Overloaded
     pub fn retry_after(&self) -> Option<std::time::Duration> {
+        self.retry_after_secs().map(seconds)
+    }
+
+    fn retry_after_secs(&self) -> Option<u32> {
         match self {
             Self::RateLimit { retry_after, .. }
-            | Self::Overloaded { retry_after, .. } => retry_after
-                .map(|secs| std::time::Duration::from_secs(secs.into())),
+            | Self::Overloaded { retry_after, .. } => *retry_after,
             _ => None,
         }
+        .or(self.info().retry_after)
     }
 
     /// Whether sending the same request again may work: what the API [says]
@@ -2665,19 +2840,15 @@ impl AnthropicError {
         )
     }
 
-    /// Set the `retry-after` hint (in seconds) on the variants that
-    /// carry one ([`RateLimit`], [`Overloaded`]); a no-op for all
-    /// others. Used by the client to fold the response header into the
-    /// parsed error body.
-    ///
-    /// [`RateLimit`]: Self::RateLimit
-    /// [`Overloaded`]: Self::Overloaded
+    /// Set the `retry-after` hint (in seconds), where the variant keeps it:
+    /// see [`ErrorInfo::retry_after`]. Used by the client to fold the response
+    /// header into the parsed error body.
     #[cfg(feature = "client")]
     pub(crate) fn set_retry_after(&mut self, seconds: Option<u32>) {
-        if let Self::RateLimit { retry_after, .. }
-        | Self::Overloaded { retry_after, .. } = self
-        {
-            *retry_after = seconds;
+        match self {
+            Self::RateLimit { retry_after, .. }
+            | Self::Overloaded { retry_after, .. } => *retry_after = seconds,
+            _ => self.info_mut().retry_after = seconds,
         }
     }
 
@@ -2715,7 +2886,7 @@ impl AnthropicError {
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "json-schema", schemars(rename = "AnthropicError"))]
-struct AnthropicErrorWire {
+pub(crate) struct AnthropicErrorWire {
     /// The error kind, e.g. `invalid_request_error`, `rate_limit_error`,
     /// `overloaded_error`. Unrecognized kinds are accepted.
     #[serde(rename = "type")]
@@ -2723,8 +2894,7 @@ struct AnthropicErrorWire {
     /// A human-readable description of the error.
     #[serde(default, deserialize_with = "lenient")]
     message: String,
-    /// Seconds to wait before retrying (`rate_limit_error` and
-    /// `overloaded_error` only), from the `retry-after` header.
+    /// Seconds to wait before retrying, from the `retry-after` header.
     #[serde(
         default,
         deserialize_with = "lenient",
@@ -2752,7 +2922,7 @@ struct AnthropicErrorWire {
         deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
-    request_id: Option<Cow<'static, str>>,
+    pub(crate) request_id: Option<Cow<'static, str>>,
     /// Whether the API says to retry, from the `x-should-retry` header.
     #[serde(
         default,
@@ -2793,6 +2963,11 @@ impl From<AnthropicErrorWire> for AnthropicError {
                 ..Default::default()
             },
             should_retry,
+            // Unless the variant has a field for it.
+            retry_after: match kind.as_ref() {
+                "rate_limit_error" | "overloaded_error" => None,
+                _ => retry_after,
+            },
             token_replaced: false,
             details,
             status: None,
@@ -2843,6 +3018,25 @@ impl<'de> Deserialize<'de> for AnthropicError {
     }
 }
 
+impl From<&AnthropicError> for AnthropicErrorWire {
+    fn from(error: &AnthropicError) -> Self {
+        let code = match error {
+            AnthropicError::Unknown { code, .. } => *code,
+            _ => error.info().status,
+        };
+        let info = error.info();
+        Self {
+            kind: error.kind().to_string().into(),
+            message: error.message().to_string(),
+            retry_after: error.retry_after_secs(),
+            code,
+            details: info.details.clone(),
+            request_id: info.meta.request_id.clone(),
+            should_retry: info.should_retry,
+        }
+    }
+}
+
 impl Serialize for AnthropicError {
     fn serialize<S>(
         &self,
@@ -2851,26 +3045,7 @@ impl Serialize for AnthropicError {
     where
         S: serde::Serializer,
     {
-        let retry_after = match self {
-            Self::RateLimit { retry_after, .. }
-            | Self::Overloaded { retry_after, .. } => *retry_after,
-            _ => None,
-        };
-        let code = match self {
-            Self::Unknown { code, .. } => *code,
-            _ => self.info().status,
-        };
-        let info = self.info();
-        AnthropicErrorWire {
-            kind: self.kind().to_string().into(),
-            message: self.message().to_string(),
-            retry_after,
-            code,
-            details: info.details.clone(),
-            request_id: info.meta.request_id.clone(),
-            should_retry: info.should_retry,
-        }
-        .serialize(serializer)
+        AnthropicErrorWire::from(self).serialize(serializer)
     }
 }
 
@@ -2987,6 +3162,7 @@ mod tests {
         let err = Error::NonJsonResponse {
             status: 502,
             body: "<html>502 Bad Gateway</html>".to_string(),
+            retry_after: None,
         };
         let json = serde_json::to_value(&err).unwrap();
         assert_eq!(json["type"], "non_json_response");
@@ -3096,6 +3272,7 @@ mod tests {
         let err = Error::NonJsonResponse {
             status: 502,
             body: "<html>oops</html>".to_string(),
+            retry_after: None,
         };
         let msg = err.to_string();
         assert!(msg.contains("502"), "missing status: {msg}");
@@ -3281,7 +3458,7 @@ mod tests {
     fn test_retry_after_accessor() {
         use std::time::Duration;
 
-        // Only RateLimit / Overloaded expose a hint, as a Duration.
+        // A hint, as a Duration.
         let e = AnthropicError::RateLimit {
             message: "slow down".to_string(),
             retry_after: Some(30),
@@ -3296,7 +3473,7 @@ mod tests {
         };
         assert_eq!(o.retry_after(), None);
 
-        // Variants without the field always return None.
+        // The others have none unless it is in their info.
         let other = AnthropicError::API {
             message: "boom".to_string(),
             info: Default::default(),
@@ -3498,7 +3675,11 @@ mod tests {
             &headers([]),
             "<html>bad gateway</html>",
         ) {
-            Error::NonJsonResponse { status, body } => {
+            Error::NonJsonResponse {
+                status,
+                body,
+                retry_after: None,
+            } => {
                 assert_eq!(status, 502);
                 assert_eq!(body, "<html>bad gateway</html>");
             }
@@ -3701,13 +3882,14 @@ mod tests {
         o.set_retry_after(Some(5));
         assert_eq!(o.retry_after(), Some(Duration::from_secs(5)));
 
-        // No-op on variants without the field.
+        // A variant without the field has it in its info.
         let mut other = AnthropicError::API {
             message: "boom".to_string(),
             info: Default::default(),
         };
         other.set_retry_after(Some(99));
-        assert_eq!(other.retry_after(), None);
+        assert_eq!(other.retry_after(), Some(Duration::from_secs(99)));
+        assert_eq!(other.info().retry_after, Some(99));
     }
 
     #[test]
@@ -4746,6 +4928,67 @@ mod tests {
                 "https://gw.example/anthropic/v1/skills"
             );
         }
+    }
+
+    /// A second base replaces the first, whatever its path was.
+    #[test]
+    #[cfg(feature = "client")]
+    fn test_base_url_can_be_changed() {
+        let client = Client::new(FAKE_API_KEY.to_string()).unwrap();
+        let urls = |client: &Client| {
+            [
+                &client.messages_url,
+                &client.batch_url,
+                &client.models_url,
+                &client.count_tokens_url,
+                &client.files_url,
+                &client.skills_url,
+            ]
+            .map(|url| url.to_string())
+        };
+        let default = urls(&client);
+        for base in [
+            "https://gw.example",
+            "https://gw.example/anthropic/",
+            "https://gw.example/a%20b/v1",
+        ] {
+            let once = client.clone().base_url(base).unwrap();
+            let twice = once.clone().base_url(base).unwrap();
+            assert_eq!(urls(&twice), urls(&once));
+            let back = once.base_url("https://api.anthropic.com").unwrap();
+            assert_eq!(urls(&back), default);
+        }
+
+        // An endpoint of your own keeps all of its path, escaped once.
+        let mut client = client;
+        let own = "https://a.example/my%20api/chat?team=1";
+        client.messages_url = Arc::new(Url::parse(own).unwrap());
+        let client = client.base_url("https://b.example/x%2Fy/").unwrap();
+        assert_eq!(
+            client.messages_url.as_str(),
+            "https://b.example/x%2Fy/my%20api/chat?team=1"
+        );
+    }
+
+    /// The base's query goes with every request, as the endpoint's own does.
+    #[test]
+    #[cfg(feature = "client")]
+    fn test_base_url_keeps_its_query() {
+        let mut client = Client::new(FAKE_API_KEY.to_string()).unwrap();
+        let own = "https://a.example/v1/messages?team=1&api-version=2";
+        client.messages_url = Arc::new(Url::parse(own).unwrap());
+        let client = client
+            .base_url("https://gw.example/a?api-version=3")
+            .unwrap();
+        assert_eq!(
+            client.models_url.as_str(),
+            "https://gw.example/a/v1/models?api-version=3"
+        );
+        // Of the same name, the base's.
+        assert_eq!(
+            client.messages_url.as_str(),
+            "https://gw.example/a/v1/messages?team=1&api-version=3"
+        );
     }
 
     #[cfg(feature = "client")]

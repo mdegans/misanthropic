@@ -34,7 +34,7 @@ use std::{
     panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use futures::{
@@ -60,8 +60,8 @@ pub const ADVISORY_REFRESH: Duration = Duration::from_secs(120);
 /// [official SDKs]: <https://platform.claude.com/docs/en/manage-claude/workload-identity-federation#token-lifetime-and-refresh>
 pub const MANDATORY_REFRESH: Duration = Duration::from_secs(30);
 
-/// How long until the next try after one that failed, while the last token is
-/// still good.
+/// How long until the next try after one that failed, or that every request
+/// waiting for it gave up on, while the last token is still good.
 ///
 /// With none left, every request until then gets the same error, if the
 /// endpoint gave a final answer ([`Error::Exchange`] and the like, unless they
@@ -311,20 +311,34 @@ impl Error {
             _ => false,
         }
     }
+
+    /// How long the endpoint asks to be left alone, in its `retry-after`
+    /// header. A [`Credential`] does so by itself, up to a minute.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Exchange { retry_after, .. }
+            | Self::UnexpectedAnswer { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 impl Error {
     /// How long not to ask the endpoint again: see [`RETRY_AFTER`]. `None` if
     /// it wasn't asked.
     fn hold(&self) -> Option<Duration> {
-        let said = match self {
-            Self::Exchange { retry_after, .. }
-            | Self::UnexpectedAnswer { retry_after, .. } => *retry_after,
-            Self::Redirected { .. } | Self::Http(_) | Self::TimedOut => None,
-            _ => return None,
-        };
+        if !matches!(
+            self,
+            Self::Exchange { .. }
+                | Self::UnexpectedAnswer { .. }
+                | Self::Redirected { .. }
+                | Self::Http(_)
+                | Self::TimedOut
+        ) {
+            return None;
+        }
         Some(if self.is_retryable() {
-            said.map_or(BUSY, |said| {
+            self.retry_after().map_or(BUSY, |said| {
                 said.clamp(Duration::from_secs(1), MAX_RETRY_AFTER)
             })
         } else {
@@ -452,6 +466,14 @@ impl Credential {
             *renewed.clock.skew.lock().unwrap() += time;
         }
     }
+
+    /// Let this much time pass with the machine suspended.
+    #[cfg(test)]
+    fn sleep(&self, time: Duration) {
+        if let Kind::Renewed(renewed) = &self.0 {
+            *renewed.clock.asleep.lock().unwrap() += time;
+        }
+    }
 }
 
 impl From<Key> for Credential {
@@ -498,41 +520,75 @@ struct State {
     renewal: Option<WeakShared<Renewal>>,
     /// Why there is no newer token.
     failure: Option<Failure>,
+    /// When the last renewal began, until it ends. One that every request
+    /// gave up on never does.
+    begun: Option<Moment>,
 }
 
 struct Failure {
     error: Arc<Error>,
-    since: Instant,
+    since: Moment,
 }
 
 type Renewal = BoxFuture<'static, Result<Arc<Key>, Arc<Error>>>;
 
 struct Token {
     key: Arc<Key>,
-    since: Instant,
+    since: Moment,
     lifetime: Duration,
 }
 
 impl Token {
     /// Whether it runs out within `margin`, or half its life if that is less.
-    fn runs_out(&self, margin: Duration, now: Instant) -> bool {
-        let age = now.saturating_duration_since(self.since);
+    fn runs_out(&self, margin: Duration, now: Moment) -> bool {
+        let age = now.since(self.since);
         age.saturating_add(margin.min(self.lifetime / 2)) >= self.lifetime
     }
 }
 
-/// The monotonic clock, which tests can move.
+/// A time by both clocks. The monotonic one stops on some systems (Linux and
+/// macOS) while the machine is suspended, and the other can be set back.
+#[derive(Clone, Copy)]
+struct Moment {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl Moment {
+    /// The time since `earlier`, by the clock that says more: a token that is
+    /// taken for too old is only renewed.
+    fn since(self, earlier: Self) -> Duration {
+        let wall = self.wall.duration_since(earlier.wall);
+        self.monotonic
+            .saturating_duration_since(earlier.monotonic)
+            .max(wall.unwrap_or_default())
+    }
+}
+
+/// The clocks, which tests can move.
 #[derive(Default)]
 struct Clock {
     #[cfg(test)]
     skew: Mutex<Duration>,
+    /// Only by the wall clock.
+    #[cfg(test)]
+    asleep: Mutex<Duration>,
 }
 
 impl Clock {
-    fn now(&self) -> Instant {
-        let now = Instant::now();
+    fn now(&self) -> Moment {
+        let now = Moment {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        };
         #[cfg(test)]
-        let now = now + *self.skew.lock().unwrap();
+        let now = {
+            let skew = *self.skew.lock().unwrap();
+            Moment {
+                monotonic: now.monotonic + skew,
+                wall: now.wall + skew + *self.asleep.lock().unwrap(),
+            }
+        };
         now
     }
 }
@@ -567,16 +623,21 @@ impl Renewed {
 
         let failure = |hold: Duration| {
             let failure = state.failure.as_ref()?;
-            let age = now.saturating_duration_since(failure.since);
-            (age < hold).then_some(failure)
+            (now.since(failure.since) < hold).then_some(failure)
         };
         let held = state.failure.as_ref().and_then(|f| f.error.hold());
+        // As good as a failure, or while the endpoint hangs every request
+        // would wait for it in turn, until its caller's own time limit.
+        let abandoned = state
+            .begun
+            .is_some_and(|begun| now.since(begun) < RETRY_AFTER);
 
         let spare = match &state.token {
             Some(token) if !token.runs_out(MANDATORY_REFRESH, now) => {
                 // One request renews it, the others go on with it.
                 if !token.runs_out(ADVISORY_REFRESH, now)
                     || running.is_some()
+                    || abandoned
                     || failure(held.unwrap_or_default().max(RETRY_AFTER))
                         .is_some()
                 {
@@ -594,6 +655,7 @@ impl Renewed {
         let renewal = running.unwrap_or_else(|| {
             let renewal = self.clone().renew().boxed().shared();
             state.renewal = renewal.downgrade();
+            state.begun = Some(now);
             renewal
         });
         Plan::Renew { renewal, spare }
@@ -623,6 +685,7 @@ impl Renewed {
 
         let mut state = self.state();
         state.renewal = None;
+        state.begun = None;
         match result {
             Ok(AccessToken { key, lifetime, .. }) => {
                 let key = Arc::new(key);
@@ -649,8 +712,7 @@ impl Renewed {
         let mut state = self.state();
         match &state.token {
             Some(token) if Arc::ptr_eq(&token.key, key) => {
-                let age =
-                    self.clock.now().saturating_duration_since(token.since);
+                let age = self.clock.now().since(token.since);
                 let ran_out = age >= MIN_LIFETIME;
                 if ran_out {
                     state.token = None;
@@ -900,6 +962,33 @@ mod tests {
         assert_eq!(read(&credential).await, "two");
     }
 
+    /// While the endpoint hangs, whoever waits for it can give up. That is a
+    /// failure too: the next ones go on with the old token for a while.
+    #[tokio::test]
+    async fn a_renewal_given_up_is_not_started_again_at_once() {
+        let (script, credential) = setup();
+        script.token("one", 3600);
+        read(&credential).await;
+        credential.advance(secs(3600 - 110));
+        let abandoned = script.later();
+        let mut first = Box::pin(credential.key());
+        assert!(poll_immediate(&mut first).await.is_none());
+        drop(first);
+        assert!(abandoned.is_canceled());
+        for _ in 0..3 {
+            assert_eq!(read(&credential).await, "one");
+        }
+        assert_eq!(script.asked(), 2);
+
+        credential.advance(RETRY_AFTER);
+        script.token("two", 3600);
+        assert_eq!(read(&credential).await, "two");
+        // That one is over: the next is not held up by it.
+        credential.advance(secs(3600 - 110));
+        script.token("three", 3600);
+        assert_eq!(read(&credential).await, "three");
+    }
+
     /// Margins longer than a token's life would renew it at every request.
     #[tokio::test]
     async fn a_short_token_is_used_for_half_its_life() {
@@ -940,6 +1029,25 @@ mod tests {
 
         let fixed = Credential::from(Key::bearer("fixed".into()).unwrap());
         assert!(!fixed.reject(&fixed.key().await.unwrap()));
+    }
+
+    /// The monotonic clock stops while the machine sleeps; tokens age.
+    #[tokio::test]
+    async fn a_token_runs_out_while_the_machine_sleeps() {
+        let (script, credential) = setup();
+        script.token("one", 3600);
+        let one = credential.key().await.unwrap();
+        credential.sleep(secs(1800));
+        assert_eq!(read(&credential).await, "one");
+        script.token("two", 3600);
+        assert!(credential.reject(&one));
+        let two = credential.key().await.unwrap();
+        assert_eq!(two.read(), b"two");
+        assert!(!credential.reject(&two));
+
+        credential.sleep(secs(3600));
+        script.token("three", 3600);
+        assert_eq!(read(&credential).await, "three");
     }
 
     #[test]

@@ -24,7 +24,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::{
     Attribute, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, LitStr, Signature,
-    Type, parse::Parser, spanned::Spanned,
+    Type, ext::IdentExt, parse::Parser, spanned::Spanned,
 };
 
 use crate::util::{doc_string, parse_allowed_callers, parse_bool_flag};
@@ -78,7 +78,7 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
         flat,
         strict: tool_strict,
     } = parse_tool_attr(attr)?;
-    let tool_name = name.unwrap_or_else(|| self_ident.to_string());
+    let tool_name = name.unwrap_or_else(|| self_ident.unraw().to_string());
     // Only emit the const when set, so the trait default (`false`) stands.
     let flat = flat.then(|| quote! { const FLAT: bool = true; });
 
@@ -104,12 +104,12 @@ fn build(item_impl: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStream> {
     let mut wrapper_idents = Vec::new();
     for m in &methods {
         let wrapper = Ident::new(
-            &format!("__{self_ident}_{}", m.ident),
+            &format!("__{}_{}", self_ident.unraw(), m.ident.unraw()),
             Span::call_site(),
         );
         let args_ty = &m.args_ty;
         let fn_ident = &m.ident;
-        let name = m.ident.to_string();
+        let name = m.ident.unraw().to_string();
         let desc = &m.doc;
         // Only emit the const when set, so the trait default (`false`) stands.
         let defer = m

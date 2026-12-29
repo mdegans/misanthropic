@@ -135,15 +135,29 @@ impl<'a> Iterator for ThoughtsAndSpeech<'a> {
             return None;
         }
 
-        // Find the next start tag.
-        let start_pair = self.start_tags.iter().find_map(|&tag| {
-            self.text[self.index..].find(tag).map(|start| (start, tag))
-        });
+        let rest = &self.text[self.index..];
+        // The next of `tags`: where it is, and which.
+        let next = |tags: &[&'static str]| {
+            tags.iter()
+                .enumerate()
+                .filter_map(|(i, &tag)| rest.find(tag).map(|at| (at, i, tag)))
+                .min_by_key(|(at, ..)| *at)
+        };
 
-        // Find the next end tag.
-        let end_pair = self.end_tags.iter().find_map(|&tag| {
-            self.text[self.index..].find(tag).map(|end| (end, tag))
-        });
+        let start = next(self.start_tags);
+        // A thought ends with its own kind of end tag. If the agent closed it
+        // with another kind, the next one will do.
+        let own_end =
+            start.filter(|(at, ..)| *at == 0).and_then(|(_, i, _)| {
+                let tag = *self.end_tags.get(i)?;
+                rest.find(tag).map(|at| (at, tag))
+            });
+        let end_pair = own_end
+            .or_else(|| next(self.end_tags).map(|(at, _, tag)| (at, tag)));
+        // An end tag that comes before the next start tag lost its own.
+        let start_pair = start
+            .map(|(at, _, tag)| (at, tag))
+            .filter(|(at, _)| end_pair.is_none_or(|(end, _)| *at < end));
 
         if let Some((start, _)) = &start_pair
             && *start != 0
@@ -414,6 +428,38 @@ mod tests {
         };
 
         assert_eq!(tool_result.thoughts().count(), 0);
+    }
+
+    /// No thought is returned as speech, whichever tags the agent mixes or
+    /// forgets.
+    #[test]
+    fn mixed_tags_do_not_leak_thoughts() {
+        for (text, thoughts, speech) in [
+            (
+                "<think>a</think>hi<thinking>b</thinking>bye",
+                &["a", "b"][..],
+                &["hi", "bye"][..],
+            ),
+            // Its start tag is missing, with another thought after it.
+            ("a</think>hi<think>b</think>", &["a", "b"], &["hi"]),
+            ("a</thinking>hi<think>b</think>", &["a", "b"], &["hi"]),
+            // Another kind of tag inside is part of the thought.
+            (
+                "<think>a <thinking>b</thinking> c</think>hi",
+                &["a <thinking>b</thinking> c"],
+                &["hi"],
+            ),
+            // Closed with another kind.
+            ("<think>a</thinking>hi", &["a"], &["hi"]),
+        ] {
+            let message: prompt::Message = (Role::Assistant, text).into();
+            let texts: Vec<_> =
+                message.thoughts().map(|t| t.text.into_owned()).collect();
+            assert_eq!(texts, thoughts, "{text}");
+            let texts: Vec<_> =
+                message.speech().map(|s| s.text.into_owned()).collect();
+            assert_eq!(texts, speech, "{text}");
+        }
     }
 
     #[test]

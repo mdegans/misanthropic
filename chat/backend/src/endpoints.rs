@@ -10,6 +10,9 @@
 //! - `GET /prompt.json`: the whole prompt, as a download. The page links it
 //!   for Save, so it never holds or renders more than the [`View`].
 //!
+//! A `POST` may be of any size: the limit is the API's, and the page is told
+//! when it refuses a request.
+//!
 //! Every route is behind [`crate::guard`]: loopback `Host` only, JSON
 //! `POST`s only, CORS for the frontend's origins only.
 //!
@@ -23,7 +26,7 @@ use std::{
 
 use axum::{
     body::Bytes,
-    extract::{Query, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -172,6 +175,8 @@ pub fn app(state: AppState, guard: Guard, origins: &[HeaderValue]) -> Router {
         .route("/message", post(message))
         .route("/load", post(load_prompt))
         .route("/prompt.json", get(download))
+        // axum's own is 2 MB, less than many a PDF or saved prompt.
+        .layer(DefaultBodyLimit::disable())
         .layer(guard::cors(origins))
         // Outermost: a foreign Host or a non-JSON POST never reaches CORS
         // or a handler.
@@ -1463,6 +1468,34 @@ mod tests {
         let json =
             raw(addr, post(&host, "/message", "application/json", &body)).await;
         assert!(json.starts_with("http/1.1 202"), "{json}");
+    }
+
+    /// Past axum's own limit of 2 MB, as an attached PDF or a saved prompt
+    /// can be.
+    #[tokio::test]
+    async fn a_large_body_is_read() {
+        let addr = serve().await;
+        let host = format!("127.0.0.1:{}", addr.port());
+        let long = "x".repeat(3 << 20);
+        let prompt = Prompt {
+            system: Some(long.clone().into()),
+            ..transcript()
+        };
+        for (path, body) in [
+            ("/load", serde_json::to_string(&prompt).unwrap()),
+            (
+                "/message",
+                serde_json::to_string(&UserMessage::from(long)).unwrap(),
+            ),
+        ] {
+            let answer =
+                raw(addr, post(&host, path, "application/json", &body)).await;
+            // With langsan, a load is refused, but for its text (400).
+            let read = ["200", "202", "400"].iter().any(|status| {
+                answer.starts_with(&format!("http/1.1 {status}"))
+            });
+            assert!(read, "{path}: {answer}");
+        }
     }
 
     #[tokio::test]

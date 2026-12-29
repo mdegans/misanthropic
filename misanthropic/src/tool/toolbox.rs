@@ -33,13 +33,14 @@ pub struct ToolBox {
     /// This box's outbox — owns the aggregate channel. Each tool gets a
     /// send-only [`derive`](Mailbox::derive)d handle on it; the box's own
     /// receiver is taken by [`Tool::subscribe`]. `None` after
-    /// [`teardown_tools`](Self::teardown_tools) drops it; a nested [`ToolBox`]
+    /// [`teardown_tools`](Self::teardown_tools) drops it (unless the stream
+    /// is parked with it); a nested [`ToolBox`]
     /// adopts its parent's (send-only) handle here (see [`ToolBox`]'s
     /// [`Tool::connect`]).
     mailbox: Option<Mailbox>,
-    /// The consumer end a driver [`park`](Self::park)ed after a run, handed
-    /// out again by the next [`Tool::subscribe`] — the channel outlives the
-    /// box's own sender, as the tools hold theirs.
+    /// The consumer end a driver left here after a run (see
+    /// [`teardown_and_park`](Self::teardown_and_park)), handed out again by
+    /// the next [`Tool::subscribe`].
     parked: Option<Notifications>,
     /// Source-path prefix for stamping child mailboxes. `None` at the root (a
     /// source is the bare tool name); `Some("root/child")` once nested, so
@@ -391,14 +392,22 @@ impl ToolBox {
         }
     }
 
-    /// Give back the stream [`Tool::subscribe`] handed out, so the next
-    /// subscriber — a resumed `Chat` — gets it, with whatever
-    /// the tools pushed in between still queued. A driver parks it after
-    /// [`teardown_tools`](Self::teardown_tools), which drops only the box's
-    /// own sender.
+    /// [`teardown_tools`](Self::teardown_tools), giving back the stream
+    /// [`Tool::subscribe`] handed out, so the next subscriber — a resumed
+    /// `Chat` — gets it, with whatever the tools pushed in between still
+    /// queued. The box keeps its own sender with it, to connect a tool added
+    /// before then: no one is waiting for a parked stream to close.
     #[cfg(any(feature = "chat", test))]
-    pub(crate) fn park(&mut self, notifications: Notifications) {
+    pub(crate) async fn teardown_and_park(
+        &mut self,
+        prompt: &mut Prompt,
+        notifications: Notifications,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mailbox = self.mailbox.clone();
+        let outcome = self.teardown_tools(prompt).await;
+        self.mailbox = mailbox;
         self.parked = Some(notifications);
+        outcome
     }
 
     /// Tear down all tools in the toolbox — releasing external resources they
@@ -445,6 +454,7 @@ impl ToolBox {
 
 #[derive(Serialize, Deserialize)]
 struct State {
+    /// The box's name when saved: for the reader, not restored.
     name: Cow<'static, str>,
     tools: serde_json::Map<String, serde_json::Value>,
 }
@@ -527,8 +537,8 @@ impl Tool for ToolBox {
             // sub-tool sees a name relative to itself. A nested [`ToolBox`]
             // keys its routes by its *own* name only (`tool__method`), so it
             // would not recognize the outer-qualified `box__tool__method` we
-            // looked up here. Leaf tools rsplit on [`Self::SEP`] and read only
-            // the final segment, so this is a no-op for them. A
+            // looked up here. Leaf tools read only the end of the name, so
+            // this is a no-op for them. A
             // [`flat`](Self::flat) box added no segment, so none is stripped —
             // guarded rather than assumed, against a method name that happens
             // to start with `{box}__`.
@@ -560,6 +570,9 @@ impl Tool for ToolBox {
 
     /// Load state for all [`Tool`]s in the [`ToolBox`]. Now async to support
     /// tools that need to perform IO during deserialization.
+    ///
+    /// The box keeps its own name, which its method names and routes are made
+    /// from, also when the state was saved under another.
     async fn load_json(
         &mut self,
         json: serde_json::Value,
@@ -582,8 +595,6 @@ impl Tool for ToolBox {
                 ));
             }
         };
-
-        self.name = state.name;
 
         for (name, tool_json) in state.tools {
             let tool = match self.tool_mut(&name) {
@@ -1173,13 +1184,37 @@ mod tests {
 
         let notes = root.subscribe().expect("root box has an outbox");
         root.prepare(&mut prompt).await.unwrap(); // pushes "ping"
-        root.teardown_tools(&mut prompt).await.unwrap();
-        root.park(notes);
+        root.teardown_and_park(&mut prompt, notes).await.unwrap();
         root.prepare(&mut prompt).await.unwrap(); // pushes again
 
         let mut notes = root.subscribe().expect("the parked stream");
         assert!(notes.try_recv().is_ok() && notes.try_recv().is_ok());
         assert!(root.subscribe().is_none(), "handed out once");
+    }
+
+    /// A tool added between two runs pushes to the stream the second reads.
+    #[tokio::test]
+    async fn test_tool_added_after_a_run_is_connected() {
+        let mut root = ToolBox::new();
+        let mut prompt = Prompt::default();
+        let notes = root.subscribe().expect("root box has an outbox");
+        root.prepare(&mut prompt).await.unwrap();
+        root.teardown_and_park(&mut prompt, notes).await.unwrap();
+
+        // Alone, and in a box of its own.
+        root.push(Pusher::default());
+        root.push(ToolBox::named("late").unwrap().add(Pusher::default()));
+        let mut notes = root.subscribe().expect("the parked stream");
+        root.prepare(&mut prompt).await.unwrap(); // both push "ping"
+        for source in ["leaf", "late/leaf"] {
+            let note = notes.try_recv().expect("a note from the late tool");
+            assert_eq!(&*note.source, source);
+        }
+
+        // Torn down for good, the stream still closes.
+        root.teardown_tools(&mut prompt).await.unwrap();
+        drop(root);
+        assert!(notes.recv().await.is_none());
     }
 
     #[tokio::test]
@@ -1190,6 +1225,24 @@ mod tests {
         let json = a.save_json().await;
         b.load_json(json).await.unwrap();
         assert_eq!(a.save_json().await, b.save_json().await);
+    }
+
+    /// A box renamed since the save still routes what it offers.
+    #[tokio::test]
+    async fn test_load_json_keeps_the_boxs_name() {
+        let boxed = |name| {
+            let tool = TestTool { calls: Vec::new() };
+            ToolBox::named(name).unwrap().add(tool)
+        };
+        let saved = boxed("old").save_json().await;
+        let mut renamed = boxed("new");
+        renamed.load_json(saved).await.unwrap();
+
+        let offered = renamed.definitions()[0].name().to_string();
+        assert_eq!(offered, "new__TestTool__test");
+        let call = Use::new(offered, serde_json::json!({})).with_id("id");
+        let result = renamed.call(call).await;
+        assert!(!result.is_error(), "{result:?}");
     }
 
     #[tokio::test]

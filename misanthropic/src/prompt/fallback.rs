@@ -91,7 +91,9 @@ pub struct Fallback {
     )]
     pub thinking: Option<Option<Thinking>>,
     /// Combined with the request's field by field. `Some(None)`, sent as
-    /// `null`, is no format and the model's default effort.
+    /// `null`, is no format and the model's default effort. One field alone
+    /// can't be cleared: a `null` in the object reads as a field left out,
+    /// which is the request's, and is sent as one.
     #[serde(
         default,
         deserialize_with = "present",

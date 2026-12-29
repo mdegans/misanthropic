@@ -96,11 +96,14 @@ pub enum Event {
     /// Message end.
     MessageStop,
     /// Complete [`response::Message`]. Assembled by [`FilterExt::with_message`]
-    /// not the API. A call the turn left open (a [`MaxTokens`] clip) is
-    /// closed as the non-streaming response closes it — its completed
-    /// arguments only — so the message matches its non-streaming twin.
+    /// not the API. A call the turn left open (it was [`Clipped`]) is closed
+    /// as the non-streaming response closes it — its completed arguments
+    /// only — so the message matches its non-streaming twin. But the input of
+    /// a tool with [`eager_input_streaming`] can be cut anywhere: a number at
+    /// its very end may be the first digits of another.
     ///
-    /// [`MaxTokens`]: StopReason::MaxTokens
+    /// [`Clipped`]: response::Disposition::Clipped
+    /// [`eager_input_streaming`]: tool::CustomMethodDef::eager_input_streaming
     Message {
         /// The message.
         message: response::Message,
@@ -854,6 +857,11 @@ pub enum Error {
         /// Index of the [`Content`] [`Block`] that failed.
         index: usize,
     },
+    /// The stream ended without [`Event::MessageStop`], or an error to say
+    /// why: what came before is not the whole message. A proxy that closes
+    /// the connection cleanly does this.
+    #[error("The stream ended before `message_stop`: the message is cut short")]
+    Unfinished,
     /// Something this crate doesn't know, from [`FilterExt::deny_unknown`].
     /// The stream ends here.
     #[error(transparent)]
@@ -892,6 +900,9 @@ enum ErrorRepr<'a> {
     JsonAssembly {
         message: String,
         index: usize,
+    },
+    Unfinished {
+        message: String,
     },
     Unknown {
         message: String,
@@ -944,6 +955,7 @@ impl Serialize for Error {
                 message,
                 index: *index,
             },
+            Error::Unfinished => ErrorRepr::Unfinished { message },
             Error::Unknown { error } => ErrorRepr::Unknown { message, error },
         }
         .serialize(serializer)
@@ -961,11 +973,15 @@ type RawLine = std::result::Result<String, String>;
 /// [recorder](Stream::record) writes, when there are any.
 type Recorded = (Result<Event, Error>, Option<RawLine>);
 
-/// Stream of [`Event`]s or [`Error`]s.
+/// Stream of [`Event`]s or [`Error`]s. One that ends before
+/// [`Event::MessageStop`] ends with [`Error::Unfinished`].
 pub struct Stream {
     inner: Pin<Box<dyn futures::Stream<Item = Recorded> + Send + 'static>>,
     recorder: Option<Recorder>,
     meta: Attached,
+    /// Whether an end now would go unexplained: no [`Event::MessageStop`]
+    /// yet, nor an error that can end a stream.
+    unfinished: bool,
 }
 
 /// The [`Stream::record`] sink and its write-ahead state machine.
@@ -1021,8 +1037,12 @@ impl Recorder {
                             .as_mut()
                             .poll_write(cx, &line[*written..])
                         {
-                            Poll::Ready(Ok(n)) => *written += n,
-                            Poll::Ready(Err(e)) => {
+                            Poll::Ready(Ok(n)) if n > 0 => *written += n,
+                            // `Ok(0)`: it can take no more, ever.
+                            Poll::Ready(result) => {
+                                let e = result.err().unwrap_or_else(|| {
+                                    std::io::ErrorKind::WriteZero.into()
+                                });
                                 let item = item.take();
                                 self.state = RecordState::Idle;
                                 return Poll::Ready(Err((e, item)));
@@ -1067,7 +1087,10 @@ impl Recorder {
         };
         let mut line = Vec::with_capacity(tag.len() + data.len() + 2);
         line.extend_from_slice(tag.as_bytes());
-        line.extend_from_slice(data.as_bytes());
+        // An event of several `data:` lines is one line here. JSON reads a
+        // tab as it does a newline: space between tokens, an error in a
+        // string.
+        line.extend(data.bytes().map(|b| if b == b'\n' { b'\t' } else { b }));
         line.extend_from_slice(b"}\n");
         self.state = RecordState::Writing {
             line,
@@ -1116,7 +1139,8 @@ impl Stream {
             + 'static,
     {
         Self {
-            inner: Box::pin(stream.map(move |event| match event {
+            // Fused, as it's polled again after `Error::Unfinished`.
+            inner: Box::pin(stream.fuse().map(move |event| match event {
                 Ok(event) => {
                     #[cfg(feature = "log")]
                     log::trace!(
@@ -1167,7 +1191,16 @@ impl Stream {
             })),
             recorder: None,
             meta: Attached::default(),
+            unfinished: true,
         }
+    }
+
+    /// The end: [`Error::Unfinished`] first, unless it is explained.
+    fn end(&mut self) -> Poll<Option<Result<Event, Error>>> {
+        Poll::Ready(
+            std::mem::take(&mut self.unfinished)
+                .then_some(Err(Error::Unfinished)),
+        )
     }
 
     /// The [`Meta`]data of the HTTP response: its request id, and the rate
@@ -1218,8 +1251,10 @@ impl Stream {
     /// disk. Payloads our types fail to parse are still recorded — those
     /// are the lines the fixtures exist to catch.
     ///
-    /// This is what was received, to the byte: unlike in an error or the log,
-    /// a line that quotes the credential is not left out.
+    /// This is what was received, to the byte, but for an event sent as
+    /// several `data:` lines (Anthropic sends one): the newlines between them
+    /// are written as tabs, which are the same to JSON. Unlike in an error or
+    /// the log, a line that quotes the credential is not left out.
     pub fn record<W>(mut self, writer: W) -> Self
     where
         W: futures::io::AsyncWrite + Send + 'static,
@@ -1281,7 +1316,7 @@ impl futures::Stream for Stream {
                     Poll::Ready(Ok(None)) if closing => {
                         // The close finished: the recording is complete.
                         this.recorder = None;
-                        return Poll::Ready(None);
+                        return this.end();
                     }
                     Poll::Ready(Ok(None)) => {} // idle: poll the inner stream
                     Poll::Ready(Err((_error, item))) => {
@@ -1292,7 +1327,7 @@ impl futures::Stream for Stream {
                         this.recorder = None;
                         match item {
                             Some(item) => return Poll::Ready(Some(item)),
-                            None if closing => return Poll::Ready(None),
+                            None if closing => return this.end(),
                             None => {}
                         }
                     }
@@ -1306,11 +1341,22 @@ impl futures::Stream for Stream {
                     Some(recorder) => {
                         recorder.state = RecordState::Closing;
                     }
-                    None => return Poll::Ready(None),
+                    None => return this.end(),
                 },
                 Poll::Ready(Some((mut item, raw))) => {
                     if let Ok(Event::MessageStart { message }) = &mut item {
                         message.meta = this.meta.clone();
+                    }
+                    match &item {
+                        Ok(Event::MessageStart { .. }) => {
+                            this.unfinished = true;
+                        }
+                        Ok(Event::MessageStop)
+                        | Err(Error::Anthropic { .. } | Error::Stream { .. }) =>
+                        {
+                            this.unfinished = false;
+                        }
+                        _ => {}
                     }
                     match (this.recorder.as_mut(), raw) {
                         (Some(recorder), Some(raw)) => {
@@ -1348,6 +1394,9 @@ struct ArrayScanner {
     element_depth: Option<usize>,
     /// Offset of the first byte of the element being scanned.
     element_start: Option<usize>,
+    /// Offset after its last byte, once it closed itself and was yielded.
+    /// Only whitespace may follow, up to the delimiter.
+    element_end: Option<usize>,
     /// The target array closed cleanly.
     done: bool,
     /// An element failed to parse; scanning is abandoned.
@@ -1355,20 +1404,16 @@ struct ArrayScanner {
 }
 
 impl ArrayScanner {
-    /// Feed a chunk, returning the elements it completed.
+    /// Feed a chunk, returning the elements it completed. One that fails to
+    /// parse is the last.
     fn feed(
         &mut self,
         chunk: &str,
-    ) -> Result<Vec<serde_json::Value>, serde_json::Error> {
+    ) -> Vec<Result<serde_json::Value, serde_json::Error>> {
         self.buf.push_str(chunk);
         let mut out = Vec::new();
 
-        if self.failed {
-            self.pos = self.buf.len();
-            return Ok(out);
-        }
-
-        while self.pos < self.buf.len() {
+        while !self.failed && self.pos < self.buf.len() {
             let i = self.pos;
             let b = self.buf.as_bytes()[i];
             self.pos += 1;
@@ -1380,6 +1425,7 @@ impl ArrayScanner {
                     self.escaped = true;
                 } else if b == b'"' {
                     self.in_string = false;
+                    out.extend(self.close_element(i + 1));
                 }
                 continue;
             }
@@ -1408,23 +1454,21 @@ impl ArrayScanner {
                 }
                 b'}' => {
                     self.depth = self.depth.saturating_sub(1);
+                    out.extend(self.close_element(i + 1));
                 }
                 b']' => {
                     if self.element_depth == Some(self.depth) {
                         // Closes the target array.
-                        if let Some(start) = self.element_start.take() {
-                            out.push(self.parse(start, i)?);
-                        }
+                        out.extend(self.delimit_element(i));
                         self.element_depth = None;
                         self.done = true;
                     }
                     self.depth = self.depth.saturating_sub(1);
+                    out.extend(self.close_element(i + 1));
                 }
                 b',' => {
-                    if self.element_depth == Some(self.depth)
-                        && let Some(start) = self.element_start.take()
-                    {
-                        out.push(self.parse(start, i)?);
+                    if self.element_depth == Some(self.depth) {
+                        out.extend(self.delimit_element(i));
                     }
                 }
                 b' ' | b'\t' | b'\n' | b'\r' => {}
@@ -1432,7 +1476,7 @@ impl ArrayScanner {
             }
         }
 
-        Ok(out)
+        out
     }
 
     /// Mark `i` as the start of an element when the cursor sits directly
@@ -1443,6 +1487,38 @@ impl ArrayScanner {
         {
             self.element_start = Some(i);
         }
+    }
+
+    /// The element, if it is a string, object or array that ended at `end`:
+    /// whole without waiting for the delimiter.
+    fn close_element(
+        &mut self,
+        end: usize,
+    ) -> Option<Result<serde_json::Value, serde_json::Error>> {
+        if self.element_depth != Some(self.depth) || self.element_end.is_some()
+        {
+            return None;
+        }
+        let start = self.element_start?;
+        self.element_end = Some(end);
+        Some(self.parse(start, end))
+    }
+
+    /// The element the delimiter at `end` ends, unless it closed itself: then
+    /// only the error, if there is more to it.
+    fn delimit_element(
+        &mut self,
+        end: usize,
+    ) -> Option<Result<serde_json::Value, serde_json::Error>> {
+        let start = self.element_start.take()?;
+        let closed = self.element_end.take();
+        closed
+            .is_none_or(|closed| {
+                !self.buf[closed..end]
+                    .trim_matches([' ', '\t', '\n', '\r'])
+                    .is_empty()
+            })
+            .then(|| self.parse(start, end))
     }
 
     /// Parse one element's bytes, abandoning the scan on failure.
@@ -1463,11 +1539,63 @@ impl ArrayScanner {
     }
 }
 
+/// One block's JSON, as [`FilterExt::with_json`] scans it.
+struct BlockScan {
+    /// Index of the block.
+    index: usize,
+    scanner: ArrayScanner,
+    /// The input a call started with. It stands unless deltas replace it.
+    input: Option<String>,
+}
+
+impl BlockScan {
+    /// Scan a chunk: an [`Event::JsonObject`] for each element it completed,
+    /// up to one that fails to parse.
+    // As for `Stream::new`: `Event` sizes the `Result` anyway.
+    #[allow(clippy::result_large_err)]
+    fn feed(&mut self, chunk: &str) -> Vec<Result<Event, Error>> {
+        let index = self.index;
+        self.scanner
+            .feed(chunk)
+            .into_iter()
+            .map(|element| match element {
+                Ok(value) => Ok(Event::JsonObject { index, value }),
+                Err(error) => Err(Error::JsonAssembly {
+                    message: format!("Array element does not parse: {error}")
+                        .into(),
+                    index,
+                }),
+            })
+            .collect()
+    }
+
+    /// The block's end: the elements of a call that came whole in its start,
+    /// and the error if it ended mid-value. One the wire never `closed` was
+    /// cut off, so for it no JSON at all is that too.
+    #[allow(clippy::result_large_err)] // As above.
+    fn end(mut self, closed: bool) -> Vec<Result<Event, Error>> {
+        let whole = self.input.take().filter(|_| self.scanner.buf.is_empty());
+        let mut items =
+            whole.map(|input| self.feed(&input)).unwrap_or_default();
+        if self.scanner.is_truncated()
+            || !closed && self.scanner.buf.trim().is_empty()
+        {
+            items.push(Err(Error::JsonAssembly {
+                message: "Block ended mid-JSON (truncated output?)".into(),
+                index: self.index,
+            }));
+        }
+        items
+    }
+}
+
 /// Close a tool input the turn ended without closing — a `max_tokens` clip
 /// — as the non-streaming path does. The wire stops at a member boundary, so
 /// normally only brackets are missing: the input with its open containers
-/// closed, a trailing scalar kept. Failing that, the completed members only
-/// — a member cut mid-value is dropped whole. `None` when nothing completed.
+/// closed, a trailing scalar kept (with `eager_input_streaming` the wire can
+/// stop inside a number, and nothing here can tell). Failing that, the
+/// completed members only — a member cut mid-value is dropped whole. `None`
+/// when nothing completed.
 fn close_partial(json: &str) -> Option<serde_json::Value> {
     /// An open container. A string ending in an object's `key` position is
     /// a key, not a completed member.
@@ -1584,8 +1712,8 @@ fn close_partial(json: &str) -> Option<serde_json::Value> {
 enum Assembled {
     /// An event to pass on, a completed call included.
     Event(Result<Event, Error>),
-    /// A call a [`MaxTokens`](StopReason::MaxTokens) clip left open, its
-    /// input closed by [`close_partial`]. Never shown as a completed call.
+    /// A call a [clip](response::Disposition::Clipped) left open, its input
+    /// closed by [`close_partial`]. Never shown as a completed call.
     Open(Block),
     /// A call a [resumable](crate::Prompt::resumable) response stopped
     /// inside. Never shown as a completed call.
@@ -1620,6 +1748,12 @@ impl CallKind {
     }
 }
 
+/// Whether `error` stands for a piece of the stream that was lost. An error
+/// the API sends, or an adapter found, takes the place of nothing.
+fn is_loss(error: &Error) -> bool {
+    matches!(error, Error::Parse { .. } | Error::Stream { .. })
+}
+
 /// Assemble tool calls from their deltas: [`FilterExt::with_tool_use`]'s
 /// engine, which also flushes a call a clip left open for
 /// [`FilterExt::with_message_ip`] to seat.
@@ -1636,8 +1770,8 @@ where
         // Whether the open block is one we don't know, which keeps its own
         // input deltas.
         let mut is_unknown = false;
-        // Whether the open block is a call dropped for a delta that is no
-        // input: the rest of it goes too.
+        // Whether the open block is a call dropped, for a delta that is no
+        // input or a lost one: the rest of it goes too.
         let mut is_dropped = false;
 
         // A clipped call: flushed with whatever completed. No deltas means
@@ -1653,9 +1787,9 @@ where
 
         while let Some(result) = stream.next().await {
             // A call still open when its turn moves on is seated only if a
-            // `max_tokens` clip explains it. Anything else — no stop reason
-            // to vouch for it — is dropped, lest an unreported stop read as
-            // a dispatchable call.
+            // clip explains it: a stop reason that is `Clipped`. Anything
+            // else — no stop reason to vouch for it — is dropped, lest an
+            // unreported stop read as a dispatchable call.
             if let Ok(
                 event @ (Event::ContentBlockStart { .. }
                 | Event::MessageDelta { .. }
@@ -1664,7 +1798,11 @@ where
                 && let Some(call) = call.take()
                 && let Event::MessageDelta {
                     delta: MessageDelta {
-                        stop_reason: Some(StopReason::MaxTokens),
+                        stop_reason: Some(
+                            StopReason::MaxTokens
+                            | StopReason::ModelContextWindowExceeded
+                            | StopReason::ServerTimeout
+                        ),
                         ..
                     },
                     ..
@@ -1773,10 +1911,28 @@ where
                                 }
                             }
                         }));
-                    } else if incomplete == Some(true) && !is_dropped {
+                    } else if !std::mem::take(&mut is_dropped) {
                         yield Assembled::Event(Ok(
                             Event::ContentBlockStop { index, incomplete }
                         ));
+                    }
+                }
+                // What was lost could be a piece of the open call's input: it
+                // goes too, as above.
+                Err(error) if is_loss(&error) => {
+                    yield Assembled::Event(Err(error));
+                    if let Some(call) = call.take() {
+                        is_dropped = true;
+                        yield Assembled::Event(Err(Error::MessageAssembly {
+                            message: format!(
+                                "part of the stream was lost inside the call \
+                                 `{}` of `{}`: the call is incomplete, and \
+                                 dropped",
+                                call.id, call.name,
+                            )
+                            .into(),
+                            delta: None,
+                        }));
                     }
                 }
                 event => yield Assembled::Event(event),
@@ -1810,7 +1966,8 @@ pub trait FilterExt:
     }
 
     /// Filter out everything but the pieces of the text. Errors pass through,
-    /// so collecting fails where the stream does. Text that belongs to a block
+    /// so collecting fails where the stream does, one that ends early
+    /// ([`Error::Unfinished`]) included. Text that belongs to a block
     /// this crate doesn't know (a [`Block::Other`]) is left out, as nothing
     /// says that it is the model's answer: to notice one, use
     /// [`deny_unknown`](Self::deny_unknown) first.
@@ -1854,6 +2011,9 @@ pub trait FilterExt:
     ///   known, is not in the message; one for any other block is the error,
     ///   and the block stays. All of it makes [`Message::has_unknown`] true. An
     ///   unknown event is not part of the message.
+    /// - Nor is a call in whose input a piece of the stream was lost (an
+    ///   [`Error::Parse`] or [`Error::Stream`]), or what comes for a block
+    ///   whose start was: that is an [`Error::MessageAssembly`] after it.
     ///
     /// [`unknown_deltas`]: response::Message::unknown_deltas
     /// [`Message::has_unknown`]: response::Message::has_unknown
@@ -1873,6 +2033,10 @@ pub trait FilterExt:
             // Index of the open block, if it is one we don't know: then every
             // delta for it is kept in it.
             let mut unknown: Option<usize> = None;
+            // Index of the last block that started, the one a delta is for,
+            // and of one whose deltas were refused.
+            let mut open: Option<usize> = None;
+            let mut refused: Option<usize> = None;
 
             while let Some(assembled) = stream.next().await {
                 let result = match assembled {
@@ -1913,6 +2077,26 @@ pub trait FilterExt:
                 };
 
                 match &result {
+                    // Not for the block it would be added to, as its own
+                    // start was lost. Said once.
+                    Ok(Event::ContentBlockDelta { index, delta, .. })
+                        if open != Some(*index)
+                            && message.as_ref().is_some_and(|message| {
+                                !message.inner.content.is_empty()
+                            }) =>
+                    {
+                        if refused.replace(*index) != Some(*index) {
+                            yield Err(Error::MessageAssembly {
+                                message: format!(
+                                    "a delta for block {index}, which never \
+                                     started: the message is without the \
+                                     block"
+                                )
+                                .into(),
+                                delta: Some(delta.clone()),
+                            });
+                        }
+                    }
                     // The most common case is content block delta.
                     Ok(Event::ContentBlockDelta { index, delta, ..}) => {
                         if let Some(message) = message.as_mut() {
@@ -1968,6 +2152,7 @@ pub trait FilterExt:
                         index, content_block,
                     }) => {
                         unknown = content_block.is_other().then_some(*index);
+                        open = Some(*index);
                         if let Some(message) = message.as_mut() {
                             // As without streaming: the message is the
                             // last model's, and the block another one was
@@ -2066,7 +2251,9 @@ pub trait FilterExt:
                             });
                         }
                     }
-                    Ok(Event::ContentBlockStop { incomplete: Some(true), .. }) => {
+                    Ok(Event::ContentBlockStop {
+                        index, incomplete: Some(true),
+                    }) if open == Some(*index) => {
                         if let Some(message) = message.as_mut() {
                             let block = message
                                 .inner
@@ -2124,7 +2311,8 @@ pub trait FilterExt:
     /// Yields tool_use events when complete, instead of an empty tool use at
     /// the beginning and then having to handle the deltas yourself when a tool
     /// call is 99% of the time only useful when complete. This will also skip
-    /// `input_json_delta` events, but for those of a [`Block::Other`].
+    /// `input_json_delta` events, but for those of a [`Block::Other`], and the
+    /// call's [`ContentBlockStop`], whose place its event takes.
     ///
     /// # Note
     /// A call is yielded when its block closes, *before* the
@@ -2136,10 +2324,13 @@ pub trait FilterExt:
     /// completed argument and never closes the block: such a call is never
     /// yielded here, and never errors ([`with_message`] seats it, closed).
     /// Nor is one yielded that got a delta this crate doesn't know: that is
-    /// an [`Error::MessageAssembly`] in its place.
+    /// an [`Error::MessageAssembly`] in its place. Nor one with a piece of
+    /// its input lost to an [`Error::Parse`] or [`Error::Stream`], which the
+    /// same error follows.
     /// To dispatch, use [`with_message`] and take
     /// [`response::Message::tool_uses`] from the final [`Event::Message`].
     ///
+    /// [`ContentBlockStop`]: Event::ContentBlockStop
     /// [`Refusal`]: StopReason::Refusal
     /// [`StopSequence`]: StopReason::StopSequence
     /// [`MaxTokens`]: StopReason::MaxTokens
@@ -2212,22 +2403,35 @@ pub trait FilterExt:
     /// [`Text`] and tool-input JSON for completed elements of the outermost
     /// array (the [`Items`] shape). Elements are yielded the moment their
     /// closing byte arrives — before the block, let alone the message,
-    /// completes. All original events still pass through.
+    /// completes. A number or a literal has none, and waits for the comma or
+    /// bracket after it. All original events still pass through.
     ///
     /// # Note:
     /// - Text blocks are scanned unconditionally — call this when
     ///   [`output_config`] is set (the block is then guaranteed to be JSON).
     /// - Apply *upstream* of [`with_tool_use`] / [`with_message`], which
     ///   consume the input JSON deltas this scans.
+    /// - A call can come whole in its [`ContentBlockStart`], without deltas:
+    ///   its elements are yielded when it closes.
     /// - A block that ends mid-value (e.g. on [`MaxTokens`]) yields
-    ///   [`Error::JsonAssembly`].
+    ///   [`Error::JsonAssembly`], and so does a call cut off there, which the
+    ///   API never closes.
+    /// - Where a piece of a block is lost (an [`Error::Parse`] or
+    ///   [`Error::Stream`]), the same error follows, and the rest of the block
+    ///   is not scanned.
+    /// - Each block is scanned from its own start: when a model declines
+    ///   partway, the one after the [`Fallback`] begins the array again. Drop
+    ///   the elements of an earlier [`index`] then.
     ///
+    /// [`ContentBlockStart`]: Event::ContentBlockStart
     /// [`Text`]: Block::Text
     /// [`Items`]: crate::prompt::Items
     /// [`output_config`]: crate::Prompt::output_config
     /// [`with_tool_use`]: FilterExt::with_tool_use
     /// [`with_message`]: FilterExt::with_message
     /// [`MaxTokens`]: StopReason::MaxTokens
+    /// [`Fallback`]: Block::Fallback
+    /// [`index`]: Event::JsonObject::index
     fn with_json(
         self,
     ) -> impl futures::Stream<Item = Result<Event, Error>> + Send {
@@ -2235,18 +2439,46 @@ pub trait FilterExt:
             let stream = self;
             pin_mut!(stream);
 
-            // Scanner for the in-progress block, keyed by its index.
-            let mut scan: Option<(usize, ArrayScanner)> = None;
+            // The in-progress block.
+            let mut scan: Option<BlockScan> = None;
 
             while let Some(result) = stream.next().await {
+                // A call cut off at `max_tokens` is never closed: the turn
+                // just moves on.
+                if let Ok(
+                    Event::ContentBlockStart { .. }
+                    | Event::MessageDelta { .. }
+                    | Event::MessageStop,
+                ) = &result
+                    && let Some(scan) = scan.take()
+                {
+                    for item in scan.end(false) {
+                        yield item;
+                    }
+                }
+
                 match &result {
                     Ok(Event::ContentBlockStart { index, content_block }) => {
                         scan = match content_block {
-                            Block::Text { .. }
-                            | Block::ToolUse { .. }
-                            | Block::ServerToolUse { .. }
-                            | Block::McpToolUse { .. } => {
-                                Some((*index, ArrayScanner::default()))
+                            Block::Text { .. } => Some(BlockScan {
+                                index: *index,
+                                scanner: ArrayScanner::default(),
+                                input: None,
+                            }),
+                            Block::ToolUse { call }
+                            | Block::ServerToolUse { call }
+                            | Block::McpToolUse { call, .. } => {
+                                // `{}` is a call whose input is to come.
+                                let given = call
+                                    .input
+                                    .as_object()
+                                    .is_none_or(|input| !input.is_empty());
+                                Some(BlockScan {
+                                    index: *index,
+                                    scanner: ArrayScanner::default(),
+                                    input: given
+                                        .then(|| call.input.to_string()),
+                                })
                             }
                             _ => None,
                         };
@@ -2260,44 +2492,48 @@ pub trait FilterExt:
                             _ => None,
                         };
                         if let Some(chunk) = chunk
-                            && let Some((block, scanner)) = scan
+                            && let Some(scan) = scan
                                 .as_mut()
-                                .filter(|(block, _)| block == index)
+                                .filter(|scan| scan.index == *index)
                         {
-                            match scanner.feed(chunk) {
-                                Ok(values) => for value in values {
-                                    yield Ok(Event::JsonObject {
-                                        index: *block,
-                                        value,
-                                    });
-                                },
-                                Err(error) => {
-                                    yield Err(Error::JsonAssembly {
-                                        message: format!(
-                                            "Array element does not parse: {error}"
-                                        ).into(),
-                                        index: *block,
-                                    });
-                                }
+                            for item in scan.feed(chunk) {
+                                yield item;
                             }
                         }
                     }
-                    Ok(Event::ContentBlockStop { index, .. }) => {
-                        if let Some((block, scanner)) =
-                            scan.take_if(|(block, _)| block == index)
-                            && scanner.is_truncated()
+                    Ok(Event::ContentBlockStop { index, incomplete }) => {
+                        let closed = *incomplete != Some(true);
+                        if let Some(scan) =
+                            scan.take_if(|scan| scan.index == *index)
                         {
-                            yield Err(Error::JsonAssembly {
-                                message: "Block ended mid-JSON \
-                                    (truncated output?)".into(),
-                                index: block,
-                            });
+                            for item in scan.end(closed) {
+                                yield item;
+                            }
                         }
                     }
                     _ => {}
                 }
 
+                // Which says all there is to say of the block, too.
+                if matches!(result, Err(Error::Unfinished)) {
+                    scan = None;
+                }
+                let lost = result.as_ref().is_err_and(is_loss);
                 yield result;
+
+                // What was lost could be a piece of the JSON.
+                if lost && let Some(scan) = scan.take() {
+                    yield Err(Error::JsonAssembly {
+                        message: "part of the stream was lost inside the \
+                            block: the rest of it is not scanned".into(),
+                        index: scan.index,
+                    });
+                }
+            }
+
+            // The stream ended inside the block.
+            for item in scan.into_iter().flat_map(|scan| scan.end(false)) {
+                yield item;
             }
         }
     }
@@ -2308,6 +2544,13 @@ pub trait FilterExt:
     /// [`Items<T>`] so every element is guaranteed by the schema to be a
     /// `T`.
     ///
+    /// With [`fallbacks`], elements can repeat after an
+    /// [`Error::JsonAssembly`], and nothing here says from where: use
+    /// [`with_json`], whose events have an index, or the assembled message's
+    /// [`json`].
+    ///
+    /// [`fallbacks`]: crate::Prompt::fallbacks
+    /// [`json`]: response::Message::json
     /// [`with_json`]: FilterExt::with_json
     /// [`Prompt::structured_output`]: crate::Prompt::structured_output
     /// [`Items<T>`]: crate::prompt::Items
@@ -2428,6 +2671,14 @@ pub(crate) mod tests {
             literal(
                 r#"{"type":"json_assembly",
                     "message":"JSON assembly error: cut off","index":2}"#
+            )
+        );
+
+        assert_eq!(
+            shape(Error::Unfinished),
+            literal(
+                r#"{"type":"unfinished",
+                    "message":"The stream ended before `message_stop`: the message is cut short"}"#
             )
         );
     }
@@ -2842,6 +3093,33 @@ pub(crate) mod tests {
         assert_eq!(errors[1].status(), std::num::NonZeroU16::new(529));
     }
 
+    /// A clonable sink so the bytes survive `record` consuming it.
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>);
+    impl futures::io::AsyncWrite for SharedBuf {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().0.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context,
+        ) -> Poll<std::io::Result<()>> {
+            self.0.lock().unwrap().1 = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
     /// `record(replay(fixture))` reproduces the file byte-for-byte: the
     /// recorder's wrapper concatenation is the exact inverse of `replay`'s
     /// unwrap slicing, both pure text — no trip through the crate's own
@@ -2853,33 +3131,6 @@ pub(crate) mod tests {
         const FIXTURE: &str = include_str!(
             "../test/data/system_after_server_tool.sse.stream.jsonl"
         );
-
-        /// A clonable sink so the bytes survive `record` consuming it.
-        #[derive(Clone, Default)]
-        struct SharedBuf(std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>);
-        impl futures::io::AsyncWrite for SharedBuf {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut std::task::Context,
-                buf: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                self.0.lock().unwrap().0.extend_from_slice(buf);
-                Poll::Ready(Ok(buf.len()))
-            }
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut std::task::Context,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn poll_close(
-                self: Pin<&mut Self>,
-                _cx: &mut std::task::Context,
-            ) -> Poll<std::io::Result<()>> {
-                self.0.lock().unwrap().1 = true;
-                Poll::Ready(Ok(()))
-            }
-        }
 
         let sink = SharedBuf::default();
         let stream = Stream::replay(FIXTURE).record(sink.clone());
@@ -3015,15 +3266,24 @@ pub(crate) mod tests {
     // `test/data/incremental/` split mid-token, so feeds here split at the
     // nastiest spots (mid-escape, mid-number) on purpose.
 
+    /// The elements a chunk completes, all of which parse.
+    fn fed(scanner: &mut ArrayScanner, chunk: &str) -> Vec<serde_json::Value> {
+        scanner
+            .feed(chunk)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect()
+    }
+
     #[test]
     fn test_array_scanner_split_mid_escape() {
         let mut scanner = ArrayScanner::default();
         // First chunk ends on a pending escape inside a string element.
-        let out = scanner.feed(r#"["a\"#).unwrap();
+        let out = fed(&mut scanner, r#"["a\"#);
         assert!(out.is_empty());
-        let out = scanner.feed(r#""x", 42"#).unwrap();
+        let out = fed(&mut scanner, r#""x", 42"#);
         assert_eq!(out, vec![serde_json::json!("a\"x")]);
-        let out = scanner.feed(r#"]"#).unwrap();
+        let out = fed(&mut scanner, r#"]"#);
         assert_eq!(out, vec![serde_json::json!(42)]);
         assert!(!scanner.is_truncated());
     }
@@ -3033,9 +3293,7 @@ pub(crate) mod tests {
         let mut scanner = ArrayScanner::default();
         // Elements that are themselves arrays and objects; trailing root
         // fields after the target array are ignored.
-        let out = scanner
-            .feed(r#"{"items":[[1,2],{"a":[3]}],"x":1}"#)
-            .unwrap();
+        let out = fed(&mut scanner, r#"{"items":[[1,2],{"a":[3]}],"x":1}"#);
         assert_eq!(
             out,
             vec![serde_json::json!([1, 2]), serde_json::json!({"a": [3]})]
@@ -3046,7 +3304,7 @@ pub(crate) mod tests {
     #[test]
     fn test_array_scanner_targets_first_array_only() {
         let mut scanner = ArrayScanner::default();
-        let out = scanner.feed(r#"{"a":[1],"b":[2]}"#).unwrap();
+        let out = fed(&mut scanner, r#"{"a":[1],"b":[2]}"#);
         assert_eq!(out, vec![serde_json::json!(1)]);
         assert!(!scanner.is_truncated());
     }
@@ -3056,9 +3314,10 @@ pub(crate) mod tests {
         let mut scanner = ArrayScanner::default();
         // A plain object — the common non-list tool input. Nothing to emit,
         // nothing truncated. The nested array is too deep to target.
-        let out = scanner
-            .feed(r#"{"location": {"coords": [1, 2]}, "unit": "C"}"#)
-            .unwrap();
+        let out = fed(
+            &mut scanner,
+            r#"{"location": {"coords": [1, 2]}, "unit": "C"}"#,
+        );
         assert!(out.is_empty());
         assert!(!scanner.is_truncated());
     }
@@ -3066,7 +3325,7 @@ pub(crate) mod tests {
     #[test]
     fn test_array_scanner_truncated() {
         let mut scanner = ArrayScanner::default();
-        let out = scanner.feed(r#"{"items":[{"a":1},{"b""#).unwrap();
+        let out = fed(&mut scanner, r#"{"items":[{"a":1},{"b""#);
         assert_eq!(out, vec![serde_json::json!({"a": 1})]);
         assert!(scanner.is_truncated());
     }
@@ -3074,9 +3333,9 @@ pub(crate) mod tests {
     #[test]
     fn test_array_scanner_unicode() {
         let mut scanner = ArrayScanner::default();
-        let out = scanner.feed(r#"{ "items" : [ "héllo 🌍" ,"#).unwrap();
+        let out = fed(&mut scanner, r#"{ "items" : [ "héllo 🌍" ,"#);
         assert_eq!(out, vec![serde_json::json!("héllo 🌍")]);
-        let out = scanner.feed(r#" {"emoji": "🦀"} ] }"#).unwrap();
+        let out = fed(&mut scanner, r#" {"emoji": "🦀"} ] }"#);
         assert_eq!(out, vec![serde_json::json!({"emoji": "🦀"})]);
         assert!(!scanner.is_truncated());
     }
@@ -3291,7 +3550,16 @@ pub(crate) mod tests {
                 .with_message_ip(&mut message)
                 .collect()
                 .await;
-            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            // Only a stream with no end is an error, at its end.
+            let errors: Vec<_> =
+                results.iter().filter_map(|r| r.as_ref().err()).collect();
+            match tail {
+                [] => {
+                    assert!(matches!(errors[..], [Error::Unfinished]));
+                    assert!(results.last().unwrap().is_err());
+                }
+                _ => assert!(errors.is_empty(), "{errors:?}"),
+            }
             assert!(!results.iter().flatten().any(Event::is_tool_use));
             // The finished turn, or what assembled before the stream ended.
             let message = results
@@ -3511,7 +3779,8 @@ pub(crate) mod tests {
                 Some(r#"{"a": [{"b": null}, {}]}"#),
             ),
             (r#"{"a": true"#, Some(r#"{"a": true}"#)),
-            // A trailing scalar is a completed member, as in the twin.
+            // A trailing scalar is a completed member, as in the twin. Of an
+            // eager tool it may not be, which `Event::Message` says.
             (
                 r#"{"path": "x", "line": 42"#,
                 Some(r#"{"path": "x", "line": 42}"#),
@@ -4796,5 +5065,506 @@ pub(crate) mod tests {
         };
         assert_eq!(error.request_id(), Some("req_1"));
         assert_eq!(error.error_code(), Some(&"x".into()));
+    }
+
+    /// A synthetic turn as a recording: `message_start`, then `events`.
+    fn turn(events: &[String]) -> String {
+        const START: &str = r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-haiku-4-5","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1},"content":[],"stop_reason":null}}"#;
+        std::iter::once(START)
+            .chain(events.iter().map(String::as_str))
+            .map(|event| format!("{{\"Ok\":{event}}}\n"))
+            .collect()
+    }
+
+    fn block_start(index: usize, block: &str) -> String {
+        format!(
+            r#"{{"type":"content_block_start","index":{index},"content_block":{block}}}"#
+        )
+    }
+
+    fn text_start(index: usize) -> String {
+        block_start(index, r#"{"type":"text","text":""}"#)
+    }
+
+    /// The start of a call `toolu_1` of `f`, with this `input`.
+    fn call_start(index: usize, input: &str) -> String {
+        block_start(
+            index,
+            &format!(
+                r#"{{"type":"tool_use","id":"toolu_1","name":"f","input":{input}}}"#
+            ),
+        )
+    }
+
+    fn text(index: usize, text: &str) -> String {
+        let text = serde_json::to_string(text).unwrap();
+        format!(
+            r#"{{"type":"content_block_delta","index":{index},"delta":{{"type":"text_delta","text":{text}}}}}"#
+        )
+    }
+
+    fn input(index: usize, json: &str) -> String {
+        let json = serde_json::to_string(json).unwrap();
+        format!(
+            r#"{{"type":"content_block_delta","index":{index},"delta":{{"type":"input_json_delta","partial_json":{json}}}}}"#
+        )
+    }
+
+    fn block_stop(index: usize) -> String {
+        format!(r#"{{"type":"content_block_stop","index":{index}}}"#)
+    }
+
+    /// `message_delta` with this `stop_reason`, then `message_stop`.
+    fn stopped(reason: &str) -> [String; 2] {
+        [
+            format!(
+                r#"{{"type":"message_delta","delta":{{"stop_reason":"{reason}","stop_sequence":null}}}}"#
+            ),
+            r#"{"type":"message_stop"}"#.into(),
+        ]
+    }
+
+    /// The elements [`FilterExt::json_items`] yields, and its errors.
+    fn numbers(jsonl: &str) -> (Vec<u32>, Vec<Error>) {
+        let items: Vec<Result<u32, Error>> = futures::executor::block_on(
+            Stream::replay(jsonl).json_items().collect(),
+        );
+        let (ok, err): (Vec<_>, Vec<_>) =
+            items.into_iter().partition(Result::is_ok);
+        (
+            ok.into_iter().map(Result::unwrap).collect(),
+            err.into_iter().map(Result::unwrap_err).collect(),
+        )
+    }
+
+    /// A call cut off at `max_tokens` is never closed on the wire, and is
+    /// still an error: a list cut short must not look whole.
+    #[test]
+    fn json_of_a_clipped_call_is_an_error() {
+        let [delta, stop] = stopped("max_tokens");
+        // Cut off in the list, before it, and before any input.
+        for (pieces, items) in [
+            (&[r#"{"items":[1,2,"#, "3"][..], &[1, 2][..]),
+            (&[r#"{"items""#], &[]),
+            (&[""], &[]),
+            (&[], &[]),
+        ] {
+            let mut events = vec![call_start(0, "{}")];
+            events.extend(pieces.iter().map(|piece| input(0, piece)));
+            events.extend([delta.clone(), stop.clone()]);
+            let (ok, errors) = numbers(&turn(&events));
+            assert_eq!(ok, items, "{pieces:?}");
+            assert!(
+                matches!(errors[..], [Error::JsonAssembly { index: 0, .. }]),
+                "{pieces:?}: {errors:?}"
+            );
+        }
+
+        // As in a text block, which is closed.
+        let events = [
+            text_start(0),
+            text(0, r#"{"items":[1,2,3"#),
+            block_stop(0),
+            delta.clone(),
+            stop.clone(),
+        ];
+        let (ok, errors) = numbers(&turn(&events));
+        assert_eq!(ok, [1, 2]);
+        assert!(matches!(errors[..], [Error::JsonAssembly { index: 0, .. }]));
+
+        // The captures: the error comes before the event that ends the turn,
+        // and the message still assembles.
+        let captured = [
+            sse_jsonl(include_str!(
+                "../test/data/stop/clip_tool.sse.stream.txt"
+            )),
+            sse_jsonl(include_str!(
+                "../test/data/stop/clip_long_tool.sse.stream.txt"
+            )),
+            include_str!(
+                "../test/data/fields/eager_tool_clip.sse.stream.jsonl"
+            )
+            .to_owned(),
+        ];
+        for jsonl in captured {
+            let events: Vec<_> = futures::executor::block_on(
+                Stream::replay(&jsonl).with_json().with_message().collect(),
+            );
+            let error = events
+                .iter()
+                .position(|e| matches!(e, Err(Error::JsonAssembly { .. })))
+                .expect("the clip is told");
+            assert!(matches!(
+                events[error + 1],
+                Ok(Event::MessageDelta { .. })
+            ));
+            assert_eq!(events.iter().filter(|e| e.is_err()).count(), 1);
+            assert!(events.iter().flatten().any(Event::is_message));
+        }
+
+        // Whole, though never closed.
+        let events = [
+            call_start(0, "{}"),
+            input(0, r#"{"items":[1]}"#),
+            delta,
+            stop,
+        ];
+        let (ok, errors) = numbers(&turn(&events));
+        assert_eq!(ok, [1]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// An `input_json_delta` and a block's start that don't parse.
+    const BAD_INPUT: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":null}}"#;
+    const BAD_START: &str = r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":null}}"#;
+
+    /// A piece of the input that doesn't parse takes the call with it: what
+    /// is left could be a call the model never made.
+    #[test]
+    fn a_lost_piece_of_input_drops_the_call() {
+        let [delta, stop] = stopped("tool_use");
+        let jsonl = turn(&[
+            call_start(0, "{}"),
+            input(0, r#"{"path":"/home/me/"#),
+            BAD_INPUT.into(),
+            input(0, r#"","force":true}"#),
+            block_stop(0),
+            delta,
+            stop,
+        ]);
+        let events: Vec<_> = futures::executor::block_on(
+            Stream::replay(&jsonl).with_message().collect(),
+        );
+        let errors: Vec<_> =
+            events.iter().filter_map(|e| e.as_ref().err()).collect();
+        let [Error::Parse { .. }, Error::MessageAssembly { message, .. }] =
+            errors[..]
+        else {
+            panic!("{errors:?}");
+        };
+        assert!(message.contains("`toolu_1` of `f`"), "{message}");
+        assert!(!events.iter().flatten().any(Event::is_tool_use));
+        let message = assembled_from(Stream::replay(&jsonl));
+        assert!(message.inner.content.is_empty());
+
+        // An error the API sends takes the place of nothing.
+        let jsonl = jsonl.replace(
+            &format!("{{\"Ok\":{BAD_INPUT}}}"),
+            r#"{"Err":{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}}"#,
+        );
+        let message = assembled_from(Stream::replay(&jsonl));
+        assert_eq!(message.tool_uses().count(), 1);
+    }
+
+    /// The same for the elements of a list: what follows a lost piece isn't
+    /// scanned, which is said.
+    #[test]
+    fn a_lost_piece_of_json_ends_the_scan() {
+        let [delta, stop] = stopped("tool_use");
+        let jsonl = turn(&[
+            call_start(0, "{}"),
+            input(0, r#"{"items":[1,2"#),
+            BAD_INPUT.into(),
+            input(0, r#"3,4]}"#),
+            block_stop(0),
+            delta,
+            stop,
+        ]);
+        let (ok, errors) = numbers(&jsonl);
+        assert_eq!(ok, [1]);
+        assert!(
+            matches!(
+                errors[..],
+                [Error::Parse { .. }, Error::JsonAssembly { index: 0, .. }]
+            ),
+            "{errors:?}"
+        );
+    }
+
+    /// The deltas of a block whose start was lost don't end up in the block
+    /// before it. Said once.
+    #[test]
+    fn a_delta_for_another_block_is_refused() {
+        let [delta, stop] = stopped("end_turn");
+        let jsonl = turn(&[
+            text_start(0),
+            text(0, "A"),
+            block_stop(0),
+            BAD_START.into(),
+            text(1, "B"),
+            text(1, "C"),
+            r#"{"type":"content_block_stop","index":1,"incomplete":true}"#
+                .into(),
+            text_start(2),
+            text(2, "D"),
+            block_stop(2),
+            delta,
+            stop,
+        ]);
+        let events: Vec<_> = futures::executor::block_on(
+            Stream::replay(&jsonl).with_message().collect(),
+        );
+        let errors: Vec<_> =
+            events.iter().filter_map(|e| e.as_ref().err()).collect();
+        assert!(
+            matches!(
+                errors[..],
+                [
+                    Error::Parse { .. },
+                    Error::MessageAssembly { delta: Some(_), .. }
+                ]
+            ),
+            "{errors:?}"
+        );
+        let message = assembled_from(Stream::replay(&jsonl));
+        let texts: Vec<_> = message
+            .inner
+            .content
+            .iter()
+            .map(|block| block.to_string())
+            .collect();
+        assert_eq!(texts, ["A", "D"]);
+    }
+
+    /// A stream that ends before `message_stop` ends in an error, whichever
+    /// way it is read, and the recording is closed by then.
+    #[test]
+    fn an_early_end_is_an_error() {
+        use futures::executor::block_on;
+
+        let [delta, stop] = stopped("end_turn");
+        let whole =
+            [text_start(0), text(0, "half"), block_stop(0), delta, stop];
+        let jsonl = turn(&whole);
+        assert_eq!(
+            block_on(Stream::replay(&jsonl).text().try_collect::<String>())
+                .unwrap(),
+            "half"
+        );
+
+        // Cut anywhere, before the first event included.
+        let lines: Vec<&str> = jsonl.lines().collect();
+        for n in 0..lines.len() {
+            let cut = lines[..n].join("\n");
+            let events: Vec<_> = block_on(Stream::replay(&cut).collect());
+            assert_eq!(events.len(), n + 1);
+            assert!(matches!(events[n], Err(Error::Unfinished)), "{events:?}");
+            assert!(events[..n].iter().all(Result::is_ok));
+            let text =
+                block_on(Stream::replay(&cut).text().try_collect::<String>());
+            assert!(matches!(text, Err(Error::Unfinished)), "{text:?}");
+            let deltas =
+                block_on(Stream::replay(&cut).deltas().collect::<Vec<_>>());
+            assert!(matches!(deltas.last(), Some(Err(Error::Unfinished))));
+        }
+
+        // An error at the end says so itself.
+        let failed = format!(
+            "{}\n{}",
+            lines[..3].join("\n"),
+            r#"{"Err":{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}}"#
+        );
+        let events: Vec<_> = block_on(Stream::replay(&failed).collect());
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[3], Err(Error::Anthropic { .. })));
+
+        // Through `json_items`, one error is enough.
+        let list = turn(&[text_start(0), text(0, r#"{"items":[1,2,"#)]);
+        let (ok, errors) = numbers(&list);
+        assert_eq!(ok, [1, 2]);
+        assert!(matches!(errors[..], [Error::Unfinished]), "{errors:?}");
+    }
+
+    /// Every stop that clips a turn explains a call left open, not
+    /// `max_tokens` alone. Synthetic: no capture has the others in a call.
+    #[test]
+    fn every_clip_keeps_the_open_call() {
+        for reason in [
+            "max_tokens",
+            "model_context_window_exceeded",
+            "server_timeout",
+        ] {
+            let [delta, stop] = stopped(reason);
+            let message = assembled_from(Stream::replay(&turn(&[
+                call_start(0, "{}"),
+                input(0, r#"{"path":"a""#),
+                delta,
+                stop,
+            ])));
+            assert_eq!(message.disposition(), response::Disposition::Clipped);
+            assert_eq!(message.tool_uses().count(), 0, "{reason}");
+            let [Block::ToolUse { call }] = &message.inner.content[..] else {
+                panic!("{reason}: {:?}", message.inner.content);
+            };
+            assert_eq!(call.input["path"], "a");
+        }
+    }
+
+    /// What a scan yields doesn't depend on how the text was split: the
+    /// elements before a bad one come first.
+    #[test]
+    fn elements_before_a_bad_one_are_kept() {
+        let [delta, stop] = stopped("end_turn");
+        for pieces in [&["[1,2,x,4]"][..], &["[1,", "2,", "x,4]"]] {
+            let mut events = vec![text_start(0)];
+            events.extend(pieces.iter().map(|piece| text(0, piece)));
+            events.extend([block_stop(0), delta.clone(), stop.clone()]);
+            let (ok, errors) = numbers(&turn(&events));
+            assert_eq!(ok, [1, 2], "{pieces:?}");
+            assert!(
+                matches!(errors[..], [Error::JsonAssembly { index: 0, .. }]),
+                "{errors:?}"
+            );
+        }
+    }
+
+    /// A string, object or array is yielded with its own closing byte; a
+    /// number or literal only when a delimiter shows that it has ended.
+    #[test]
+    fn test_array_scanner_yields_at_the_closing_byte() {
+        let mut scanner = ArrayScanner::default();
+        for (chunk, element) in [
+            (r#"{"items":[{"n":[1]"#, None),
+            ("}", Some(r#"{"n":[1]}"#)),
+            (" ,", None),
+            (r#""a"#, None),
+            (r#"""#, Some(r#""a""#)),
+            (",[2", None),
+            ("]", Some("[2]")),
+            (",1", None),
+            ("0", None),
+            (",", Some("10")),
+            ("true", None),
+            ("\n", None),
+            ("]}", Some("true")),
+        ] {
+            let element: Vec<serde_json::Value> = element
+                .map(|json| serde_json::from_str(json).unwrap())
+                .into_iter()
+                .collect();
+            assert_eq!(fed(&mut scanner, chunk), element, "{chunk}");
+        }
+        assert!(!scanner.is_truncated());
+
+        // Something between an element and its comma is still an error.
+        for json in [r#"[{"a":1}{"b":2}]"#, r#"["a"b,"c"]"#, "[[1] 2]"] {
+            let mut scanner = ArrayScanner::default();
+            let out = scanner.feed(json);
+            assert_eq!(out.len(), 2, "{json}: {out:?}");
+            assert!(out[1].is_err(), "{json}");
+        }
+    }
+
+    /// A call can arrive whole in its start, as in `ptc.sse.stream.jsonl`:
+    /// its elements are yielded all the same. Deltas replace that input.
+    #[test]
+    fn json_of_a_call_whole_at_its_start_is_scanned() {
+        let [delta, stop] = stopped("tool_use");
+        let start = call_start(0, r#"{"items":[1,2]}"#);
+        for (pieces, items) in [
+            (&[][..], &[1, 2][..]),
+            (&[""], &[1, 2]),
+            (&[r#"{"items":[3]}"#], &[3]),
+        ] {
+            let mut events = vec![start.clone()];
+            events.extend(pieces.iter().map(|piece| input(0, piece)));
+            events.extend([block_stop(0), delta.clone(), stop.clone()]);
+            let (ok, errors) = numbers(&turn(&events));
+            assert_eq!(ok, items, "{pieces:?}");
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        // A call with no arguments is no error either.
+        let events = [call_start(0, "{}"), block_stop(0), delta, stop];
+        let (ok, errors) = numbers(&turn(&events));
+        assert!(ok.is_empty() && errors.is_empty(), "{errors:?}");
+    }
+
+    /// A writer with no room left ends the recording, not the stream.
+    #[test]
+    fn a_full_writer_stops_the_recording_only() {
+        let (done, finished) = std::sync::mpsc::channel();
+        // In a thread, as the bug was to never return.
+        std::thread::spawn(move || {
+            let full = futures::io::Cursor::new(vec![0; 16].into_boxed_slice());
+            let fixture = include_str!("../test/data/text.sse.stream.jsonl");
+            let events: Vec<_> = futures::executor::block_on(
+                Stream::replay(fixture).record(full).collect(),
+            );
+            done.send((events.len(), fixture.lines().count())).unwrap();
+        });
+        let (events, lines) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the stream ends");
+        assert_eq!(events, lines);
+    }
+
+    /// An event sent as several `data:` lines is recorded as one line, and
+    /// replays as it was received: a newline in a string is an error in both.
+    #[test]
+    fn a_payload_of_several_lines_is_recorded_as_one() {
+        for (data, parses) in [
+            ("{\n\"type\":\n\"ping\"\n}", true),
+            ("{\"type\":\"pi\nng\"}", false),
+        ] {
+            let live = Stream::new(futures::stream::iter([Ok(sse::Event {
+                data: data.into(),
+                ..Default::default()
+            })]));
+            let sink = SharedBuf::default();
+            let events: Vec<_> = futures::executor::block_on(
+                live.record(sink.clone()).collect(),
+            );
+            assert_eq!(events[0].is_ok(), parses);
+
+            let recording =
+                String::from_utf8(sink.0.lock().unwrap().0.clone()).unwrap();
+            assert_eq!(recording.lines().count(), 1, "{recording:?}");
+            let again: Vec<_> = futures::executor::block_on(
+                Stream::replay(&recording).collect(),
+            );
+            assert_eq!(again.len(), events.len());
+            assert_eq!(again[0].is_ok(), parses, "{again:?}");
+        }
+    }
+
+    /// Assembling takes the stop of a call, which its event stands in for,
+    /// and of no other block.
+    #[test]
+    fn other_blocks_keep_their_stops() {
+        let [delta, stop] = stopped("tool_use");
+        let jsonl = turn(&[
+            text_start(0),
+            text(0, "Hi"),
+            block_stop(0),
+            call_start(1, "{}"),
+            input(1, "{}"),
+            block_stop(1),
+            text_start(2),
+            block_stop(2),
+            delta,
+            stop,
+        ]);
+        let stops = |events: Vec<Event>| -> Vec<usize> {
+            events
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::ContentBlockStop { index, .. } => Some(index),
+                    _ => None,
+                })
+                .collect()
+        };
+        let shown = Stream::replay(&jsonl).with_tool_use().try_collect();
+        let shown = futures::executor::block_on(shown).unwrap();
+        assert_eq!(stops(shown), [0, 2]);
+        let whole = Stream::replay(&jsonl).with_message().try_collect();
+        let whole = futures::executor::block_on(whole).unwrap();
+        assert_eq!(stops(whole), [0, 2]);
+
+        // A prompt takes them too.
+        let mut prompt = Prompt::user("Go.");
+        let events = Stream::replay(&jsonl).with_tool_use();
+        futures::executor::block_on(prompt.extend(events)).unwrap();
+        assert_eq!(prompt.messages[1].content.len(), 3);
     }
 }

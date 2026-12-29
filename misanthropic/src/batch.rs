@@ -958,7 +958,7 @@ impl<P> std::fmt::Debug for Pending<P> {
 ///     match client.batch_poll(pending).await {
 ///         Ok(batch) => return Ok(batch),
 ///         Err(misanthropic::batch::Error { client_error, pending: batch }) => {
-///             if !is_transient(&client_error) {
+///             if !client_error.is_retryable() {
 ///                 // Give the batch back to the caller rather than lose it.
 ///                 return Err(misanthropic::batch::Error { client_error, pending: batch });
 ///             }
@@ -967,8 +967,6 @@ impl<P> std::fmt::Debug for Pending<P> {
 ///     }
 /// }
 /// # }
-/// # #[cfg(feature = "batch")]
-/// # fn is_transient(_: &misanthropic::client::Error) -> bool { true }
 /// ```
 #[derive(thiserror::Error)]
 #[error("{client_error}")]
@@ -1437,14 +1435,27 @@ enum BatchResultRepr<'a> {
     Canceled,
     Expired,
     Succeeded { message: &'a response::Message },
-    Errored { error: ErrorEnvelope<'a> },
+    Errored { error: ErrorEnvelope },
 }
 
 /// The `{"type": "error", "error": …}` an errored result's error comes in.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
-enum ErrorEnvelope<'a> {
-    Error { error: &'a client::AnthropicError },
+enum ErrorEnvelope {
+    Error {
+        /// Without its request id, which goes beside it.
+        error: client::AnthropicErrorWire,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<Cow<'static, str>>,
+    },
+}
+
+impl From<&client::AnthropicError> for ErrorEnvelope {
+    fn from(error: &client::AnthropicError) -> Self {
+        let mut error = client::AnthropicErrorWire::from(error);
+        let request_id = error.request_id.take();
+        Self::Error { error, request_id }
+    }
 }
 
 impl Serialize for BatchResult {
@@ -1457,7 +1468,7 @@ impl Serialize for BatchResult {
             Self::Expired => BatchResultRepr::Expired,
             Self::Ok(message) => BatchResultRepr::Succeeded { message },
             Self::Error(error) => BatchResultRepr::Errored {
-                error: ErrorEnvelope::Error { error },
+                error: error.into(),
             },
             Self::Unknown(value) => return value.serialize(serializer),
         }
@@ -1868,6 +1879,7 @@ mod tests {
             client_error: client::Error::NonJsonResponse {
                 status: 503,
                 body: "upstream connect error".to_string(),
+                retry_after: None,
             },
             pending,
         };
@@ -1976,7 +1988,7 @@ mod tests {
                 id: PENDING_ID.into(),
                 kind: None,
                 inner: Content::from("Hello roboto!").into(),
-                model: model::Model::Anthropic(model::Id::Haiku30),
+                model: model::Model::Anthropic(model::Id::Haiku45),
                 stop_reason: None,
                 stop_sequence: Some("potato".into()),
                 stop_details: None,
@@ -2175,7 +2187,7 @@ mod tests {
             id: PENDING_ID.into(),
             kind: None,
             inner: Content::from("Hello roboto!").into(),
-            model: model::Model::Anthropic(model::Id::Haiku30),
+            model: model::Model::Anthropic(model::Id::Haiku45),
             stop_reason: None,
             stop_sequence: Some("potato".into()),
             stop_details: None,
@@ -2473,5 +2485,37 @@ mod tests {
         assert!(ready.iter_missing().all(|(missing, _)| missing != id));
         assert_eq!(ready.meta().id, PENDING_ID);
         assert_eq!(ready.as_ref(), PENDING_ID);
+    }
+
+    /// The request id is the envelope's, on the way out too.
+    #[test]
+    fn an_errored_result_keeps_its_request_id_on_the_envelope() {
+        let result: BatchResult = crate::utils::roundtrip(
+            r#"{"type":"errored","error":{"type":"error",
+                "error":{"type":"overloaded_error","message":"m"},
+                "request_id":"req_1"}}"#,
+        );
+        let BatchResult::Error(error) = result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert_eq!(error.request_id(), Some("req_1"));
+    }
+
+    /// How long to wait is kept for an error of any kind, as it is outside of
+    /// a batch.
+    #[test]
+    fn an_errored_result_keeps_its_retry_after() {
+        for kind in ["api_error", "overloaded_error", "teapot_error"] {
+            let result: BatchResult = crate::utils::roundtrip(&format!(
+                r#"{{"type":"errored","error":{{"type":"error",
+                    "error":{{"type":"{kind}","message":"m",
+                              "retry_after":30}}}}}}"#,
+            ));
+            let BatchResult::Error(error) = result else {
+                panic!("expected an error, got {result:?}");
+            };
+            let wait = std::time::Duration::from_secs(30);
+            assert_eq!(error.retry_after(), Some(wait), "{kind}");
+        }
     }
 }
