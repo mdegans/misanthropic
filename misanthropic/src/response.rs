@@ -172,7 +172,7 @@ mod tests {
                     prompt::message::markers::Assistant,
                     CONTENT,
                 ),
-                model: crate::Id::Sonnet35.into(),
+                model: crate::Id::Haiku45.into(),
                 stop_reason: None,
                 stop_sequence: None,
                 stop_details: None,

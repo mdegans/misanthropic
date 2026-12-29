@@ -273,15 +273,21 @@ pub fn Chat() -> Element {
                             let content = input_buffer.read().to_string();
                             if !content.trim().is_empty() {
                                 let mut message = UserMessage::from(content);
-                                message.extend(attachments.write().drain(..));
+                                // Kept until the backend has them.
+                                let attached = attachments.read().clone();
+                                let sent = attached.len();
+                                message.extend(attached);
                                 match CLIENT.read().send(message).await {
                                     Ok(()) => {
                                         input_buffer.write().clear();
+                                        attachments.write().drain(..sent);
                                         notice.set(None);
                                     }
                                     Err(e) => {
-                                        connected.set(false);
+                                        // Whether the backend is there is
+                                        // for the event stream to say.
                                         log::error!("Failed to send message: {e}");
+                                        notice.set(Some(format!("Not sent: {e}")));
                                     }
                                 }
                             }

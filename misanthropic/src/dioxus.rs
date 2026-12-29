@@ -416,11 +416,16 @@ impl IntoElement for &Block {
                     })
                 }
                 opts::ToolUse::Show { show_name, class } => {
-                    rsx!(code {
-                        lang: "json",
-                        class: class.as_ref(),
-                        {serde_json::to_string_pretty(call).unwrap()}
-                    })
+                    rsx!(
+                        {show_name.map(
+                            |level| level.element(call.name.clone())
+                        )}
+                        code {
+                            lang: "json",
+                            class: class.as_ref(),
+                            {serde_json::to_string_pretty(call).unwrap()}
+                        }
+                    )
                 }
             },
             Block::ToolResult { result } => match &opts.tool_result {
@@ -947,6 +952,7 @@ mod tests {
         assert!(html.contains("hmm"));
         assert!(html.contains("Anthropic redacted a thought."));
         assert!(html.contains("print(1)"));
+        assert!(html.contains("<h2>python</h2>"), "a tool's name: {html}");
         assert!(html.contains("tool-ok"));
         assert!(html.contains("tool-error"));
         assert!(html.contains("Traceback"));

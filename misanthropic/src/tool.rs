@@ -11,7 +11,12 @@ mod toolbox;
 pub use toolbox::ToolBox;
 
 mod mcp;
-#[cfg(any(feature = "log", feature = "markdown", test))]
+#[cfg(any(
+    feature = "client",
+    feature = "log",
+    feature = "markdown",
+    test
+))]
 pub(crate) use mcp::redact_url;
 pub use mcp::{McpServer, McpTool, McpToolConfig, McpToolListing, McpToolset};
 
@@ -2870,12 +2875,15 @@ impl MethodBuilder {
             self.tool.schema = ObjectSchema::default().into_value();
         }
 
-        // Add the property
-        if let Some(properties) = self
-            .tool
-            .schema
-            .get_mut("properties")
-            .and_then(|p| p.as_object_mut())
+        // Either key can be missing from a `schema` of the caller's. One of
+        // the wrong type is for `build` to refuse.
+        let Some(schema) = self.tool.schema.as_object_mut() else {
+            return self;
+        };
+        if let Some(properties) = schema
+            .entry("properties")
+            .or_insert_with(|| serde_json::Map::new().into())
+            .as_object_mut()
         {
             properties.insert(
                 name.to_string(),
@@ -2886,16 +2894,13 @@ impl MethodBuilder {
                 .into_value(),
             );
         }
-
-        // Add to required array if needed
         if required
-            && let Some(required_array) = self
-                .tool
-                .schema
-                .get_mut("required")
-                .and_then(|r| r.as_array_mut())
+            && let Some(names) = schema
+                .entry("required")
+                .or_insert_with(|| Vec::<String>::new().into())
+                .as_array_mut()
         {
-            required_array.push(serde_json::Value::String(name.to_string()));
+            names.push(name.into());
         }
 
         self
@@ -3538,8 +3543,11 @@ pub struct Use {
     /// tool, send a [`tool::Result`](crate::tool::Result) — with two caveats:
     /// the user turn answering it must contain **only** `tool_result` blocks
     /// (no trailing text; the API rejects a mix), and you must resume the same
-    /// container via [`Prompt::container`](crate::Prompt::container) before it
-    /// idles out. See [`ServerMethodDef::code_execution`].
+    /// container via [`Prompt::container`](crate::Prompt::container) within
+    /// about 4 minutes of the call, when it [times out]. See
+    /// [`ServerMethodDef::code_execution`].
+    ///
+    /// [times out]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling#container-lifecycle>
     ///
     /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3839,7 +3847,8 @@ pub enum Status {
 struct ResultRepr<'a> {
     /// Unique Id for this tool call.
     tool_use_id: Cow<'a, str>,
-    /// Output of the tool.
+    /// Output of the tool. Absent means there is none.
+    #[serde(default = "no_output")]
     content: Cow<'a, Content>,
     /// Is the result an error message? Absent means `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3853,6 +3862,10 @@ struct ResultRepr<'a> {
     /// Use prompt caching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_control: Option<Cow<'a, crate::prompt::message::CacheControl>>,
+}
+
+fn no_output<'a>() -> Cow<'a, Content> {
+    Cow::Owned(Content(Vec::new()))
 }
 
 impl Serialize for Result {
@@ -5628,5 +5641,43 @@ mod tests {
         .unwrap();
         assert!(matches!(future, Caller::Other(_)));
         assert_eq!(future.tool_id(), Some("srvtoolu_3"));
+    }
+
+    /// A schema of the caller's own needn't have `properties` or `required`
+    /// for a parameter to be added to it.
+    #[test]
+    fn params_are_added_to_a_schema_without_the_keys() {
+        use serde_json::json;
+
+        for schema in [
+            json!({"type": "object"}),
+            json!({"type": "object", "properties": {}}),
+            json!({"type": "object", "required": []}),
+        ] {
+            let tool = CustomMethodDef::builder("a")
+                .description("A")
+                .schema(schema)
+                .string_param("b", "B", true)
+                .string_param("c", "C", false)
+                .build()
+                .unwrap();
+            assert_eq!(
+                tool.schema,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "b": {"type": "string", "description": "B"},
+                        "c": {"type": "string", "description": "C"},
+                    },
+                    "required": ["b"],
+                })
+            );
+        }
+        // What isn't a schema is still `build`'s to refuse.
+        let tool = CustomMethodDef::builder("a")
+            .description("A")
+            .schema(json!("object"))
+            .string_param("b", "B", true);
+        assert!(tool.build().is_err());
     }
 }

@@ -46,7 +46,7 @@ Default features: `rustls-tls`, `langsan`, `client`, `batch`, `derive`,
 |------|---------|---------|
 | `client` | yes | Enables `Client` (HTTP). Disable for wasm data-only. |
 | `rustls-tls` | yes | Use rustls instead of system OpenSSL, with compiled-in Mozilla roots. |
-| `langsan` | yes | Output sanitization (allow-list of benign Unicode). |
+| `langsan` | yes | Sanitizes text in requests **and** responses (allow-list of benign Unicode): from the first disallowed character to the last, all of it becomes `[N BYTES SANITIZED]`. `\r` is disallowed, so turn `\r\n` into `\n` first, or build without it. |
 | `derive` | yes | The `#[tool]` / `#[derive(ToolArgs)]` macros. |
 | `batch` | yes | Message Batches API. Does not build on wasm32. |
 | `schema-order-check` | yes | Reject tool schemas with a required property after an optional one. |
@@ -544,6 +544,17 @@ for _ in 0..8 { // round budget: a model that calls tools forever still stops
         Disposition::Paused | Disposition::ToolUse => {
             let content = &response.inner.content;
             let calls: Vec<_> = content.tool_uses().cloned().collect();
+            // tool_use without a call (a compaction on demand that called a
+            // tool and wrote no summary): a resend would only try it again.
+            if response.disposition().is_tool_use() && calls.is_empty() {
+                break;
+            }
+            // The turn goes on in the container its code ran in: a
+            // programmatic call's result is refused without the id.
+            if let Some(ran_in) = &response.container {
+                let container = prompt.container.get_or_insert_default();
+                container.id = Some(ran_in.id.clone());
+            }
             prompt.seat(response, &mut pending)?;
             if calls.is_empty() {
                 continue;
@@ -1394,9 +1405,9 @@ match err {
     AnthropicError::NotFound { .. } => {}          // 404
     AnthropicError::Conflict { .. } => {}          // 409
     AnthropicError::RequestTooLarge { .. } => {}   // 413
-    AnthropicError::RateLimit { .. } => {}         // 429 (has retry_after)
+    AnthropicError::RateLimit { .. } => {}         // 429
     AnthropicError::API { .. } => {}               // 500
-    AnthropicError::Overloaded { .. } => {}        // 529 (has retry_after)
+    AnthropicError::Overloaded { .. } => {}        // 529
     AnthropicError::Timeout { .. } => {}
     AnthropicError::Billing { .. } => {}
     AnthropicError::Unknown { .. } => {}           // any other `kind`
@@ -1416,18 +1427,19 @@ by the code: a 429 is, but not one with `ErrorCode::EnforcedSpendLimitReached`,
 which waiting won't lift; then by the status. To build an error by hand, use
 `AnthropicError::new("not_found_error", "…")`.
 
-`RateLimit` and `Overloaded` carry a `retry_after: Option<u32>` field
-populated from the `retry-after` response header. Prefer the
-`AnthropicError::retry_after()` accessor, which returns it as an
-`Option<std::time::Duration>`:
+`Error::retry_after()` is how long to wait first, from the `retry-after`
+response header, as an `Option<std::time::Duration>`. Any failed response can
+have one, whatever its status, and a gateway's answer that isn't the API's
+JSON too:
 
 ```rust
-use misanthropic::client::{Error, AnthropicError};
+use misanthropic::client::Error;
 
-# fn handle(e: &Error) {
-if let Error::Anthropic(api_err) = e {
-    if let Some(wait) = api_err.retry_after() {
-        eprintln!("retry after {wait:?}");
+# fn handle(error: &Error) {
+if error.is_retryable() {
+    match error.retry_after() {
+        Some(wait) => eprintln!("retry after {wait:?}"),
+        None => eprintln!("retry, longer apart each time"),
     }
 }
 # }
@@ -1452,8 +1464,8 @@ let mut pending = client.batch(["Hi!", "Hello?"].map(Prompt::user)).await?;
 
 let ready = loop {
     // Sleep between polls, as your runtime does it. On `Err`, the
-    // `batch::Error` hands `pending` back: retry, don't drop it. Only
-    // `client::Error::NoBatchResults` is final (the results are gone).
+    // `batch::Error` hands `pending` back: don't drop it. Poll again if its
+    // `client_error.is_retryable()`; any other error comes back every time.
     match client.batch_poll(pending).await? {
         Batch::Ready(ready) => break ready,
         Batch::Pending(still) => pending = still,

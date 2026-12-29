@@ -427,6 +427,9 @@ impl Files {
     ///   say) in it;
     /// - more than [`Self::MAX_BYTES`] in all, before the file that would pass
     ///   it is read.
+    ///
+    /// An empty directory is no error, but an upload holds only files, so the
+    /// skill won't have it: a script that writes to one should make it.
     pub fn from_dir(dir: impl AsRef<Path>) -> io::Result<Self> {
         fn refuse(path: &Path, why: &str) -> io::Error {
             io::Error::new(
@@ -1151,6 +1154,16 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
         assert_eq!(Files::from_dir(&skill).unwrap().files.len(), 1);
+    }
+
+    /// The one thing `from_dir` leaves out, as it says: an upload is of files.
+    #[test]
+    fn an_empty_directory_is_not_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("SKILL.md"), "x").unwrap();
+        std::fs::create_dir_all(dir.path().join("output/deep")).unwrap();
+        let files = Files::from_dir(dir.path()).unwrap().files;
+        assert_eq!(files, [("SKILL.md".into(), b"x".to_vec())]);
     }
 
     /// By its size on disk, so before it is read: these are sparse.

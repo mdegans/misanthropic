@@ -148,7 +148,11 @@ pub struct Prompt {
     ///
     /// [`2026-10-21`]: <https://platform.claude.com/docs/en/api/migration-2026-10-21>
     /// [`ApiVersion`]: crate::ApiVersion
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "as_set"
+    )]
     pub temperature: Option<f32>,
     /// [`tool::Choice`] for the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,7 +183,11 @@ pub struct Prompt {
     /// This is a float between 0 and 1 where higher values mean more
     /// randomness. Current Claude models and the latest API version reject
     /// it, as they do [`temperature`](Self#structfield.temperature).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "as_set"
+    )]
     pub top_p: Option<f32>,
     /// Extended thinking support, for Anthropic's built-in chain-of-thought on
     /// Sonnet 3.7 and later. Use [`Thinking::adaptive`] on current models. The
@@ -278,6 +286,21 @@ pub struct Prompt {
     /// [message thread]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<Thread>,
+}
+
+/// Serialize an `f32` as the decimal it was set to. In a
+/// [`serde_json::Value`], which is what the client sends, one that is only
+/// widened has digits no one set: `0.7` is `0.699999988079071`.
+fn as_set<S>(
+    number: &Option<f32>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    number
+        .map(|n| n.to_string().parse::<f64>().unwrap_or(n.into()))
+        .serialize(serializer)
 }
 
 impl std::fmt::Debug for Prompt {
@@ -1654,10 +1677,19 @@ impl Prompt {
         token: ResumptionToken,
         container: Option<std::borrow::Cow<'static, str>>,
     ) {
-        if container.is_some() {
-            self.container.get_or_insert_default().id = container;
-        }
+        self.reuse_container(container);
         self.resumption = Some(token.into());
+    }
+
+    /// Run the next request in the container with this id, if any, keeping
+    /// the skills asked for.
+    pub(crate) fn reuse_container(
+        &mut self,
+        id: Option<std::borrow::Cow<'static, str>>,
+    ) {
+        if id.is_some() {
+            self.container.get_or_insert_default().id = id;
+        }
     }
 
     /// Remove a spent [`ResumptionToken`], leaving the prompt
@@ -2357,7 +2389,7 @@ impl Prompt {
 
     /// Append schema-conformant few-shot examples in place. Like
     /// [`add_examples`] but `&mut`, for prompts already seated in a larger
-    /// struct.
+    /// struct. On an error the prompt is left as it was.
     ///
     /// [`add_examples`]: Prompt::add_examples
     pub fn push_examples<I, U, A>(
@@ -2369,9 +2401,7 @@ impl Prompt {
         U: Into<UserMessage>,
         A: Serialize + schemars::JsonSchema,
     {
-        self.merge_output_config(OutputConfig::for_type::<A>());
-
-        // Serialize every exemplar first so a failure leaves `messages`
+        // Serialize every exemplar first so a failure leaves the prompt
         // untouched, then push the flattened User/Assistant turns through the
         // turn-order check in one all-or-nothing batch.
         let pairs = examples
@@ -2384,13 +2414,14 @@ impl Prompt {
             .collect::<Result<Vec<[Message; 2]>, serde_json::Error>>()?;
 
         self.push_messages(pairs.into_iter().flatten())?;
+        self.merge_output_config(OutputConfig::for_type::<A>());
 
         Ok(self)
     }
 
     /// Add a 5-minute cache breakpoint at the end of the prompt: the last
     /// block of the last message, else of [`system`], else the last of
-    /// [`tools`].
+    /// [`tools`] that isn't [deferred](Self::defer_tools).
     ///
     /// # Notes
     /// * Cache breakpoints apply to the full prefix in the order of [`tools`],
@@ -2455,8 +2486,13 @@ impl Prompt {
     /// `messages` can't make room by evicting, so it needs a free slot or a
     /// block already marked.
     fn plan_end(&self, cache_control: CacheControl) -> Plan {
-        if let Some(last) = self.messages.len().checked_sub(1) {
-            let last = self.settled(last);
+        let last = self.messages.len().checked_sub(1);
+        // `settled` gives back one that takes no marker if none does.
+        let last = last.map(|last| self.settled(last)).filter(|&last| {
+            let last = &self.messages[last];
+            !last.is_directive() && !last.is_turn_scoped()
+        });
+        if let Some(last) = last {
             let end = self.message_end(last);
             return self.plan(end, cache_control, &[last]);
         }
@@ -2468,8 +2504,9 @@ impl Prompt {
                 i.map(|i| (at(i), system[i].is_cached()))
             }
             None => self.tools.as_ref().and_then(|tools| {
-                let tool = tools.last()?;
-                Some((Breakpoint::Tool(tools.len() - 1), tool.is_cached()))
+                let i =
+                    tools.iter().rposition(|t| !tool_change::is_deferred(t))?;
+                Some((Breakpoint::Tool(i), tools[i].is_cached()))
             }),
         };
         let free = self.cache_markers() < MAX_CACHE_CONTROLS_PER_REQUEST;
@@ -2873,7 +2910,11 @@ impl Prompt {
     /// - [`ResumedTurn`] for the `message_start` of a [resumed] turn whose
     ///   first blocks are already here, see below.
     /// - [`Delta`] when the delta doesn't fit the block, and
-    ///   [`TurnOrderError`] when `message_start` can't follow the last message.
+    ///   [`TurnOrderError`] when `message_start` can't follow the last message,
+    ///   or `message_stop` ends a turn without the results of a server tool
+    ///   that [waited] for it.
+    ///
+    /// [waited]: Self::unfinished_server_tool_uses
     ///
     /// # Unknown types
     /// An unknown block is a [`Block::Other`], which keeps every delta for
@@ -2929,11 +2970,27 @@ impl Prompt {
                         event: Event::MessageStart { message },
                     });
                 }
-                self.push_message(message)?;
+                // The results a waiting server tool owes come in the blocks
+                // that follow: `message_stop` looks for them.
+                let owes = message.inner.content.is_empty()
+                    && waiting_calls(&self.messages, self.is_resumable())
+                        .is_some();
+                if owes {
+                    self.messages.push(message.into());
+                } else {
+                    self.push_message(message)?;
+                }
+                return Ok(());
+            }
+            Event::MessageStop => {
+                if let Some((turn, history)) = self.messages.split_last()
+                    && turn.role.is_assistant()
+                {
+                    check_waiting_calls(history, turn, self.is_resumable())?;
+                }
                 return Ok(());
             }
             Event::Ping
-            | Event::MessageStop
             | Event::MessageDelta { .. }
             // Of a type this crate doesn't know, so not a block's as far as
             // can be told.
@@ -6149,5 +6206,91 @@ mod tests {
         prompt.seat(turn.clone(), &mut vec![]).unwrap();
         assert_eq!(prompt.messages[1], turn);
         prompt.seat(answer(), &mut vec![]).unwrap();
+    }
+
+    /// The reply to a turn whose server tool waits has its results in the
+    /// blocks after `message_start`: streamed, it is taken as it is whole.
+    #[tokio::test]
+    async fn a_streamed_reply_to_a_waiting_call_is_applied() {
+        use crate::stream::Stream;
+
+        let asked: Prompt = serde_json::from_str(include_str!(
+            "../test/data/requests/waiting_answered.json"
+        ))
+        .unwrap();
+        asked.check_turn_order().unwrap();
+        let jsonl =
+            include_str!("../test/data/waiting/answered.sse.stream.jsonl");
+
+        let mut prompt = asked.clone();
+        prompt.extend(Stream::replay(jsonl)).await.unwrap();
+        let whole = crate::stream::tests::assembled(jsonl);
+        assert_eq!(prompt.messages.len(), asked.messages.len() + 1);
+        assert_eq!(
+            prompt.messages.last().unwrap().content,
+            whole.inner.content
+        );
+        prompt.check_turn_order().unwrap();
+
+        // Cut off anywhere, `message_stop` has no say, but the stream has.
+        let lines: Vec<_> = jsonl.lines().collect();
+        for n in [1, lines.len() / 2, lines.len() - 1] {
+            let cut = lines[..n].join("\n");
+            let mut prompt = asked.clone();
+            assert!(matches!(
+                prompt.extend(Stream::replay(&cut)).await.unwrap_err(),
+                ExtendError::Stream(crate::stream::Error::Unfinished)
+            ));
+        }
+
+        // One that ends without them is refused, as it is whole.
+        let mut prompt = asked;
+        for json in [MESSAGE_START, TEXT_START, TEXT_DELTA, BLOCK_STOP] {
+            prompt.handle_stream_event(event(json)).unwrap();
+        }
+        assert!(matches!(
+            prompt.handle_stream_event(event(r#"{"type":"message_stop"}"#)),
+            Err(ApplyEventError::TurnOrderError {
+                error: TurnOrderError::UnfinishedServerToolUse { .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn push_examples_leaves_the_prompt_alone_on_error() {
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        struct Verdict {
+            good: bool,
+        }
+
+        // The example's user turn can't follow the prompt's own.
+        let prompt = Prompt::user("Hi").json_schema(json!({"mine": 1}));
+        let mut pushed = prompt.clone();
+        pushed
+            .push_examples([("Good?", Verdict { good: true })])
+            .unwrap_err();
+        assert_eq!(pushed, prompt);
+    }
+
+    /// Messages that take no marker leave it to the system prompt, or the
+    /// tools: it isn't dropped.
+    #[test]
+    fn cache_falls_back_from_a_directive() {
+        let effort = || SystemMessage::effort(Effort::Low);
+        let system = Prompt::default()
+            .system("<a long manual>")
+            .add_message(effort())
+            .unwrap()
+            .cache();
+        assert!(system.system.as_ref().unwrap()[0].is_cached());
+        system.prewarm().unwrap();
+
+        let tools = Prompt::default()
+            .add_tool(crate::tool::CustomMethodDef::simple("a", "Tool A."))
+            .add_message(effort())
+            .unwrap()
+            .cache_1h()
+            .unwrap();
+        assert!(tools.tools.as_ref().unwrap()[0].is_cached());
     }
 }

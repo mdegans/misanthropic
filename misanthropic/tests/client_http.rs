@@ -305,24 +305,6 @@ async fn stream_replays_captured_sse() {
     assert_eq!(text, "27 * 453 = 12,231");
 }
 
-/// RUSTSEC-2026-0733: this panicked in the parser the crate used before.
-#[tokio::test]
-async fn a_stream_may_start_with_a_byte_order_mark() {
-    let (server, client) = setup().await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(format!("\u{feff}{THINKING_SSE}")),
-        )
-        .mount(&server)
-        .await;
-
-    let stream = client.stream(prompt()).await.unwrap();
-    let text: String = stream.text().try_collect().await.unwrap();
-
-    assert_eq!(text, "27 * 453 = 12,231");
-}
-
 #[tokio::test]
 async fn request_follows_the_prompts_stream_flag() {
     let (server, client) = setup().await;
@@ -425,7 +407,7 @@ async fn non_json_error_body_is_surfaced() {
     let err = client.message(prompt()).await.unwrap_err();
 
     match err {
-        Error::NonJsonResponse { status, body } => {
+        Error::NonJsonResponse { status, body, .. } => {
             assert_eq!(status, 503);
             assert_eq!(body, "<html>Service Unavailable</html>");
         }
@@ -2047,10 +2029,15 @@ async fn a_body_cut_short_never_names_a_url_that_quotes_the_key() {
             client.download_skill_version("s", "1").await.map(drop),
         ] {
             let error = error.unwrap_err();
-            assert!(
-                matches!(&error, Error::HTTP(e) if e.is_decode()),
-                "{error:?}"
-            );
+            match &error {
+                Error::HTTP(e) if status.starts_with("200") => {
+                    assert!(e.is_decode(), "{error:?}");
+                }
+                Error::NonJsonResponse { status: 500, .. } => {
+                    assert!(status.starts_with("500"));
+                }
+                error => panic!("{status}: {error:?}"),
+            }
             let shown = format!("{error} {error:?}");
             assert!(!shown.contains(&key()), "{shown}");
         }
@@ -2236,4 +2223,424 @@ async fn an_id_that_is_no_path_segment_is_refused_unsent() {
     client.skill("%2e%2e").await.unwrap_err();
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests[0].url.path(), "/v1/skills/%252e%252e");
+}
+
+/// The base URL of a server that gives every request this answer, byte for
+/// byte, and hangs up.
+fn raw(answer: impl Into<Vec<u8>>) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let answer = answer.into();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        'connections: for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                // A client can connect, and then not need to.
+                if !stream.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    continue 'connections;
+                }
+                if let Some(n) = line.strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).unwrap();
+            stream.get_mut().write_all(&answer).unwrap();
+        }
+    });
+    base
+}
+
+/// The status is known before the body is, and says whether to try again.
+#[tokio::test]
+async fn a_failure_whose_body_is_cut_off_keeps_its_status() {
+    for (status, retryable) in [(503, true), (429, true), (400, false)] {
+        let base = raw(format!(
+            "HTTP/1.1 {status} No\r\ncontent-length: 500\r\n\r\nno room"
+        ));
+        let client = Client::new(key()).unwrap().base_url(base).unwrap();
+        for error in [
+            client.message(prompt()).await.map(drop).unwrap_err(),
+            client.models().await.map(drop).unwrap_err(),
+        ] {
+            assert_eq!(error.is_retryable(), retryable, "{error}");
+            // What came is shown, and that there was to be more.
+            let shown = error.to_string();
+            assert!(shown.contains(&status.to_string()), "{shown}");
+            assert!(shown.contains("no room"), "{shown}");
+            assert!(shown.contains("cut off"), "{shown}");
+        }
+    }
+
+    // One that can be read all the same is itself.
+    let body = error_body("overloaded_error", "busy");
+    let base = raw(format!(
+        "HTTP/1.1 529 No\r\ncontent-length: 500\r\n\r\n{body}"
+    ));
+    let client = Client::new(key()).unwrap().base_url(base).unwrap();
+    let error = client.message(prompt()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Anthropic(AnthropicError::Overloaded { .. })
+    ));
+}
+
+/// Whatever the status, the kind and the body: the API's docs have
+/// `retry-after` heeded wherever it is.
+#[tokio::test]
+async fn every_failure_says_how_long_to_wait() {
+    let odd = json!({
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": "try later",
+            "details": { "error_code": "authorization_check_unavailable" },
+        },
+    });
+    for (status, body) in [
+        (503, odd.to_string()),
+        (504, error_body("timeout_error", "slow").to_string()),
+        (429, error_body("invalid_request_error", "no").to_string()),
+        (429, error_body("rate_limit_error", "no").to_string()),
+        (418, error_body("teapot_error", "no").to_string()),
+        (429, "Too many requests".into()),
+    ] {
+        let (server, client) = setup().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("retry-after", "30")
+                    .set_body_string(&body),
+            )
+            .mount(&server)
+            .await;
+        let error = client.message(prompt()).await.unwrap_err();
+        let wait = Some(std::time::Duration::from_secs(30));
+        assert_eq!(error.retry_after(), wait, "{body}");
+        if let Error::Anthropic(error) = &error {
+            assert_eq!(error.retry_after(), wait, "{body}");
+            // It is written with the error, and read back.
+            let json = serde_json::to_value(error).unwrap();
+            assert_eq!(json["retry_after"], 30, "{body}");
+            let read: AnthropicError = serde_json::from_value(json).unwrap();
+            assert_eq!(&read, error);
+        }
+        let json = serde_json::to_string(&error).unwrap();
+        assert!(json.contains(r#""retry_after":30"#), "{json}");
+    }
+}
+
+/// A 200 to a request for a stream that says it is something else is not
+/// parsed as one, which would find no events in it and no error either.
+#[tokio::test]
+async fn an_answer_that_is_no_stream_is_an_error() {
+    let overloaded = error_body("overloaded_error", "busy").to_string();
+    for (kind, body) in [
+        ("application/json", MESSAGE),
+        ("application/json; charset=utf-8", overloaded.as_str()),
+        ("text/html", "<html>Log in to the Wi-Fi</html>"),
+    ] {
+        let (server, client) = setup().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, kind))
+            .mount(&server)
+            .await;
+        let error = client.stream(prompt()).await.map(drop).unwrap_err();
+        match &error {
+            Error::UnexpectedResponse { message } => {
+                assert_eq!(*message, "Expected a stream, got a message.");
+                assert_eq!(body, MESSAGE);
+                // It is not lost to one who takes either.
+                let either = client.request(prompt().stream()).await.unwrap();
+                let misanthropic::Response::Message { message } = either else {
+                    panic!("not a stream");
+                };
+                assert_eq!(message.id, "msg_01MrmMsHowupXYxTKoBoqs9e");
+            }
+            Error::Anthropic(AnthropicError::Overloaded { .. }) => {
+                assert_eq!(body, overloaded);
+                assert!(error.is_retryable());
+            }
+            Error::Parse(_) => assert!(body.starts_with("<html>")),
+            error => panic!("{error:?}"),
+        }
+    }
+}
+
+/// `P` is anything that serializes, so a text compiles where a prompt goes.
+#[tokio::test]
+async fn a_prompt_that_is_no_object_is_an_error() {
+    let (server, client) = setup().await;
+    for error in [
+        client.message("Hello").await.map(drop),
+        client.stream("Hello").await.map(drop),
+        client.message(["Hello"]).await.map(drop),
+        client.stream(None::<Prompt>).await.map(drop),
+        client.message(7).await.map(drop),
+    ] {
+        let error = error.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(!error.to_string().contains("Hello"), "{error}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// The API refuses `stream` in a batch, and only once the batch has ended.
+#[tokio::test]
+async fn a_batch_does_not_stream() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(batch_meta("in_progress", None)),
+        )
+        .mount(&server)
+        .await;
+    client.batch([prompt().stream()]).await.unwrap();
+    client
+        .tagged_batch([("one", prompt().stream())])
+        .await
+        .unwrap();
+    for n in [0, 1] {
+        let sent = sent(&server, n).await;
+        let params = &sent["requests"][0]["params"];
+        assert!(params["messages"].is_array(), "{sent}");
+        assert!(params.get("stream").is_none(), "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn every_request_names_this_crate() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(MESSAGE))
+        .mount(&server)
+        .await;
+    client.message(prompt()).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].headers["user-agent"], Client::USER_AGENT);
+}
+
+/// `reqwest` leaves out why it could not send a request.
+#[tokio::test]
+async fn a_serialized_http_error_says_why() {
+    let (_server, client) = setup().await;
+    let client = client.workspace_id("a\nb");
+    let error = client.message(prompt()).await.unwrap_err();
+    let json = serde_json::to_value(&error).unwrap();
+    let message = json["message"].as_str().unwrap();
+    assert!(message.contains("header value"), "{message}");
+    assert_eq!(error.to_string(), format!("HTTP error: {message}"));
+}
+
+/// The number in an error's message is the response's, not the one its kind
+/// usually has.
+#[tokio::test]
+async fn an_error_names_the_status_it_came_with() {
+    for (status, kind, shown) in [
+        (503, "api_error", "api error (503): m"),
+        (500, "api_error", "api error (500): m"),
+        (422, "invalid_request_error", "invalid request (422): m"),
+        (402, "billing_error", "billing (402): m"),
+        (504, "timeout_error", "timeout (504): m"),
+    ] {
+        let (server, client) = setup().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(error_body(kind, "m")),
+            )
+            .mount(&server)
+            .await;
+        let error = client.message(prompt()).await.unwrap_err();
+        assert_eq!(error.to_string(), format!("Anthropic error: {shown}"));
+    }
+    // With no response there is only the usual one, if there is one.
+    let error = AnthropicError::new("api_error", "m");
+    assert_eq!(error.to_string(), "api error (500): m");
+    let error = AnthropicError::new("timeout_error", "m");
+    assert_eq!(error.to_string(), "timeout: m");
+}
+
+/// A proxy that quotes the request shows an MCP server's token, which is no
+/// more for the caller's log than for ours.
+#[tokio::test]
+async fn an_error_does_not_show_a_named_secret() {
+    let (server, client) = setup().await;
+    let body = json!({
+        "upstream": "rejected",
+        "request": { "authorization_token": "MCPSECRET" },
+    });
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(body))
+        .mount(&server)
+        .await;
+    let error = client.message(prompt()).await.unwrap_err();
+    let shown = format!(
+        "{error} {error:?} {}",
+        serde_json::to_string(&error).unwrap()
+    );
+    assert!(!shown.contains("MCPSECRET"), "{shown}");
+    assert!(shown.contains("[REDACTED]"), "{shown}");
+    assert!(shown.contains("rejected"), "{shown}");
+}
+
+/// An `f32` made an `f64` has digits no one set.
+#[tokio::test]
+async fn numbers_are_sent_as_they_were_set() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(MESSAGE))
+        .mount(&server)
+        .await;
+    let prompt = prompt().temperature(0.7).top_p(0.9);
+    client.message(&prompt).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let body = String::from_utf8(requests[0].body.clone()).unwrap();
+    assert!(body.contains(r#""temperature":0.7,"#), "{body}");
+    assert!(body.contains(r#""top_p":0.9,"#), "{body}");
+}
+
+/// SSE allows a byte order mark, and it can arrive in pieces. The parser this
+/// crate used before panicked at one (RUSTSEC-2026-0733).
+#[tokio::test]
+async fn a_stream_can_start_with_a_byte_order_mark() {
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                transfer-encoding: chunked\r\n\r\n";
+    let sse = THINKING_SSE.as_bytes();
+    for pieces in [
+        vec![&b"\xEF\xBB\xBF"[..], sse],
+        vec![b"\xEF", b"\xBB\xBF", sse],
+        vec![b"\xEF\xBB", &[&b"\xBF"[..], sse].concat()],
+        vec![b"\xEF\xBB\xBF"],
+        vec![b"\xEF"],
+        vec![sse],
+    ] {
+        let whole = pieces.concat().ends_with(sse);
+        let chunks = pieces.iter().flat_map(|piece| {
+            let size = format!("{:x}\r\n", piece.len());
+            [size.as_bytes(), piece, b"\r\n"].concat()
+        });
+        let answer: Vec<u8> =
+            head.bytes().chain(chunks).chain(*b"0\r\n\r\n").collect();
+        let client = Client::new(key()).unwrap();
+        let client = client.base_url(raw(answer)).unwrap();
+        let stream = client.stream(prompt()).await.unwrap();
+        let text: Result<String, _> = stream.text().try_collect().await;
+        if whole {
+            assert_eq!(text.unwrap(), "27 * 453 = 12,231");
+        }
+    }
+}
+
+/// With the `files-api-2025-04-14` beta the list has another shape, which was
+/// read as one with nothing after it.
+#[tokio::test]
+async fn a_list_in_the_beta_shape_is_an_error_not_a_short_list() {
+    let page = |has_more: bool| {
+        json!({
+            "data": [serde_json::from_str::<Value>(FILE).unwrap()],
+            "has_more": has_more, "first_id": "file_1", "last_id": "file_1",
+        })
+    };
+    for has_more in [true, false] {
+        let (server, client) = setup().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(page(has_more)),
+            )
+            .mount(&server)
+            .await;
+        let all = client.files().try_collect::<Vec<_>>().await;
+        let one = client.files_page(files::Query::default()).await;
+        if has_more {
+            for error in [all.map(drop), one.map(drop)] {
+                let error = error.unwrap_err().to_string();
+                assert!(error.contains("next_page"), "{error}");
+            }
+        } else {
+            // Nothing is missing.
+            assert_eq!(all.unwrap().len(), 1);
+            assert_eq!(one.unwrap().len(), 1);
+        }
+    }
+}
+
+/// However a 200 to a request for a stream falls short of a whole message,
+/// there is exactly one error to say so.
+#[tokio::test]
+async fn a_stream_that_falls_short_ends_in_one_error() {
+    use misanthropic::stream;
+
+    enum Says {
+        Unfinished,
+        Broken,
+        Api,
+    }
+
+    let (cut, _) = THINKING_SSE.split_at(THINKING_SSE.len() / 2);
+    let cut = &cut[..cut.rfind("event:").unwrap()];
+    let bom = format!("\u{feff}{cut}");
+    let busy = error_body("overloaded_error", "busy");
+    let failed = format!("{cut}event: error\ndata: {busy}\n\n");
+    let long = THINKING_SSE.len();
+    for (headers, body, says) in [
+        // The connection was closed cleanly: at once, or midway.
+        ("content-type: text/event-stream", "", Says::Unfinished),
+        ("content-type: text/event-stream", cut, Says::Unfinished),
+        ("content-type: text/event-stream", &bom, Says::Unfinished),
+        // What isn't a stream, and doesn't say so by its type.
+        ("content-type: text/plain", "Try later", Says::Unfinished),
+        ("x-no: type", MESSAGE, Says::Unfinished),
+        // It was cut off, or the API said why: once is enough.
+        (&format!("content-length: {long}"), cut, Says::Broken),
+        ("content-type: text/event-stream", &failed, Says::Api),
+    ] {
+        let base = raw(format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n{headers}\r\n\r\n{body}"
+        ));
+        let client = Client::new(key()).unwrap().base_url(base).unwrap();
+        let stream = client.stream(prompt()).await.unwrap();
+        let mut items: Vec<_> = stream.collect().await;
+        let last = items.pop().expect("an item").unwrap_err();
+        assert!(items.iter().all(Result::is_ok), "{items:?}");
+        assert_eq!(items.is_empty(), !body.contains("message_start"));
+        let right = match says {
+            Says::Unfinished => matches!(last, stream::Error::Unfinished),
+            Says::Broken => matches!(last, stream::Error::Stream { .. }),
+            Says::Api => matches!(last, stream::Error::Anthropic { .. }),
+        };
+        assert!(right, "{headers}: {last:?}");
+    }
+}
+
+/// An error a gateway sends with a 200 says when to try again as any does.
+#[tokio::test]
+async fn an_error_with_a_200_keeps_its_retry_headers() {
+    let (server, client) = setup().await;
+    let body = error_body("api_error", "busy").to_string();
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("retry-after", "7")
+                .insert_header("x-should-retry", "false")
+                .set_body_raw(body, "application/json"),
+        )
+        .mount(&server)
+        .await;
+    for error in [
+        client.message(prompt()).await.map(drop),
+        client.stream(prompt()).await.map(drop),
+    ] {
+        let error = error.unwrap_err();
+        let wait = Some(std::time::Duration::from_secs(7));
+        assert_eq!(error.retry_after(), wait, "{error:?}");
+        assert!(!error.is_retryable(), "{error:?}");
+    }
 }

@@ -533,3 +533,73 @@ async fn save_and_load_round_trip() {
     Tool::load_json(&mut other, json).await.unwrap();
     assert_eq!(other.acc, 42);
 }
+
+/// Methods whose names a keyword, or a leading or doubled `_`, complicates.
+#[derive(Default)]
+struct Odd;
+
+#[derive(Deserialize, JsonSchema)]
+struct Move {}
+#[derive(Deserialize, JsonSchema)]
+struct Hidden {}
+#[derive(Deserialize, JsonSchema)]
+struct Priv {}
+#[derive(Deserialize, JsonSchema)]
+struct Doubled {}
+
+#[tool]
+impl Odd {
+    /// Named by a keyword.
+    #[method]
+    async fn r#move(&mut self, _args: Move) -> Result<Content, Content> {
+        Ok("move".into())
+    }
+
+    /// Starts with an underscore.
+    #[method]
+    async fn _own(&mut self, _args: Hidden) -> Result<Content, Content> {
+        Ok("own".into())
+    }
+
+    /// Ends the name of the next one.
+    #[method]
+    async fn r#priv(&mut self, _args: Priv) -> Result<Content, Content> {
+        Ok("priv".into())
+    }
+
+    /// Has a separator in it.
+    #[allow(non_snake_case)]
+    #[method]
+    async fn get__priv(&mut self, _args: Doubled) -> Result<Content, Content> {
+        Ok("get priv".into())
+    }
+}
+
+#[tokio::test]
+async fn every_offered_method_can_be_called() {
+    use misanthropic::tool::ToolBox;
+
+    let mut toolbox = ToolBox::new().add(Odd);
+    let offered: Vec<String> = Tool::definitions(&toolbox)
+        .iter()
+        .map(|def| def.name().to_owned())
+        .collect();
+    for (method, said) in [
+        ("move", "move"),
+        ("_own", "own"),
+        ("priv", "priv"),
+        ("get__priv", "get priv"),
+    ] {
+        let name = format!("toolbox__Odd__{method}");
+        assert!(offered.contains(&name), "{name} is not in {offered:?}");
+        // However much of the prefix there is.
+        for name in [name, format!("Odd__{method}"), method.to_owned()] {
+            let call = Use::new(name.clone(), serde_json::json!({}));
+            let result = Odd.call(call).await;
+            assert!(!result.is_error(), "{name}: {result}");
+            assert_eq!(result.content.to_string(), said, "{name}");
+        }
+    }
+    let call = Use::new("toolbox__Odd___own", serde_json::json!({}));
+    assert_eq!(toolbox.call(call).await.content.to_string(), "own");
+}

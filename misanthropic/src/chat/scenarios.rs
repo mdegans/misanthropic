@@ -228,6 +228,19 @@ fn with_token(reply: Reply, reason: StopReason) -> Reply {
     mock::message(message)
 }
 
+/// `reply`, run in the container with this id.
+fn in_container(reply: Reply, id: &'static str) -> Reply {
+    let mut message = reply.build();
+    let expires = "2026-12-23T00:00:00Z";
+    message.container = Some(Box::new(response::Container::new(id, expires)));
+    mock::message(message)
+}
+
+/// The id of the container the `n`th request asked for.
+fn sent_container(run: &Run, n: usize) -> Option<&str> {
+    run.log.sent[n].container.as_ref()?.id.as_deref()
+}
+
 /// The token the `n`th request carried.
 fn token(run: &Run, n: usize) -> Option<ResumptionToken> {
     run.log.sent[n].resumption.as_ref()?.token().cloned()
@@ -1422,6 +1435,32 @@ fn rows() -> Vec<Row> {
                     assert_eq!(calls, results, "turn {n}'s call answered");
                 }
                 assert_settled(run.turn(5));
+                // The API refuses the results without their container.
+                let ran_in = ptc().build().container.unwrap().id;
+                assert_eq!(sent_container(run, 0), None);
+                assert_eq!(sent_container(run, 1), Some(&*ran_in));
+                assert!(sent_container(run, 2).is_some());
+            }),
+        // A plain pause goes on in its container, whichever was asked for,
+        // and a turn that is over leaves the prompt's alone.
+        row("pause_keeps_its_container")
+            .prompt(|p| p.container("container_0"))
+            .beats(["go", "next"])
+            .reply(in_container(paused(), "container_1"))
+            .reply(in_container(resumed(), "container_2"))
+            .reply(mock::text("ok"))
+            .requests(3)
+            .roles("UAUA")
+            .extra(|run| {
+                let sent = [0, 1, 2].map(|n| sent_container(run, n));
+                assert_eq!(
+                    sent,
+                    [
+                        Some("container_0"),
+                        Some("container_1"),
+                        Some("container_1")
+                    ]
+                );
             }),
         // A server call beside a client one waits for its result (captured):
         // the result goes back, and nothing with it.

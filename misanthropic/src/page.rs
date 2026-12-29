@@ -246,13 +246,13 @@ impl TokenQuery {
 /// items, as [`Page`] does for the other lists, with a
 /// [`next_page`](Self::next_page) token in place of the `has_more`, `first_id`
 /// and `last_id` those send.
+///
+/// One that says it `has_more` and has no token does not deserialize, as it
+/// would pass for the last. The API gives the files that way, 20 or a
+/// [`limit`](TokenQuery::limit) at most, to a client that has the
+/// `files-api-2025-04-14` [`Beta`](crate::Beta): leave it out.
 #[derive(
-    Clone,
-    Debug,
-    Serialize,
-    Deserialize,
-    derive_more::Deref,
-    derive_more::DerefMut,
+    Clone, Debug, Serialize, derive_more::Deref, derive_more::DerefMut,
 )]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -267,6 +267,38 @@ pub struct TokenPage<T> {
     /// last.
     #[serde(default)]
     pub next_page: Option<Cow<'static, str>>,
+}
+
+impl<'de, T> Deserialize<'de> for TokenPage<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Repr<T> {
+            data: Vec<T>,
+            #[serde(default)]
+            next_page: Option<Cow<'static, str>>,
+            #[serde(default)]
+            has_more: Option<bool>,
+        }
+
+        let Repr {
+            data,
+            next_page,
+            has_more,
+        } = Repr::deserialize(deserializer)?;
+        if has_more == Some(true) && next_page.is_none() {
+            return Err(serde::de::Error::custom(
+                "the list has more items, but no `next_page`: is the client's \
+                 beta `files-api-2025-04-14`, which has another shape?",
+            ));
+        }
+        Ok(Self { data, next_page })
+    }
 }
 
 impl<T> TokenPage<T> {

@@ -670,6 +670,12 @@ impl<State, T: Transport> Chat<State, T> {
     /// `next_beat` cancel-safe (await a channel `recv`, don't hold
     /// non-restartable state across the await) — the canonical stdin reader is.
     ///
+    /// A turn that goes on (paused, or with calls to answer) does so in the
+    /// [container] its code ran in, which [`Prompt::container`] then names:
+    /// later turns reuse it too, until you clear or replace it.
+    ///
+    /// [container]: crate::response::Message::container
+    ///
     /// The [`ToolBox`] is prepared at the start of every run and torn down at
     /// the end, whatever the outcome: async teardown can't ride `Drop`, so a
     /// caller that gives up on an [`Error`] leaks nothing.
@@ -713,12 +719,16 @@ impl<State, T: Transport> Chat<State, T> {
         // Tear down *even on the error path*, without letting it mask the
         // outcome. The stream goes back to the box, pushes still queued in
         // it included, for a `Chat` from the parts to deliver.
-        if let Err(error) = self.toolbox.teardown_tools(&mut self.prompt).await
-        {
+        let torn_down = match notifications {
+            Some(notifications) => {
+                self.toolbox
+                    .teardown_and_park(&mut self.prompt, notifications)
+                    .await
+            }
+            None => self.toolbox.teardown_tools(&mut self.prompt).await,
+        };
+        if let Err(error) = torn_down {
             log::warn!("tool teardown failed: {error}");
-        }
-        if let Some(notifications) = notifications {
-            self.toolbox.park(notifications);
         }
 
         let parts = self.into_parts();
@@ -1020,7 +1030,15 @@ impl<State, T: Transport> Chat<State, T> {
             // goes with exactly its blocks.
             match token {
                 Some(token) => self.prompt.continue_with(token, container),
-                None => self.prompt.forget_resumption_token(),
+                None => {
+                    self.prompt.forget_resumption_token();
+                    // The turn goes on, in the container it began in: the API
+                    // refuses a programmatic call's result without it, and
+                    // files made earlier in the turn would be lost.
+                    if paused || !calls.is_empty() {
+                        self.prompt.reuse_container(container);
+                    }
+                }
             }
             if resumable {
                 // A resumable turn's calls wait until it is over, and are

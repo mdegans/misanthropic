@@ -11,7 +11,9 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use futures::TryStreamExt;
-use misanthropic::{Client, json, prompt::message::Role, stream::FilterExt};
+use misanthropic::{
+    Client, Id, json, prompt::message::Role, stream::FilterExt,
+};
 
 /// Generate a one-page website based on the given specifications. This is
 /// adapted from the "Prompt library" example:
@@ -58,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Client request methods accept anything serializable.
     let stream = client
         .stream(json!({
-          "model": "claude-3-5-sonnet-latest",
+          "model": Id::Sonnet56,
           "max_tokens": args.max_tokens,
           "system": args.system,
           "messages": [

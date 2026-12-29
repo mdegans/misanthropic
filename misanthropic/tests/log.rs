@@ -160,7 +160,8 @@ async fn no_secret_is_logged_in_any_body() {
         .unwrap()
         .into_stream()
         .unwrap();
-    assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+    // The ping, and the error for an end without `message_stop`.
+    assert_eq!(stream.collect::<Vec<_>>().await.len(), 2);
     // As a token endpoint's request has it.
     let body: serde_json::Value =
         serde_json::from_str(&format!("{{\"via\":\"exchange\",{TOKENS}}}"))

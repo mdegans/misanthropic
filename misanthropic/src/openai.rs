@@ -13,6 +13,10 @@
 //! this crate doesn't know ([`Block::Other`]). [`Prompt::has_unknown`] says
 //! whether there is one.
 //!
+//! So is what it has no place for in a tool's result: [`is_error`], and
+//! anything but text. A failure is only told by what its text says, and a
+//! result that is an image arrives empty.
+//!
 //! # Feature
 //!
 //! This module is gated behind the `openai` feature:
@@ -27,6 +31,7 @@
 //! [`Message`]: crate::prompt::Message
 //! [`Block::Other`]: crate::prompt::message::Block::Other
 //! [`Prompt::has_unknown`]: crate::Prompt::has_unknown
+//! [`is_error`]: crate::tool::Result::is_error()
 
 use std::collections::BTreeMap;
 
@@ -37,6 +42,7 @@ use crate::Prompt;
 use crate::prompt::Message;
 use crate::prompt::message::{Block, Content, Image, MediaType, Role};
 use crate::tool;
+use crate::utils::cold_path;
 
 // ---------------------------------------------------------------------------
 // Request types
@@ -375,7 +381,9 @@ impl ChatStreamAccumulator {
 
     /// Consume the accumulator and produce a misanthropic [`Message`].
     ///
-    /// Returns `None` if no content or tool calls were accumulated.
+    /// Returns `None` if no content or tool calls were accumulated. A call
+    /// whose arguments were cut off keeps them as a string, as in
+    /// [`tool::Use`]'s `From<ChatToolCall>`.
     pub fn into_message(self) -> Option<Message> {
         let has_content = !self.content.is_empty();
         let has_tools = !self.tool_calls.is_empty();
@@ -395,11 +403,9 @@ impl ChatStreamAccumulator {
         }
 
         for call in self.tool_calls.into_values() {
-            let input: serde_json::Value =
-                serde_json::from_str(&call.arguments)
-                    .unwrap_or(serde_json::Value::Null);
             blocks.push(Block::ToolUse {
-                call: tool::Use::new(call.name, input).with_id(call.id),
+                call: tool::Use::new(call.name, input(call.arguments))
+                    .with_id(call.id),
             });
         }
 
@@ -444,12 +450,18 @@ impl From<&Prompt> for ChatCompletionRequest {
                 .iter()
                 .filter_map(|t| t.as_method())
                 .map(ChatTool::from)
-                .collect()
+                .collect::<Vec<_>>()
         });
+        // OpenAI takes no empty list, and no choice among none.
+        let none_left = tools.as_ref().is_some_and(Vec::is_empty);
+        let tools = tools.filter(|_| !none_left);
 
         // Tool choice
-        let tool_choice =
-            prompt.tool_choice.as_ref().map(|choice| match choice {
+        let tool_choice = prompt
+            .tool_choice
+            .as_ref()
+            .filter(|_| !none_left)
+            .map(|choice| match choice {
                 tool::Choice::Auto { .. } => {
                     ChatToolChoice::String("auto".to_string())
                 }
@@ -496,12 +508,17 @@ impl From<&tool::CustomMethodDef> for ChatTool {
     }
 }
 
+/// No arguments are an empty [`input`]. Arguments that are not JSON, as when
+/// `max_tokens` cuts them off, are kept as they came, in a
+/// [`String`](serde_json::Value::String): a tool that takes an object refuses
+/// it, and it goes back to an OpenAI-compatible server unchanged. Anthropic
+/// refuses it, so replace it before sending the conversation there.
+///
+/// [`input`]: tool::Use::input
 impl From<ChatToolCall> for tool::Use {
     fn from(call: ChatToolCall) -> Self {
-        let input: serde_json::Value =
-            serde_json::from_str(&call.function.arguments)
-                .unwrap_or(serde_json::Value::Null);
-        Self::new(call.function.name, input).with_id(call.id)
+        Self::new(call.function.name, input(call.function.arguments))
+            .with_id(call.id)
     }
 }
 
@@ -541,6 +558,28 @@ impl ChatCompletionResponse {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// A call's [`input`](tool::Use::input) from its `arguments`. See
+/// [`tool::Use`]'s `From<ChatToolCall>`.
+fn input(arguments: String) -> serde_json::Value {
+    if arguments.trim().is_empty() {
+        return serde_json::Map::new().into();
+    }
+    serde_json::from_str(&arguments).unwrap_or_else(|_| {
+        cold_path();
+        arguments.into()
+    })
+}
+
+/// A call's `arguments` from its [`input`](tool::Use::input): the inverse of
+/// [`input`].
+fn arguments(input: &serde_json::Value) -> String {
+    match input {
+        // Not JSON when it came: see `input`.
+        serde_json::Value::String(raw) => raw.clone(),
+        input => input.to_string(),
+    }
+}
 
 /// Extract the text content from a misanthropic [`Content`], ignoring
 /// non-text blocks.
@@ -605,8 +644,7 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
                     kind: "function".to_string(),
                     function: ChatFunctionCall {
                         name: call.name.to_string(),
-                        arguments: serde_json::to_string(&call.input)
-                            .unwrap_or_default(),
+                        arguments: arguments(&call.input),
                     },
                 });
             }
@@ -652,7 +690,9 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
         }
     }
 
-    let mut messages = Vec::new();
+    // Tool results become separate messages. First: OpenAI wants them right
+    // after the assistant's calls, and the text beside them after.
+    let mut messages = tool_results;
 
     // Build the primary message
     if msg.role == Role::Assistant {
@@ -699,9 +739,6 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
             });
         }
     }
-
-    // Tool results become separate messages
-    messages.extend(tool_results);
 
     messages
 }
@@ -819,6 +856,101 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["hi", "yo", "go on", "new"]);
+    }
+
+    /// Anthropic wants a user turn's tool results first, and so does OpenAI.
+    #[test]
+    fn tool_results_come_right_after_the_calls() {
+        let prompt = Prompt::user("weather?")
+            .add_message(
+                tool::Use::new("weather", serde_json::Map::new().into())
+                    .with_id("call_1"),
+            )
+            .unwrap()
+            .add_message((
+                Role::User,
+                Content(vec![
+                    tool::Result::new("call_1", "Sunny.").into(),
+                    "and tomorrow?".into(),
+                ]),
+            ))
+            .unwrap();
+        let request = ChatCompletionRequest::from(&prompt);
+        let roles: Vec<_> = request.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                ChatRole::User,
+                ChatRole::Assistant,
+                ChatRole::Tool,
+                ChatRole::User
+            ]
+        );
+    }
+
+    /// Server tools are left out. With none but those, so is the list, and
+    /// the choice among them.
+    #[test]
+    fn no_empty_tool_list() {
+        use crate::tool::WebSearch;
+
+        let prompt = Prompt::user("hi")
+            .add_tool(WebSearch::default())
+            .tool_choice(tool::Choice::any());
+        let request = ChatCompletionRequest::from(&prompt);
+        assert!(request.tools.is_none());
+        assert!(request.tool_choice.is_none());
+
+        let method = tool::CustomMethodDef::builder("get_weather")
+            .description("Get the weather")
+            .schema(serde_json::json!({ "type": "object" }))
+            .build()
+            .unwrap();
+        let request = ChatCompletionRequest::from(&prompt.add_tool(method));
+        assert_eq!(request.tools.unwrap().len(), 1);
+        assert!(request.tool_choice.is_some());
+    }
+
+    /// Arguments that are not JSON are not lost, whole or streamed, and go
+    /// back as they came.
+    #[test]
+    fn arguments_are_kept() {
+        for (arguments, expected, back) in [
+            ("", serde_json::json!({}), "{}"),
+            (r#"{"a":1}"#, serde_json::json!({"a": 1}), r#"{"a":1}"#),
+            (
+                r#"{"path":"/a"#,
+                serde_json::json!(r#"{"path":"/a"#),
+                r#"{"path":"/a"#,
+            ),
+        ] {
+            let call: ChatToolCall =
+                serde_json::from_value(serde_json::json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "read", "arguments": arguments },
+                }))
+                .unwrap();
+            assert_eq!(tool::Use::from(call).input, expected);
+
+            let mut acc = ChatStreamAccumulator::new();
+            acc.process_chunk(
+                serde_json::from_value(serde_json::json!({
+                    "choices": [{ "delta": { "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "function": { "name": "read", "arguments": arguments },
+                    }]}}],
+                }))
+                .unwrap(),
+            );
+            let message = acc.into_message().unwrap();
+            assert_eq!(message.tool_use().unwrap().input, expected);
+
+            let messages = message_to_chat_messages(&message);
+            let calls = messages[0].tool_calls.as_ref().unwrap();
+            assert_eq!(calls[0].function.arguments, back);
+        }
     }
 
     #[test]

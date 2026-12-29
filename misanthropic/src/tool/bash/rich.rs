@@ -18,8 +18,8 @@
 //! the `tokio` feature (this whole module is gated on it).
 //!
 //! Every watched job gets exactly one such note, which [completes] its `run`
-//! call: also if the job is killed, or can't be watched to its end. So a
-//! driver that waits for it doesn't wait forever.
+//! call: also if the job is killed, can't be watched to its end, or is still
+//! running at teardown. So a driver that waits for it doesn't wait forever.
 //!
 //! [completes]: crate::tool::Notification::completes
 
@@ -135,9 +135,9 @@ impl RichBash {
         self.watchers.insert(job, Watcher { task, call_id });
     }
 
-    /// Stop watching `job`, which was killed, and say so in its watcher's
-    /// place unless that had its say already.
-    async fn unwatch_killed(&mut self, job: u64) {
+    /// Stop watching `job` and say in its watcher's place that it `ended`,
+    /// unless that had its say already.
+    async fn unwatch(&mut self, job: u64, ended: impl std::fmt::Display) {
         let Some(Watcher { task, call_id }) = self.watchers.remove(&job) else {
             return;
         };
@@ -145,7 +145,8 @@ impl RichBash {
         // The task sends its note without a pause after the job's end, so a
         // cancelled one has sent none.
         if task.await.is_err_and(|error| error.is_cancelled()) {
-            let note = format!("background job {job} was killed");
+            let note = format!("background job {job} {ended}");
+            // No one is subscribed: there is no one to tell.
             let _ = self.mailbox.send(note, [Role::User], Some(call_id));
         }
     }
@@ -153,9 +154,11 @@ impl RichBash {
 
 #[tool(name = "bash")]
 impl RichBash {
-    /// Run a shell command in the persistent session. For anything
-    /// long-running, set `background: true` — you'll be notified when it
-    /// finishes, so you don't have to wait or poll.
+    /// Run a shell command. Files persist between commands, but each gets a
+    /// fresh shell: set the variables and working directory it needs in the
+    /// command itself. For anything long-running, set `background: true` —
+    /// you'll be notified when it finishes, so you don't have to wait or
+    /// poll.
     #[method]
     async fn run(
         &mut self,
@@ -182,7 +185,8 @@ impl RichBash {
         }
     }
 
-    /// Reset the session — a fresh shell in the default working directory.
+    /// Reset the session: stop all background jobs and return to the default
+    /// working directory.
     #[method]
     async fn restart(&mut self, _args: Restart) -> Result<Content, Content> {
         match self.sandbox.restart().await {
@@ -199,7 +203,7 @@ impl RichBash {
         args: CheckOutput,
     ) -> Result<Content, Content> {
         match self.sandbox.poll(args.job).await {
-            Ok(result) => Ok(result.render().into()),
+            Ok(result) => Ok(result.render_poll(args.job).into()),
             Err(e) => Err(e.to_string().into()),
         }
     }
@@ -209,7 +213,7 @@ impl RichBash {
     async fn kill(&mut self, args: Kill) -> Result<Content, Content> {
         match self.sandbox.kill(args.job).await {
             Ok(()) => {
-                self.unwatch_killed(args.job).await;
+                self.unwatch(args.job, "was killed").await;
                 Ok(format!("killed background job {}", args.job).into())
             }
             Err(e) => Err(e.to_string().into()),
@@ -223,11 +227,15 @@ impl RichBash {
         Ok(())
     }
 
-    /// Abort outstanding watchers, then tear the sandbox down.
+    /// Tell of the jobs still running, which end with the sandbox, then tear
+    /// it down. A resumed conversation gets the notes.
     #[on_teardown]
     async fn stop(&mut self, _prompt: &mut Prompt) -> Result<(), BoxError> {
-        for (_, watcher) in self.watchers.drain() {
-            watcher.task.abort();
+        let mut jobs: Vec<u64> = self.watchers.keys().copied().collect();
+        jobs.sort_unstable();
+        for job in jobs {
+            self.unwatch(job, "was stopped: the sandbox was shut down")
+                .await;
         }
         self.sandbox.teardown().await?;
         Ok(())
@@ -249,18 +257,10 @@ impl RichBash {
 
 /// Format a finished background job's [`ExecResult`] as a notification body.
 fn completion_note(job: u64, result: &ExecResult) -> String {
-    let mut body = result.stdout.clone();
-    if !result.stderr.is_empty() {
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str(&result.stderr);
-    }
-    let exit = match result.exit {
-        Some(code) => format!(" (exit {code})"),
-        None => String::new(),
-    };
-    format!("background job {job} finished{exit}:\n{}", body.trim_end())
+    let output = result.output();
+    let mut note = format!("{}:\n{}", result.ending(job), output.trim_end());
+    result.push_advice(&mut note);
+    note
 }
 
 #[cfg(test)]
@@ -270,6 +270,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::tool::bash::TRUNCATED;
     use crate::tool::{
         Tool, Use,
         bash::{BashError, PROTOCOL_VERSION, Ready},
@@ -277,10 +278,12 @@ mod tests {
 
     /// A scripted sandbox: `run` of a command starting with `bg` backgrounds
     /// as job 7, `fail` makes every operation error, and `watch` (when on)
-    /// resolves at once with a finished job, or as `watched` says.
+    /// resolves at once with a finished job, or as `watched` says. With
+    /// `ended`, `kill` finds the job over, as `bashd` does.
     #[derive(Default)]
     struct Fake {
         fail: bool,
+        ended: bool,
         watch: bool,
         watched: Watched,
     }
@@ -351,6 +354,9 @@ mod tests {
             self.poll(job).await
         }
         async fn kill(&mut self, _job: u64) -> Result<(), BashError> {
+            if self.ended {
+                return Err(BashError::Protocol("already finished".into()));
+            }
             self.check()
         }
         async fn restart(&mut self) -> Result<(), BashError> {
@@ -449,6 +455,7 @@ mod tests {
         let (err, text) =
             call(&mut tool, "check_output", json!({ "job": 7 })).await;
         assert!(!err && text.contains("partial 7"), "{text}");
+        assert!(text.contains("still running"), "{text}");
         let (err, text) = call(&mut tool, "kill", json!({ "job": 7 })).await;
         assert!(!err && text.contains("killed background job 7"), "{text}");
         let (err, text) = call(&mut tool, "restart", json!({})).await;
@@ -493,6 +500,26 @@ mod tests {
         }
     }
 
+    /// A job that ended before its `kill` says so itself: the refused `kill`
+    /// takes nothing from its note.
+    #[tokio::test]
+    async fn a_kill_that_came_too_late_leaves_the_note() {
+        let mut tool = RichBash::new(Fake {
+            watch: true,
+            ended: true,
+            ..Default::default()
+        });
+        let mut notes = Tool::subscribe(&mut tool).unwrap();
+        call(&mut tool, "run", json!({ "command": "bg a" })).await;
+        let (err, text) = call(&mut tool, "kill", json!({ "job": 7 })).await;
+        assert!(err && text.contains("already finished"), "{text}");
+        let note = notes.recv().await.unwrap();
+        assert_eq!(note.completes.as_deref(), Some("id"));
+        let text = note.content.to_string();
+        assert!(text.contains("job 7 finished (exit 0)"), "{text}");
+        assert!(notes.try_recv().is_err(), "one note");
+    }
+
     #[tokio::test]
     async fn unwatchable_jobs_and_teardown_abort_watchers() {
         // Without `watch`, a background job stays check_output-only.
@@ -517,6 +544,35 @@ mod tests {
         assert_eq!(&*note.source, "box");
         tool.on_teardown(&mut Prompt::default()).await.unwrap();
         assert!(tool.watchers.is_empty());
+    }
+
+    /// A job that ends with the sandbox gets its one note too, and one that
+    /// had its note gets no second.
+    #[tokio::test]
+    async fn teardown_completes_running_jobs() {
+        for watched in [Watched::Runs, Watched::Finishes] {
+            let mut tool = RichBash::new(Fake {
+                watch: true,
+                watched,
+                ..Default::default()
+            });
+            let mut notes = Tool::subscribe(&mut tool).unwrap();
+            call(&mut tool, "run", json!({ "command": "bg a" })).await;
+            let says = match watched {
+                Watched::Runs => "background job 7 was stopped",
+                _ => "background job 7 finished",
+            };
+            let mut early = None;
+            if !matches!(watched, Watched::Runs) {
+                early = notes.recv().await;
+            }
+            tool.on_teardown(&mut Prompt::default()).await.unwrap();
+            let note = early.or_else(|| notes.try_recv().ok()).unwrap();
+            assert_eq!(note.completes.as_deref(), Some("id"));
+            let text = note.content.to_string();
+            assert!(text.contains(says), "{text}");
+            assert!(notes.try_recv().is_err(), "one note");
+        }
     }
 
     #[tokio::test]
@@ -558,6 +614,19 @@ mod tests {
         assert_eq!(
             completion_note(3, &result("out\n", "err\n", Some(0))),
             "background job 3 finished (exit 0):\nout\nerr"
+        );
+        let cut = ExecResult {
+            timed_out: true,
+            truncated: true,
+            advice: Some("a hint".into()),
+            ..result("out\n", "", Some(143))
+        };
+        assert_eq!(
+            completion_note(4, &cut),
+            format!(
+                "background job 4 timed out and was killed (exit 143):\nout\n\
+                 ({TRUNCATED})\n(a hint)"
+            )
         );
     }
 }

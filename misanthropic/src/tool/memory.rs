@@ -83,9 +83,10 @@ pub enum Known {
     View {
         /// Path under `MEMORY_ROOT`, e.g. `/memories/notes.md`.
         path: Cow<'static, str>,
-        /// Optional inclusive 1-indexed `[start, end]` line range for files.
+        /// Optional inclusive 1-indexed `[start, end]` line range for files
+        /// (`-1` as the end reads to EOF).
         #[serde(skip_serializing_if = "Option::is_none")]
-        view_range: Option<[u64; 2]>,
+        view_range: Option<[i64; 2]>,
     },
     /// Create a new file (errors if it already exists).
     Create {
@@ -100,8 +101,9 @@ pub enum Known {
         path: Cow<'static, str>,
         /// Text to find — must appear exactly once.
         old_str: Cow<'static, str>,
-        /// Replacement text.
-        new_str: Cow<'static, str>,
+        /// Replacement text. `None` deletes `old_str`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        new_str: Option<Cow<'static, str>>,
     },
     /// Insert text after a given (0-indexed-from-top) line.
     Insert {
@@ -125,6 +127,18 @@ pub enum Known {
         new_path: Cow<'static, str>,
     },
 }
+
+/// The `command` names of [`Known`], to tell a malformed command from an
+/// unsupported one.
+#[cfg(feature = "memory-fs")]
+const KNOWN: [&str; 6] = [
+    "view",
+    "create",
+    "str_replace",
+    "insert",
+    "delete",
+    "rename",
+];
 
 impl TryFrom<serde_json::Value> for Command {
     type Error = serde_json::Error;
@@ -177,8 +191,17 @@ pub enum MemoryError {
         /// The allowed extensions.
         allowed: Vec<String>,
     },
+    /// A `delete` or `rename` of `MEMORY_ROOT` itself.
+    Root,
     /// A command this crate does not model.
     UnknownCommand(String),
+    /// A command this crate models, with a missing or malformed field.
+    Malformed {
+        /// The command's name.
+        command: String,
+        /// What is wrong with it.
+        error: serde_json::Error,
+    },
     /// An underlying I/O error.
     Io(std::io::Error),
 }
@@ -235,8 +258,16 @@ impl std::fmt::Display for MemoryError {
                  allowed in memory: {}",
                 allowed.join(", ")
             ),
+            Self::Root => write!(
+                f,
+                "Error: {MEMORY_ROOT} itself cannot be deleted or renamed. \
+                 Name a file or directory in it."
+            ),
             Self::UnknownCommand(c) => {
                 write!(f, "Error: unsupported memory command `{c}`")
+            }
+            Self::Malformed { command, error } => {
+                write!(f, "Error: could not parse `{command}`: {error}")
             }
             Self::Io(e) => write!(f, "Error: {e}"),
         }
@@ -248,6 +279,7 @@ impl std::error::Error for MemoryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
+            Self::Malformed { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -342,6 +374,13 @@ impl FsMemoryBackend {
             .unwrap_or(false)
     }
 
+    /// Whether `resolved` is the [`root`](Self::root) itself, however spelled.
+    fn is_root(&self, resolved: &Path) -> bool {
+        resolved.strip_prefix(&self.root).is_ok_and(|rel| {
+            rel.components().all(|c| c == std::path::Component::CurDir)
+        })
+    }
+
     /// Run one [`Command`], returning the canonical model-facing string.
     async fn run(&self, command: Command) -> Result<String, MemoryError> {
         match command {
@@ -355,7 +394,10 @@ impl FsMemoryBackend {
                 path,
                 old_str,
                 new_str,
-            }) => self.str_replace(&path, &old_str, &new_str).await,
+            }) => {
+                let new_str = new_str.as_deref().unwrap_or_default();
+                self.str_replace(&path, &old_str, new_str).await
+            }
             Command::Known(Known::Insert {
                 path,
                 insert_line,
@@ -365,8 +407,13 @@ impl FsMemoryBackend {
             Command::Known(Known::Rename { old_path, new_path }) => {
                 self.rename(&old_path, &new_path).await
             }
-            Command::Unknown { command, .. } => {
-                Err(MemoryError::UnknownCommand(command.into_owned()))
+            Command::Unknown { command, rest } => {
+                let error = fs::malformed::<Known>(&KNOWN, &command, rest);
+                let command = command.into_owned();
+                Err(match error {
+                    Some(error) => MemoryError::Malformed { command, error },
+                    None => MemoryError::UnknownCommand(command),
+                })
             }
         }
     }
@@ -382,7 +429,7 @@ impl FsMemoryBackend {
     async fn view(
         &self,
         path: &str,
-        range: Option<[u64; 2]>,
+        range: Option<[i64; 2]>,
     ) -> Result<String, MemoryError> {
         let resolved = self.resolve(path)?;
         match tokio::fs::metadata(&resolved).await {
@@ -391,7 +438,7 @@ impl FsMemoryBackend {
                 let content = tokio::fs::read_to_string(&resolved).await?;
                 Ok(format!(
                     "Here's the content of {path} with line numbers:\n{}",
-                    fs::with_line_numbers(&content, range)
+                    fs::with_line_numbers(&content, fs::normalize_range(range))
                 ))
             }
             _ => Err(MemoryError::NotFound(path.to_string())),
@@ -561,6 +608,9 @@ impl FsMemoryBackend {
 
     async fn delete(&self, path: &str) -> Result<String, MemoryError> {
         let resolved = self.resolve(path)?;
+        if self.is_root(&resolved) {
+            return Err(MemoryError::Root);
+        }
         match tokio::fs::metadata(&resolved).await {
             Ok(meta) if meta.is_dir() => {
                 tokio::fs::remove_dir_all(&resolved).await?
@@ -578,13 +628,19 @@ impl FsMemoryBackend {
     ) -> Result<String, MemoryError> {
         let from = self.resolve(old_path)?;
         let to = self.resolve(new_path)?;
+        if self.is_root(&from) {
+            return Err(MemoryError::Root);
+        }
         if !tokio::fs::try_exists(&from).await.unwrap_or(false) {
             return Err(MemoryError::NotFound(old_path.to_string()));
         }
         if tokio::fs::try_exists(&to).await.unwrap_or(false) {
             return Err(MemoryError::DestExists(new_path.to_string()));
         }
-        if to.extension().is_some() && !self.extension_allowed(&to) {
+        // Only a directory may go without one: `view` lists no other file.
+        let needs_extension =
+            to.extension().is_some() || self.is_file(&from).await;
+        if needs_extension && !self.extension_allowed(&to) {
             return Err(MemoryError::Extension {
                 path: new_path.to_string(),
                 allowed: self.extensions.clone(),
@@ -697,6 +753,17 @@ mod tests {
         }
     }
 
+    /// [`KNOWN`] is every command [`Known`] has, by serde's own list.
+    #[cfg(feature = "memory-fs")]
+    #[test]
+    fn known_names_match_the_enum() {
+        let error = serde_json::from_str::<Known>(r#"{"command":""}"#)
+            .unwrap_err()
+            .to_string();
+        let names: Vec<&str> = error.split('`').skip(3).step_by(2).collect();
+        assert_eq!(names, KNOWN, "{error}");
+    }
+
     #[test]
     fn command_unknown_is_caught_not_dropped() {
         let raw = r#"{"command":"append","path":"/memories/a.md","text":"x"}"#;
@@ -763,7 +830,7 @@ mod tests {
             .run(Command::Known(Known::StrReplace {
                 path: "/memories/notes.md".into(),
                 old_str: "beta".into(),
-                new_str: "gamma".into(),
+                new_str: Some("gamma".into()),
             }))
             .await
             .unwrap();
@@ -788,7 +855,7 @@ mod tests {
             .run(Command::Known(Known::StrReplace {
                 path: "/memories/d.md".into(),
                 old_str: "dup".into(),
-                new_str: "x".into(),
+                new_str: Some("x".into()),
             }))
             .await
         {
@@ -1071,6 +1138,19 @@ mod tests {
             call(&mut backend, rename("/memories/o.md", "/memories/o.txt"))
                 .await;
         assert!(err && text.contains("only these file extensions"), "{text}");
+        // A listing would hide a file without one too; a directory is fine.
+        let (err, text) =
+            call(&mut backend, rename("/memories/o.md", "/memories/o")).await;
+        assert!(err && text.contains("only these file extensions"), "{text}");
+        assert!(dir.path().join("o.md").exists());
+        let (err, text) =
+            call(&mut backend, rename("/memories/d", "/memories/e")).await;
+        assert!(!err, "{text}");
+        assert!(
+            !call(&mut backend, rename("/memories/e", "/memories/d"))
+                .await
+                .0
+        );
 
         // Delete a file, a directory, and something missing.
         let delete = |path: &str| json!({ "command": "delete", "path": path });
@@ -1094,6 +1174,70 @@ mod tests {
         assert!(err && text.contains("unsupported memory command"), "{text}");
         let (err, text) = call(&mut backend, json!(42)).await;
         assert!(err && text.contains("could not parse"), "{text}");
+    }
+
+    /// `delete` spares the root, by any name, and what else is in it.
+    #[cfg(feature = "memory-fs")]
+    #[tokio::test]
+    async fn the_root_stays() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut backend = FsMemoryBackend::new(dir.path()).await.unwrap();
+        std::fs::write(dir.path().join("a.md"), "one").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "mine").unwrap();
+
+        for path in ["/memories", "/memories/", "/memories/.", ".", "./.", ""] {
+            for command in [
+                json!({ "command": "delete", "path": path }),
+                json!({ "command": "rename", "old_path": path,
+                    "new_path": "/memories/x" }),
+            ] {
+                let (err, text) = call(&mut backend, command).await;
+                assert!(err && text.contains("cannot be deleted"), "{text}");
+            }
+        }
+        assert!(dir.path().join("a.md").exists());
+        assert!(dir.path().join("keep.txt").exists());
+    }
+
+    /// The documented short forms: no `new_str`, and an end of `-1`.
+    #[cfg(feature = "memory-fs")]
+    #[tokio::test]
+    async fn optional_new_str_and_open_range() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut backend = FsMemoryBackend::new(dir.path()).await.unwrap();
+        let file = dir.path().join("a.md");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+
+        let (err, text) = call(
+            &mut backend,
+            json!({ "command": "view", "path": "/memories/a.md",
+                "view_range": [2, -1] }),
+        )
+        .await;
+        assert!(!err && !text.contains("one"), "{text}");
+        assert!(text.contains("two") && text.contains("three"), "{text}");
+
+        let raw = r#"{"command":"str_replace","path":"/memories/a.md","old_str":"two\n"}"#;
+        let command: Command = crate::utils::roundtrip(raw);
+        assert!(matches!(command, Command::Known(_)));
+        let (err, text) =
+            call(&mut backend, serde_json::from_str(raw).unwrap()).await;
+        assert!(!err, "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\nthree\n");
+
+        // A bad field of a known command isn't "unsupported".
+        let (err, text) = call(
+            &mut backend,
+            json!({ "command": "insert", "path": "/memories/a.md",
+                "insert_line": -1, "insert_text": "x" }),
+        )
+        .await;
+        assert!(err && text.contains("could not parse `insert`"), "{text}");
+        assert!(!text.contains("unsupported"), "{text}");
     }
 
     #[cfg(feature = "memory-fs")]

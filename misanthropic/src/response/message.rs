@@ -251,8 +251,14 @@ pub struct Container {
     ///
     /// [`Prompt::container`]: crate::Prompt::container
     pub id: Cow<'static, str>,
-    /// When the container expires (RFC 3339). Idle containers are reaped after
-    /// ~4.5 minutes; respond before then to keep a paused turn alive.
+    /// A time (RFC 3339) that moves on as the container is used. No deadline
+    /// of yours: a container [can be reused] for 30 days after its creation,
+    /// as a request with its [`id`](Self::id) restores an idle one, and a
+    /// [programmatic call] waits only about 4 minutes for its result, however
+    /// late this is.
+    ///
+    /// [can be reused]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#container-reuse>
+    /// [programmatic call]: crate::tool::Use::caller
     pub expires_at: Cow<'static, str>,
     /// The [`Skill`]s this request loaded, at the versions they resolved to.
     /// Absent when it loaded none.
@@ -530,8 +536,9 @@ impl Message {
     /// `None` where the next turn should start a new thread from the full
     /// conversation: after a [`Refusal`] (drop or rephrase the refused turn),
     /// a response to [`Discard`] or [clipped] (the thread may hold a turn the
-    /// prompt doesn't; one with a [`resumption_token`] continues), one the
-    /// API does not store (a [fallback model] wrote it, or it holds a
+    /// prompt doesn't; one with a [`resumption_token`] continues), an empty
+    /// one (which is not to be seated, see [`Done`]), one the API does not
+    /// store (a [fallback model] wrote it, or it holds a
     /// [compaction]), or a stream that ended before its stop reason.
     ///
     /// [message thread]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
@@ -539,6 +546,7 @@ impl Message {
     /// [`resume`]: crate::Prompt::resume
     /// [`Refusal`]: StopReason::Refusal
     /// [`Discard`]: Disposition::Discard
+    /// [`Done`]: Disposition::Done
     /// [clipped]: Disposition::Clipped
     /// [`resumption_token`]: Self::resumption_token
     /// [fallback model]: Self::used_fallback
@@ -546,12 +554,13 @@ impl Message {
     pub fn thread(&self) -> Option<prompt::ThreadId> {
         let content = &self.inner.content;
         let continues = match self.stop_reason.as_ref()? {
+            StopReason::PauseTurn => true,
+            // With no block the prompt has no turn to name, so all of it is
+            // sent.
             StopReason::EndTurn
             | StopReason::StopSequence
-            | StopReason::ToolUse
-            | StopReason::PauseTurn => true,
-            // The token goes on from where it stopped. With no whole block
-            // the prompt has no turn to name, so all of it is sent.
+            | StopReason::ToolUse => !content.is_empty(),
+            // The token goes on from where it stopped.
             StopReason::MaxTokens | StopReason::ServerTimeout => {
                 self.resumption_token().is_some() && !content.is_empty()
             }
@@ -566,25 +575,23 @@ impl Message {
         (continues && stored).then(|| self.id.clone().into())
     }
 
-    /// Parse the first [`Text`] [`Block`] as JSON into `T`, skipping any
-    /// leading [`Thought`] / [`RedactedThought`] blocks produced by
-    /// [Extended Thinking]. Intended for use with
-    /// [`Prompt::output_config`]: when structured output is enabled, the
-    /// response is guaranteed to contain exactly one JSON text block
-    /// matching the supplied schema.
+    /// Parse the last [`Text`] [`Block`] as JSON into `T`. Intended for use
+    /// with [`Prompt::output_config`]: when structured output is enabled, that
+    /// block matches the supplied schema. What comes before it doesn't have
+    /// to: thinking, text written around a [server tool]'s calls, or, before a
+    /// [`Fallback`], the unfinished JSON of a model that declined.
     ///
     /// Returns [`JsonError::Refusal`] / [`JsonError::ToolUse`] /
     /// [`JsonError::NoTextBlock`] for non-text outcomes so callers can
     /// handle [`Refusal`] explicitly without inspecting [`stop_reason`].
     ///
     /// [`Text`]: crate::prompt::message::Block::Text
-    /// [`Thought`]: crate::prompt::message::Block::Thought
-    /// [`RedactedThought`]: crate::prompt::message::Block::RedactedThought
+    /// [`Fallback`]: crate::prompt::message::Block::Fallback
     /// [`Block`]: crate::prompt::message::Block
     /// [`Prompt::output_config`]: crate::Prompt::output_config
     /// [`Refusal`]: StopReason::Refusal
     /// [`stop_reason`]: Message::stop_reason
-    /// [Extended Thinking]: <https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking>
+    /// [server tool]: crate::tool::ServerMethodDef
     pub fn json<T>(&self) -> Result<T, JsonError>
     where
         T: serde::de::DeserializeOwned,
@@ -606,7 +613,9 @@ impl Message {
         let text: &str = self
             .inner
             .content
+            .after_fallback()
             .iter()
+            .rev()
             .find_map(|b| match b {
                 Block::Text { text, .. } => Some(text.as_ref()),
                 _ => None,
@@ -928,6 +937,18 @@ impl StopReason {
 ///         Disposition::Paused | Disposition::ToolUse => {
 ///             let content = &response.inner.content;
 ///             let calls: Vec<_> = content.tool_uses().cloned().collect();
+///             // Stopped for a call and made none, as a compaction on demand
+///             // that called a tool and wrote no summary: a resend would
+///             // only try it again.
+///             if response.disposition().is_tool_use() && calls.is_empty() {
+///                 break;
+///             }
+///             // The turn goes on in the container its code ran in: a
+///             // programmatic call's result is refused without the id.
+///             if let Some(ran_in) = &response.container {
+///                 let container = prompt.container.get_or_insert_default();
+///                 container.id = Some(ran_in.id.clone());
+///             }
 ///             prompt.seat(response, &mut pending)?;
 ///             if calls.is_empty() {
 ///                 continue;
@@ -1024,6 +1045,11 @@ pub enum Disposition {
     ///
     /// [`Content::compaction_summary`] tells them apart.
     ///
+    /// A [`Compaction`](crate::prompt::Compaction) request that failed has no
+    /// block to tell it by, only empty content: it is what its
+    /// [`stop_reason`](Message::stop_reason) makes it, [`Done`](Self::Done),
+    /// [`Clipped`](Self::Clipped) or [`ToolUse`](Self::ToolUse).
+    ///
     /// [compaction]: crate::prompt::context
     /// [`Content::compaction_summary`]: crate::prompt::message::Content::compaction_summary
     Compaction,
@@ -1041,6 +1067,11 @@ pub enum Disposition {
     /// be a call too, or part of one: run none, as you couldn't answer them
     /// all.
     ///
+    /// If it has no call, nor the paused turn it continues, don't seat it or
+    /// resend: the answer to a [`Compaction`](crate::prompt::Compaction)
+    /// request [without a summary] can be one.
+    ///
+    /// [without a summary]: <https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand>
     /// [`Content::tool_uses`]: crate::prompt::message::Content::tool_uses
     ToolUse,
     /// Quiescent: [`EndTurn`](StopReason::EndTurn),
@@ -1389,7 +1420,9 @@ pub struct TokenCounts {
     /// Number of input tokens used to create the cache entry.
     pub cache_creation_input_tokens: Option<u64>,
     /// Cache-write breakdown by TTL. Sent on message-level usage (e.g.
-    /// `message_start`); absent on `message_delta` usage.
+    /// `message_start`); absent on `message_delta` usage. So `None` on a
+    /// streamed message whose delta has another total and no
+    /// [`iterations`](Usage#structfield.iterations) to break it down.
     pub cache_creation: Option<CacheCreation>,
     /// Number of input tokens read from the cache.
     pub cache_read_input_tokens: Option<u64>,
@@ -1571,9 +1604,11 @@ impl TokenCounts {
     /// cumulative, not increments: each counter the delta reports replaces
     /// ours, and one it omits (`None`, or a zero `u64` — older deltas sent
     /// only `output_tokens`) keeps ours. So does the TTL breakdown, which
-    /// deltas don't carry.
+    /// deltas don't carry, unless it is of another total.
     pub(crate) fn apply_delta(&mut self, delta: Self) {
         let reported = |count: u64| (count != 0).then_some(count);
+        let total = delta.cache_creation_input_tokens;
+        let same = total.is_none() || total == self.cache_creation_input_tokens;
         *self = Self {
             input_tokens: reported(delta.input_tokens)
                 .unwrap_or(self.input_tokens),
@@ -1582,7 +1617,9 @@ impl TokenCounts {
             cache_creation_input_tokens: delta
                 .cache_creation_input_tokens
                 .or(self.cache_creation_input_tokens),
-            cache_creation: delta.cache_creation.or(self.cache_creation),
+            cache_creation: delta
+                .cache_creation
+                .or(self.cache_creation.filter(|_| same)),
             cache_read_input_tokens: delta
                 .cache_read_input_tokens
                 .or(self.cache_read_input_tokens),
@@ -1791,28 +1828,53 @@ impl Usage {
     /// [fallbacks]: crate::Prompt::fallbacks
     /// [before any output]: <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing#rates>
     pub fn billed(&self) -> TokenCounts {
+        self.steps(false)
+            .fold(self.counts, |total, step| total + step.counts)
+    }
+
+    /// The [`iterations`](Self::iterations) that are, or aren't, `counted` in
+    /// the [`counts`](Self::counts).
+    fn steps(&self, counted: bool) -> impl Iterator<Item = &Iteration> {
         let steps = || self.iterations.iter().flatten();
         let fell_back =
             steps().any(|step| step.kind == IterationKind::FallbackMessage);
-        steps()
-            .filter(|step| match step.kind {
-                IterationKind::Compaction | IterationKind::AdvisorMessage => {
-                    true
-                }
-                // Before a fallback, an attempt that declined, which names
-                // its model. (Usages can be added up: a step without one is
-                // of another request, already in its counts.)
-                IterationKind::Message => fell_back && step.model.is_some(),
-                IterationKind::FallbackMessage | IterationKind::Other(_) => {
-                    false
-                }
+        steps().filter(move |step| {
+            let left_out =
+                match step.kind {
+                    IterationKind::Compaction
+                    | IterationKind::AdvisorMessage => true,
+                    // Before a fallback, an attempt that declined, which names
+                    // its model. (Usages can be added up: a step without one is
+                    // of another request, already in its counts.)
+                    IterationKind::Message => fell_back && step.model.is_some(),
+                    IterationKind::FallbackMessage
+                    | IterationKind::Other(_) => false,
+                };
+            left_out != counted
+        })
+    }
+
+    /// The breakdown by TTL of the [`counts`](Self::counts)' cache writes, as
+    /// far as the [`iterations`](Self::iterations) have it: `None` unless it
+    /// adds up.
+    fn cache_creation_by_step(&self) -> Option<CacheCreation> {
+        let total = self.counts.cache_creation_input_tokens?;
+        self.steps(true)
+            .filter_map(|step| step.counts.cache_creation)
+            .reduce(|a, b| a + b)
+            .filter(|sum| {
+                let CacheCreation {
+                    ephemeral_5m_input_tokens: five,
+                    ephemeral_1h_input_tokens: hour,
+                } = sum;
+                five + hour == total
             })
-            .fold(self.counts, |total, step| total + step.counts)
     }
 
     /// `TokenCounts::apply_delta`, keeping what else the delta omits.
     pub(crate) fn apply_delta(&mut self, delta: Self) {
         let counts = delta.counts;
+        let had_breakdown = self.counts.cache_creation.is_some();
         self.counts.apply_delta(counts);
         // With a breakdown to vouch for it, a zero is a count: a turn that is
         // only a compaction replaces the start's tokens with none.
@@ -1824,6 +1886,9 @@ impl Usage {
             self.counts.output_tokens = counts.output_tokens;
         }
         self.iterations = delta.iterations.or(self.iterations.take());
+        if had_breakdown && self.counts.cache_creation.is_none() {
+            self.counts.cache_creation = self.cache_creation_by_step();
+        }
         self.fallback_credit =
             delta.fallback_credit.or(self.fallback_credit.take());
         self.speed = delta.speed.or(self.speed.take());
@@ -2323,6 +2388,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn deserialize_response_message() {
         let message: Message = serde_json::from_str(RESPONSE_JSON).unwrap();
         assert_eq!(message.inner.content.len(), 1); // single block
@@ -2571,6 +2637,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_deserialize_response_message() {
         let static_message: Message =
             serde_json::from_str(RESPONSE_JSON).unwrap();
@@ -2611,7 +2678,7 @@ mod tests {
                 prompt::message::markers::Assistant,
                 content,
             ),
-            model: crate::Id::Sonnet35.into(),
+            model: crate::Id::Haiku45.into(),
             stop_reason,
             stop_sequence: None,
             stop_details: None,
@@ -2737,7 +2804,7 @@ mod tests {
                 prompt::message::markers::Assistant,
                 prompt::message::Content::text("Hello, **world**!"),
             ),
-            model: crate::Id::Sonnet35.into(),
+            model: crate::Id::Haiku45.into(),
             stop_reason: None,
             stop_sequence: None,
             stop_details: None,
@@ -2767,6 +2834,7 @@ mod tests {
     /// provider-side construction path (#134) is field-for-field equivalent
     /// to the deserialize path the `Client` uses.
     #[test]
+    #[allow(deprecated)]
     fn builder_matches_deserialize_path() {
         let wire: Message = serde_json::from_str(RESPONSE_JSON).unwrap();
 
@@ -2941,5 +3009,89 @@ mod tests {
             assert!(!matches!(category, RefusalCategory::Other(_)), "{name}");
             assert_eq!(serde_json::to_value(&category).unwrap(), name);
         }
+    }
+
+    /// "Read the JSON from the last `text` block": with server tools there can
+    /// be text before it, and after a fallback the declined model's.
+    #[test]
+    fn json_reads_the_last_text_block() {
+        let fallback = r#"{"type":"fallback",
+            "from":{"model":"claude-fable-5"},
+            "to":{"model":"claude-opus-4-8"},
+            "trigger":{"type":"refusal","category":"cyber"}}"#;
+        let read = |content: &[&str]| -> Result<Vec<u8>, JsonError> {
+            let mut message: Message =
+                serde_json::from_str(RESPONSE_JSON).unwrap();
+            message.stop_reason = Some(StopReason::EndTurn);
+            message.inner.content =
+                serde_json::from_str(&format!("[{}]", content.join(",")))
+                    .unwrap();
+            message.json()
+        };
+        let answer = r#"{"type":"text","text":"[1,2,3]"}"#;
+
+        let said = r#"{"type":"text","text":"I'll search first."}"#;
+        assert_eq!(read(&[said, answer]).unwrap(), [1, 2, 3]);
+        let earlier = r#"{"type":"text","text":"[9]"}"#;
+        assert_eq!(read(&[earlier, answer]).unwrap(), [1, 2, 3]);
+        let cut = r#"{"type":"text","text":"[1,2,"}"#;
+        assert_eq!(read(&[cut, fallback, answer]).unwrap(), [1, 2, 3]);
+
+        // What the declined model wrote is never the answer.
+        assert!(matches!(
+            read(&[earlier, fallback]),
+            Err(JsonError::NoTextBlock)
+        ));
+    }
+
+    /// The delta's totals can be of another attempt than the start's, whose
+    /// breakdown by TTL then says nothing about them.
+    #[test]
+    fn a_delta_with_a_new_cache_total_replaces_its_breakdown() {
+        let written = |tokens| {
+            TokenCounts::default()
+                .cache_creation_input_tokens(tokens)
+                .cache_creation(
+                    CacheCreation::default().ephemeral_5m_input_tokens(tokens),
+                )
+        };
+        let steps: Vec<Iteration> = serde_json::from_str(
+            r#"[{"type":"message","model":"claude-fable-5",
+                 "input_tokens":5,"output_tokens":2,
+                 "cache_creation_input_tokens":8000,
+                 "cache_creation":{"ephemeral_5m_input_tokens":8000,
+                                   "ephemeral_1h_input_tokens":0}},
+                {"type":"fallback_message","model":"claude-opus-4-8",
+                 "input_tokens":7,"output_tokens":3,
+                 "cache_creation_input_tokens":500,
+                 "cache_creation":{"ephemeral_5m_input_tokens":500,
+                                   "ephemeral_1h_input_tokens":0}}]"#,
+        )
+        .unwrap();
+        let delta = |tokens| {
+            Usage::from(
+                TokenCounts::new(7, 3).cache_creation_input_tokens(tokens),
+            )
+        };
+        let five = |usage: TokenCounts| {
+            usage.cache_creation.map(|c| c.ephemeral_5m_input_tokens)
+        };
+
+        let mut usage = Usage::from(written(8000));
+        usage.apply_delta(delta(500).iterations(steps));
+        assert_eq!(five(usage.counts), Some(500));
+        assert_eq!(usage.billed().cache_creation_input_tokens, Some(8500));
+        assert_eq!(five(usage.billed()), Some(8500));
+
+        // Nothing to go by: none is better than a wrong one.
+        let mut usage = Usage::from(written(8000));
+        usage.apply_delta(delta(500));
+        assert_eq!(five(usage.counts), None);
+
+        // The same total, or none: still the start's.
+        let mut usage = Usage::from(written(8000));
+        usage.apply_delta(delta(8000));
+        usage.apply_delta(TokenCounts::new(0, 9).into());
+        assert_eq!(five(usage.counts), Some(8000));
     }
 }

@@ -118,6 +118,11 @@ pub enum Known {
     },
 }
 
+/// The `command` names of [`Known`], to tell a malformed command from an
+/// unsupported one.
+#[cfg(feature = "text-editor-fs")]
+const KNOWN: [&str; 4] = ["view", "create", "str_replace", "insert"];
+
 impl TryFrom<serde_json::Value> for Command {
     type Error = serde_json::Error;
 
@@ -160,6 +165,13 @@ pub enum EditorError {
     },
     /// A command this crate does not model (e.g. `undo_edit`).
     UnknownCommand(String),
+    /// A command this crate models, with a missing or malformed field.
+    Malformed {
+        /// The command's name.
+        command: String,
+        /// What is wrong with it.
+        error: serde_json::Error,
+    },
     /// An underlying I/O error.
     Io(std::io::Error),
 }
@@ -204,6 +216,9 @@ impl std::fmt::Display for EditorError {
             Self::UnknownCommand(c) => {
                 write!(f, "Error: unsupported text editor command `{c}`")
             }
+            Self::Malformed { command, error } => {
+                write!(f, "Error: could not parse `{command}`: {error}")
+            }
             Self::Io(e) => write!(f, "Error: {e}"),
         }
     }
@@ -214,6 +229,7 @@ impl std::error::Error for EditorError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
+            Self::Malformed { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -252,8 +268,8 @@ impl From<std::io::Error> for EditorError {
 pub struct FsEditorBackend {
     /// The working directory all paths are jailed to.
     root: PathBuf,
-    /// Truncate a `view`'s file contents to roughly this many characters, if
-    /// set. Mirrored onto the advertised [`definitions`](Tool::definitions).
+    /// Truncate a `view`'s file contents to this many characters, if set.
+    /// Mirrored onto the advertised [`definitions`](Tool::definitions).
     max_characters: Option<u32>,
 }
 
@@ -270,8 +286,9 @@ impl FsEditorBackend {
         })
     }
 
-    /// Cap `view` output at roughly `max` characters (advertised on the tool
-    /// definition as `max_characters`, and enforced locally).
+    /// Show at most `max` characters of a file per `view` (advertised on the
+    /// tool definition as `max_characters`, and enforced locally). A view that
+    /// this cuts says which lines are missing, for a `view_range` to read.
     pub fn with_max_characters(mut self, max: u32) -> Self {
         self.max_characters = Some(max);
         self
@@ -308,8 +325,13 @@ impl FsEditorBackend {
                 insert_line,
                 insert_text,
             }) => self.insert(&path, insert_line, &insert_text).await,
-            Command::Unknown { command, .. } => {
-                Err(EditorError::UnknownCommand(command.into_owned()))
+            Command::Unknown { command, rest } => {
+                let error = fs::malformed::<Known>(&KNOWN, &command, rest);
+                let command = command.into_owned();
+                Err(match error {
+                    Some(error) => EditorError::Malformed { command, error },
+                    None => EditorError::UnknownCommand(command),
+                })
             }
         }
     }
@@ -331,13 +353,16 @@ impl FsEditorBackend {
         match tokio::fs::metadata(&resolved).await {
             Ok(meta) if meta.is_dir() => self.list_dir(&resolved).await,
             Ok(meta) if meta.is_file() => {
-                let mut content = tokio::fs::read_to_string(&resolved).await?;
-                if let Some(max) = self.max_characters
-                    && content.chars().count() > max as usize
-                {
-                    content = content.chars().take(max as usize).collect();
-                }
-                Ok(fs::with_line_numbers(&content, normalize_range(range)))
+                let content = tokio::fs::read_to_string(&resolved).await?;
+                let range = fs::normalize_range(range);
+                Ok(match self.max_characters {
+                    Some(max) => fs::with_line_numbers_capped(
+                        &content,
+                        range,
+                        max as usize,
+                    ),
+                    None => fs::with_line_numbers(&content, range),
+                })
             }
             _ => Err(EditorError::NotFound(path.to_string())),
         }
@@ -426,18 +451,6 @@ impl FsEditorBackend {
     }
 }
 
-/// Normalize a text-editor `view_range` (`[i64; 2]`, where `-1` means EOF) into
-/// the `[u64; 2]` inclusive range [`fs::with_line_numbers`] expects. A negative
-/// or zero end becomes "read to end".
-#[cfg(feature = "text-editor-fs")]
-fn normalize_range(range: Option<[i64; 2]>) -> Option<[u64; 2]> {
-    range.map(|[start, end]| {
-        let start = start.max(1) as u64;
-        let end = if end < 0 { u64::MAX } else { end as u64 };
-        [start, end]
-    })
-}
-
 #[cfg(feature = "text-editor-fs")]
 #[async_trait::async_trait]
 impl Tool for FsEditorBackend {
@@ -496,6 +509,17 @@ mod tests {
             let cmd: Command = serde_json::from_str(raw).unwrap();
             assert!(matches!(cmd, Command::Known(_)), "{raw}");
         }
+    }
+
+    /// [`KNOWN`] is every command [`Known`] has, by serde's own list.
+    #[cfg(feature = "text-editor-fs")]
+    #[test]
+    fn known_names_match_the_enum() {
+        let error = serde_json::from_str::<Known>(r#"{"command":""}"#)
+            .unwrap_err()
+            .to_string();
+        let names: Vec<&str> = error.split('`').skip(3).step_by(2).collect();
+        assert_eq!(names, KNOWN, "{error}");
     }
 
     #[test]
@@ -615,7 +639,8 @@ mod tests {
             }))
             .await
             .unwrap();
-        // max_characters truncates the raw content before numbering.
+        // max_characters counts the file's text, not the line numbers, and
+        // the model is told of the cut.
         let viewed = backend
             .run(Command::Known(Known::View {
                 path: "f.txt".into(),
@@ -623,7 +648,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(viewed, "     1\tabc\n");
+        assert!(viewed.starts_with("     1\tabc\n[Cut at"), "{viewed}");
         // The def advertises the cap.
         let defs = backend.definitions();
         let json = serde_json::to_value(&defs[0]).unwrap();
@@ -759,6 +784,15 @@ mod tests {
         )
         .await;
         assert!(!text.contains("three"), "capped at 9 chars: {text}");
+        assert!(text.contains("view_range [3, 3]"), "{text}");
+        let (err, text) = call(
+            &mut backend,
+            json!({ "command": "view", "path": "src/a.py",
+                "view_range": [3, 3] }),
+        )
+        .await;
+        assert!(!err);
+        assert_eq!(text, "     3\tthree\n", "what the cap hid");
         let (err, text) =
             call(&mut backend, json!({ "command": "view", "path": "x.py" }))
                 .await;
@@ -807,7 +841,16 @@ mod tests {
             json!({ "command": "undo_edit", "path": "d.py" }),
         )
         .await;
-        assert!(err && text.contains("`undo_edit`"), "{text}");
+        assert!(err && text.contains("unsupported"), "{text}");
+        assert!(text.contains("`undo_edit`"), "{text}");
+        // One it does model, badly formed, isn't called unsupported.
+        let (err, text) = call(
+            &mut backend,
+            json!({ "command": "str_replace", "path": "d.py", "old_str": "x" }),
+        )
+        .await;
+        assert!(err && text.contains("missing field `new_str`"), "{text}");
+        assert!(!text.contains("unsupported"), "{text}");
         let (err, text) = call(&mut backend, json!("view")).await;
         assert!(err && text.contains("could not parse"), "{text}");
     }
@@ -831,9 +874,9 @@ mod tests {
     #[cfg(feature = "text-editor-fs")]
     #[test]
     fn view_ranges_normalize() {
-        assert_eq!(normalize_range(None), None);
-        assert_eq!(normalize_range(Some([0, -1])), Some([1, u64::MAX]));
-        assert_eq!(normalize_range(Some([3, 5])), Some([3, 5]));
+        assert_eq!(fs::normalize_range(None), None);
+        assert_eq!(fs::normalize_range(Some([0, -1])), Some([1, u64::MAX]));
+        assert_eq!(fs::normalize_range(Some([3, 5])), Some([3, 5]));
     }
 
     #[tokio::test]

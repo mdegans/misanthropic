@@ -6,9 +6,10 @@ pub(crate) fn cold_path() {}
 pub(crate) const REDACTED: &str = "[REDACTED]";
 
 /// `json` for a log, or to show, without its secrets. The one place that
-/// knows them: every line that logs a request or a response goes through it. A
-/// response's does by way of [`Sent::logged`](crate::key::Sent::logged), which
-/// also knows the credential that was sent, by any name.
+/// knows them: every line that logs a request or a response goes through it,
+/// and a body that an error shows. A response's line does by way of
+/// [`Sent::logged`](crate::key::Sent::logged), which also knows the credential
+/// that was sent, by any name.
 ///
 /// - The value of a key that names a token or a credential: a
 ///   [`FallbackCredit`], a [`ResumptionToken`], an [`McpServer`]'s
@@ -17,13 +18,14 @@ pub(crate) const REDACTED: &str = "[REDACTED]";
 ///   [`redact_url`](crate::tool::redact_url).
 ///
 /// Works on the text, so that a body logged because it does not parse, many
-/// lines of results or a pretty-printed request are all covered. The value of
-/// *any* such key goes, a tool input's too: only the log is the poorer.
+/// lines of results or a pretty-printed request are all covered, as is one
+/// with stray quotes around the JSON. The value of *any* such key goes, a tool
+/// input's too: only the log is the poorer.
 ///
 /// [`FallbackCredit`]: crate::prompt::FallbackCredit
 /// [`McpServer`]: crate::tool::McpServer
 /// [`ResumptionToken`]: crate::prompt::ResumptionToken
-#[cfg(any(feature = "log", feature = "markdown", test))]
+#[cfg(any(feature = "client", feature = "log", feature = "markdown", test))]
 pub(crate) fn redact(json: &str) -> String {
     /// The keys whose string value is a secret.
     const SECRET: [&str; 6] = [
@@ -55,24 +57,49 @@ pub(crate) fn redact(json: &str) -> String {
         serde_json::from_str(string).ok()
     }
 
+    /// How many brackets are open after `json`, which is outside a string.
+    fn brackets(open: Option<usize>, json: &str) -> Option<usize> {
+        json.bytes().fold(open, |open, byte| match (open, byte) {
+            (Some(open), b'[') => Some(open + 1),
+            (Some(open), b']') => open.checked_sub(1).filter(|&n| n > 0),
+            (open, _) => open,
+        })
+    }
+
     let mut out = String::with_capacity(json.len());
     let mut at = 0;
     // How many brackets are open since a `mcp_servers`, while one is.
     let mut servers: Option<usize> = None;
     while let Some(start) = json[at..].find('"').map(|i| at + i) {
-        for byte in json[at..start].bytes() {
-            servers = match (servers, byte) {
-                (Some(open), b'[') => Some(open + 1),
-                (Some(open), b']') => open.checked_sub(1).filter(|&n| n > 0),
-                (servers, _) => servers,
-            };
-        }
+        servers = brackets(servers, &json[at..start]);
         let end = string_end(json, start);
+        let string = &json[start..end];
+        // No string has a line break in it, nor is one followed by anything
+        // but these: the first quote was a stray one. If the last is the end
+        // of the line, go on after it; else that may be where one starts.
+        let after = json[end..].trim_start();
+        let line = string.find('\n').map(|i| start + i);
+        let next = match line {
+            Some(line) => Some(line),
+            None if after.is_empty()
+                || after.starts_with([',', ':', ']', '}'])
+                || json[end..].starts_with(['\r', '\n']) =>
+            {
+                None
+            }
+            None => Some(end - 1),
+        };
+        if let Some(next) = next.filter(|&next| next > start) {
+            servers = brackets(servers, &json[start..next]);
+            out.push_str(&json[at..next]);
+            at = next;
+            continue;
+        }
         out.push_str(&json[at..end]);
         at = end;
 
         // A key, if a value follows.
-        let Some(value) = json[end..].trim_start().strip_prefix(':') else {
+        let Some(value) = after.strip_prefix(':') else {
             continue;
         };
         let value = value.trim_start();
@@ -613,6 +640,19 @@ mod redact_tests {
             (
                 "{\"token\":\"é\"}\n{\"token\":\"b\",\"c\":\"ü\"}",
                 "{\"token\":\"[REDACTED]\"}\n{\"token\":\"[REDACTED]\",\"c\":\"ü\"}",
+            ),
+            // Quotes that are no JSON's, before it or in between.
+            (
+                r#"Bad request" {"mcp_servers":[{"token":"a","url":"https://a.b/c"}]}"#,
+                r#"Bad request" {"mcp_servers":[{"token":"[REDACTED]","url":"https://a.b/[REDACTED]"}]}"#,
+            ),
+            (
+                r#"5" by "6", then "{"token":"a","b":"c"}" and {"token":"b"}"#,
+                r#"5" by "6", then "{"token":"[REDACTED]","b":"c"}" and {"token":"[REDACTED]"}"#,
+            ),
+            (
+                "it said \"no\n{\"token\":\"a\"}\n\"\n{\"token\":\"b\"}",
+                "it said \"no\n{\"token\":\"[REDACTED]\"}\n\"\n{\"token\":\"[REDACTED]\"}",
             ),
             // The other names of one.
             (

@@ -4,10 +4,17 @@
 //! [`Bash::latest`]) but *client-executed*: the model emits an ordinary [`Use`]
 //! (`name: "bash"`) whose [`input`](Use::input) is a
 //! [`Command`](crate::tool::bash::Command), and *you* run it — in a **sandbox**,
-//! not a filesystem jail. Because `docker exec` per command loses the working
-//! directory and environment, the sandbox runs a tiny **`bashd`** daemon inside
-//! the container that owns a persistent session and serves the HTTP/SSE protocol
-//! in this module, reached over a published `127.0.0.1` port.
+//! not a filesystem jail. The sandbox runs a tiny **`bashd`** daemon inside the
+//! container, which streams output, enforces timeouts, runs background jobs and
+//! serves the HTTP/SSE protocol in this module, reached over a published
+//! `127.0.0.1` port.
+//!
+//! Each command gets a fresh login shell (`bash -lc`). Files persist from one
+//! command to the next (`~/.profile` and `~/.bashrc` among them); variables,
+//! functions and shell options don't, and the working directory only if the
+//! sandbox is set to keep it ([`Ready::persist_cwd`]).
+//!
+//! [`Ready::persist_cwd`]: crate::tool::bash::Ready::persist_cwd
 //!
 //! This module is sandbox-agnostic: it provides the typed
 //! [`Command`](crate::tool::bash::Command) vocabulary,
@@ -109,10 +116,12 @@ pub enum Command {
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum Known {
-    /// Reset the session — a fresh shell in the default working directory.
-    /// `{"restart": true}`.
+    /// Reset the session: stop its background jobs and return to the default
+    /// working directory. `{"restart": true}`; a `false` is no restart, and
+    /// leaves the `command` beside it to [`Run`](Known::Run).
     Restart {
         /// Always `true`; restart the bash session.
+        #[serde(deserialize_with = "only_true")]
         restart: bool,
     },
     /// Check on a background job started with `background: true`, returning its
@@ -126,7 +135,7 @@ pub enum Known {
         /// The job id to kill.
         kill: u64,
     },
-    /// Run a shell command in the persistent session.
+    /// Run a shell command.
     Run {
         /// The shell command to run.
         command: Cow<'static, str>,
@@ -139,6 +148,17 @@ pub enum Known {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
     },
+}
+
+/// Refuses `false`, which asks for no restart.
+fn only_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match bool::deserialize(deserializer)? {
+        true => Ok(true),
+        false => Err(serde::de::Error::custom("`restart` is only ever true")),
+    }
 }
 
 impl TryFrom<serde_json::Value> for Command {
@@ -221,6 +241,7 @@ pub struct Outcome {
     /// The `Request::id` this is the outcome of.
     pub id: u64,
     /// The command's exit code, or `None` while a backgrounded job still runs.
+    /// 128 plus the signal's number if one killed it, as shells report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<i32>,
     /// Whether the command is still running (a backgrounded job).
@@ -341,7 +362,9 @@ pub struct ExecResult {
     pub stdout: String,
     /// Merged standard error.
     pub stderr: String,
-    /// Exit code, or `None` while a backgrounded job still runs.
+    /// Exit code, or `None` while a backgrounded job still runs. 128 plus the
+    /// signal's number if one killed it, as shells report it (137: killed, as
+    /// when out of memory).
     pub exit: Option<i32>,
     /// Whether the command is still running.
     pub running: bool,
@@ -360,34 +383,82 @@ pub struct ExecResult {
 
 impl ExecResult {
     /// Render this result as the single model-facing string a bash `tool_use`
-    /// expects: stdout, then stderr, then any timeout/exit/advice notes.
+    /// expects: stdout, then stderr, then any truncation/timeout/exit/advice
+    /// notes. A [`running`](Self::running) one is the receipt of a background
+    /// job just started; for a look at one, see [`render_poll`].
+    ///
+    /// [`render_poll`]: Self::render_poll
     pub fn render(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&self.stdout);
+        let mut out = self.output();
+        match self.job {
+            Some(job) if self.running => {
+                push_note(&mut out, &format!("started background job {job}"));
+            }
+            Some(job) => push_note(&mut out, &self.ending(job)),
+            None => {
+                if self.timed_out {
+                    push_note(&mut out, "command timed out");
+                }
+                if let Some(code) = self.exit.filter(|code| *code != 0) {
+                    push_note(&mut out, &format!("exit code: {code}"));
+                }
+            }
+        }
+        self.push_advice(&mut out);
+        out
+    }
+
+    /// Render a look at background job `job` ([`BashSandbox::poll`]): the new
+    /// output, then whether the job is still running or how it ended.
+    pub fn render_poll(&self, job: u64) -> String {
+        let mut out = self.output();
+        let status = match self.running {
+            true => format!("background job {job} is still running"),
+            false => self.ending(job),
+        };
+        push_note(&mut out, &status);
+        self.push_advice(&mut out);
+        out
+    }
+
+    /// Stdout, then stderr, then a note if the sandbox cut them.
+    fn output(&self) -> String {
+        let mut out = self.stdout.clone();
         if !self.stderr.is_empty() {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
             out.push_str(&self.stderr);
         }
-        if self.timed_out {
-            push_note(&mut out, "command timed out");
-        }
-        match self.exit {
-            Some(code) if code != 0 => {
-                push_note(&mut out, &format!("exit code: {code}"))
-            }
-            _ => {}
-        }
-        if let Some(job) = self.job {
-            push_note(&mut out, &format!("started background job {job}"));
-        }
-        if let Some(advice) = &self.advice {
-            push_note(&mut out, advice);
+        if self.truncated {
+            push_note(&mut out, TRUNCATED);
         }
         out
     }
+
+    /// How background job `job`, no longer running, ended.
+    fn ending(&self, job: u64) -> String {
+        let how = match self.timed_out {
+            true => "timed out and was killed",
+            false => "finished",
+        };
+        match self.exit {
+            Some(code) => format!("background job {job} {how} (exit {code})"),
+            None => format!("background job {job} {how}"),
+        }
+    }
+
+    fn push_advice(&self, out: &mut String) {
+        if let Some(advice) = &self.advice {
+            push_note(out, advice);
+        }
+    }
 }
+
+/// What the model is told when the daemon's cap cut the output.
+const TRUNCATED: &str = "output was cut at the size limit and the rest is \
+                         lost; to read all of it, send it to a file and read \
+                         that in parts";
 
 /// Append a parenthesized note on its own line.
 fn push_note(out: &mut String, note: &str) {
@@ -421,7 +492,7 @@ pub enum BashError {
     Backend(String),
 }
 
-/// A place to run bash commands: a persistent session backed by some sandbox
+/// A place to run bash commands: a session backed by some sandbox
 /// (the reference one is `DockerSandbox`, behind `bash-container`).
 ///
 /// The lifecycle methods are where **host-side** concerns live — notably the
@@ -436,7 +507,9 @@ pub trait BashSandbox: Send {
 
     /// Run one [`Command`] in the session, returning the aggregated result. A
     /// `Run` with `background: true` returns immediately with the job id set on
-    /// [`ExecResult::job`].
+    /// [`ExecResult::job`]. Any other is over when its shell exits: a process
+    /// it leaves behind (`server &`) lives on, and [`ExecResult::advice`] says
+    /// so if its output is lost.
     async fn exec(&mut self, command: Command)
     -> Result<ExecResult, BashError>;
 
@@ -452,7 +525,8 @@ pub trait BashSandbox: Send {
         timeout: Option<Duration>,
     ) -> Result<ExecResult, BashError>;
 
-    /// Signal a background job's process group (TERM→grace→KILL).
+    /// Signal a background job's process group (TERM→grace→KILL). An error if
+    /// the job has already ended, as nothing was signalled.
     async fn kill(&mut self, job: u64) -> Result<(), BashError>;
 
     /// Reset the session (a fresh shell). At this layer `restart` may *also*
@@ -564,7 +638,8 @@ impl<S: BashSandbox> Tool for BashTool<S> {
             // `poll`/`kill` address a background job by id, via their own
             // endpoints rather than the run stream.
             Command::Known(Known::Poll { poll }) => {
-                render(id, self.sandbox.poll(poll).await)
+                let polled = self.sandbox.poll(poll).await;
+                render(id, polled, |result| result.render_poll(poll))
             }
             Command::Known(Known::Kill { kill }) => {
                 match self.sandbox.kill(kill).await {
@@ -579,20 +654,24 @@ impl<S: BashSandbox> Tool for BashTool<S> {
             }
             // `Run` (foreground or background) and anything unknown go to the
             // run endpoint.
-            other => render(id, self.sandbox.exec(other).await),
+            other => {
+                let result = self.sandbox.exec(other).await;
+                render(id, result, ExecResult::render)
+            }
         }
     }
 }
 
-/// Render an [`ExecResult`] (or error) into a model-facing
+/// Turn an [`ExecResult`] (rendered `with`) or error into a model-facing
 /// [`tool::Result`](crate::tool::Result); a timeout is surfaced as an error.
 fn render(
     id: Cow<'static, str>,
     result: std::result::Result<ExecResult, BashError>,
+    with: impl FnOnce(&ExecResult) -> String,
 ) -> crate::tool::Result {
     match result {
         Ok(result) => {
-            let reply = crate::tool::Result::new(id, result.render());
+            let reply = crate::tool::Result::new(id, with(&result));
             if result.timed_out {
                 reply.error()
             } else {
@@ -648,6 +727,21 @@ mod tests {
         let cmd: Command =
             serde_json::from_str(r#"{"command":"ls","unrelated":1}"#).unwrap();
         assert!(matches!(cmd, Command::Known(Known::Run { .. })));
+    }
+
+    /// Both of the predefined tool's parameters, filled in: `false` asks for
+    /// no restart.
+    #[test]
+    fn restart_false_runs_the_command() {
+        let parse = |raw| serde_json::from_str::<Command>(raw).unwrap();
+        let run = parse(r#"{"command":"ls","restart":false}"#);
+        assert!(
+            matches!(&run, Command::Known(Known::Run { command, .. })
+                if command == "ls"),
+            "{run:?}"
+        );
+        let nothing = parse(r#"{"restart":false}"#);
+        assert!(matches!(nothing, Command::Unknown { .. }), "{nothing:?}");
     }
 
     #[test]
@@ -758,6 +852,43 @@ mod tests {
         assert!(s.contains("out"));
         assert!(s.contains("err"));
         assert!(s.contains("exit code: 2"));
+    }
+
+    #[test]
+    fn exec_result_render_says_what_was_cut() {
+        let cut = ExecResult {
+            stdout: "partial".into(),
+            exit: Some(0),
+            truncated: true,
+            ..Default::default()
+        };
+        assert_eq!(cut.render(), format!("partial\n({TRUNCATED})"));
+        assert!(cut.render_poll(7).contains(TRUNCATED));
+    }
+
+    /// Starting a job, looking at one that runs, and at one that ended.
+    #[test]
+    fn exec_result_render_tells_job_states_apart() {
+        let job = |running, exit, timed_out| ExecResult {
+            stdout: "x\n".into(),
+            job: Some(7),
+            running,
+            exit,
+            timed_out,
+            ..Default::default()
+        };
+        let running = job(true, None, false);
+        assert_eq!(running.render(), "x\n(started background job 7)");
+        for (result, want) in [
+            (running, "is still running"),
+            (job(false, Some(0), false), "finished (exit 0)"),
+            (job(false, Some(2), false), "finished (exit 2)"),
+            (job(false, None, false), "finished"),
+            (job(false, None, true), "timed out and was killed"),
+        ] {
+            let want = format!("x\n(background job 7 {want})");
+            assert_eq!(result.render_poll(7), want);
+        }
     }
 
     /// A trivial in-process sandbox: `exec` echoes the command, so `BashTool`
@@ -871,7 +1002,9 @@ mod tests {
             )
             .await;
         assert!(!polled.is_error(), "{}", polled.content);
-        assert!(polled.content.to_string().contains("job 7"));
+        let text = polled.content.to_string();
+        assert!(text.contains("output of job 7"), "{text}");
+        assert!(text.contains("background job 7 finished"), "{text}");
 
         // `kill` routes to the sandbox layer.
         let killed = tool

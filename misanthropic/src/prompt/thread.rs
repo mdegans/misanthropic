@@ -498,4 +498,23 @@ mod tests {
         let reply = client.message(prompt.on_thread(None)).await.unwrap();
         assert!(reply.to_string().to_lowercase().contains("plum"));
     }
+
+    /// An empty reply is not seated, so the prompt has no turn for its id to
+    /// name: a request that continued from it would repeat the last one.
+    #[test]
+    fn an_empty_reply_ends_the_thread() {
+        let mut reply = response(CREATE);
+        reply.inner.content.0.clear();
+        for stop_reason in [
+            StopReason::EndTurn,
+            StopReason::StopSequence,
+            StopReason::ToolUse,
+        ] {
+            reply.stop_reason = Some(stop_reason);
+            assert_eq!(reply.thread(), None, "{:?}", reply.stop_reason);
+        }
+        // A paused one goes on, with nothing new.
+        reply.stop_reason = Some(StopReason::PauseTurn);
+        assert!(reply.thread().is_some());
+    }
 }

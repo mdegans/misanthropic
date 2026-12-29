@@ -21,6 +21,20 @@ pub enum Error {
     Refused(String),
 }
 
+/// `Ok` if the backend took the request, or else its reason: the body, or
+/// the status when that is empty.
+async fn accepted(response: reqwest::Response) -> Result<(), Error> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let reason = response.text().await?;
+    Err(Error::Refused(match reason.is_empty() {
+        true => status.to_string(),
+        false => reason,
+    }))
+}
+
 #[derive(Clone)]
 pub struct Client {
     client: reqwest::Client,
@@ -49,15 +63,15 @@ impl Client {
         }))
     }
 
-    /// Send the person's message.
+    /// Send the person's message. A refusal carries the backend's reason.
     pub async fn send(&self, message: UserMessage) -> Result<(), Error> {
-        self.client
+        let response = self
+            .client
             .post(format!("{BACKEND}/message"))
             .json(&message)
             .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
+            .await?;
+        accepted(response).await
     }
 
     /// Load a saved prompt, as `--load` would. A refusal carries the
@@ -73,10 +87,7 @@ impl Client {
             .body(bytes)
             .send()
             .await?;
-        match response.status().is_success() {
-            true => Ok(()),
-            false => Err(Error::Refused(response.text().await?)),
-        }
+        accepted(response).await
     }
 
     /// The whole prompt's download link, for Save.

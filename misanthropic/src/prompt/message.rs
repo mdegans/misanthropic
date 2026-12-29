@@ -1040,13 +1040,19 @@ where
     ) -> Box<dyn Iterator<Item = pulldown_cmark::Event<'_>> + '_> {
         use pulldown_cmark::{Event, HeadingLevel::H3, Tag};
 
-        let content = self.content.markdown_events_custom(options);
+        let mut content =
+            self.content.markdown_events_custom(options).peekable();
+        let hidden = match self.content.last() {
+            Some(Block::ToolResult { .. }) => !options.tool_results,
+            Some(Block::ToolUse { .. }) => !options.tool_use,
+            _ => false,
+        };
+        // A hidden call can follow text that isn't.
+        if hidden && content.peek().is_none() {
+            return Box::new(std::iter::empty());
+        }
         let role = match self.content.last() {
-            Some(Block::ToolResult { result }) => {
-                if !options.tool_results {
-                    return Box::new(std::iter::empty());
-                }
-
+            Some(Block::ToolResult { result }) if !hidden => {
                 // Readable results say each one's error themselves, so a
                 // message of several is not headed by its last one's
                 if result.is_error() && !options.readable_tools {
@@ -1054,13 +1060,6 @@ where
                 } else {
                     "Tool"
                 }
-            }
-            Some(Block::ToolUse { .. }) => {
-                if !options.tool_use {
-                    return Box::new(std::iter::empty());
-                }
-
-                self.role.role().as_str()
             }
             _ => self.role.role().as_str(),
         };
@@ -1682,6 +1681,19 @@ tagged_or_other! {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub enum Block {
     /// Text content.
+    ///
+    /// # Sanitization
+    ///
+    /// The default `langsan` feature rewrites it, in requests as in
+    /// responses, to keep out [invisible text]. If any character is not
+    /// allowed, everything **from the first such character to the last** is
+    /// replaced by `[N BYTES SANITIZED]`, harmless text between them included.
+    /// Among those not allowed are `\r` (so replace `\r\n` with `\n` first),
+    /// the joiners and variation selectors of many emoji, and combining marks
+    /// and right-to-left scripts. To send and receive text as it is, build
+    /// without the feature.
+    ///
+    /// [invisible text]: <https://arstechnica.com/security/2024/10/ai-chatbots-can-read-and-write-invisible-text-creating-an-ideal-covert-channel/>
     #[serde(alias = "text_delta")]
     #[cfg_attr(not(feature = "markdown"), display("{text}"))]
     Text {
@@ -3430,9 +3442,16 @@ impl Block {
             None => return Ok(()),
         };
 
+        // Whether a signature completed the thought here, so that it signs
+        // what the block already has too. One that came signed is whole.
+        let mut signed_here = false;
+
         // Merge the rest of the deltas into the first one. (there isn't a
         // `try_reduce` method yet)
-        let acc: Delta = it.try_fold(acc, |acc, delta| acc.merge(delta))?;
+        let acc: Delta = it.try_fold(acc, |acc, delta| {
+            signed_here |= matches!(delta, Delta::Signature { .. });
+            acc.merge(delta)
+        })?;
 
         // Apply the merged delta to the block.
         match (self, acc) {
@@ -3483,7 +3502,23 @@ impl Block {
                     ..
                 },
             ) => {
-                if let Some(delta_signature) = delta_signature {
+                if signed_here && !signature.is_empty() {
+                    // As for a signature on its own, below.
+                    return Err(ContentMismatch {
+                        from: Delta::Thought {
+                            thinking: delta_thinking,
+                            signature: delta_signature,
+                            estimated_tokens: None,
+                        },
+                        to: "Thought",
+                    }
+                    .into());
+                } else if let Some(delta_signature) =
+                    delta_signature.clone().filter(|_| signed_here)
+                {
+                    thought.to_mut().push_str(&delta_thinking);
+                    *signature = delta_signature;
+                } else if let Some(delta_signature) = delta_signature {
                     cold_path();
                     // This is legal because it's possible to merge a bunch of
                     // deltas outside this function in which case this would be
@@ -4413,7 +4448,8 @@ impl CacheControl {
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct CitationsConfig {
-    /// Whether citations are enabled for this document.
+    /// Whether citations are enabled for this document. Absent means `false`.
+    #[serde(default)]
     pub enabled: bool,
 }
 
@@ -5080,15 +5116,14 @@ impl MediaType {
         Self::detect(filename).is_some()
     }
 
-    /// Detects the [`MediaType`] from the `filename` extension.
+    /// Detects the [`MediaType`] from the `filename` extension, in upper or
+    /// lower case.
     pub fn detect(filename: &str) -> Option<Self> {
-        for mt in Self::SUPPORTED {
-            if mt.exts().iter().any(|ext| filename.ends_with(ext)) {
-                return Some(*mt);
-            }
-        }
-
-        None
+        let ext = std::path::Path::new(filename).extension()?;
+        Self::SUPPORTED
+            .iter()
+            .find(|mt| mt.exts().iter().any(|e| ext.eq_ignore_ascii_case(e)))
+            .copied()
     }
 }
 
@@ -6780,7 +6815,7 @@ pub(crate) mod tests {
             .unwrap(),
             id: "msg_123".into(),
             kind: None,
-            model: crate::Id::Sonnet35.into(),
+            model: crate::Id::Haiku45.into(),
             stop_reason: None,
             stop_sequence: None,
             stop_details: None,
@@ -7265,5 +7300,119 @@ pub(crate) mod tests {
         // Absent citations are elided on the wire (not `"citations": null`).
         let plain = serde_json::to_value(Block::text("hi")).unwrap();
         assert!(plain.get("citations").is_none());
+    }
+
+    /// What [`Block::Text`] says of the `langsan` feature: the text between
+    /// two disallowed characters goes too, and the marker counts it.
+    #[cfg(feature = "langsan")]
+    #[test]
+    fn langsan_marks_what_it_cut() {
+        assert_eq!(
+            Content::text("a\r\nkept?\r\nb").first().unwrap(),
+            &Block::text("a[8 BYTES SANITIZED]\nb"),
+        );
+        // The way around it: normalize what is known to be harmless.
+        let normalized = "a\r\nkept?\r\nb".replace("\r\n", "\n");
+        assert_eq!(normalized, "a\nkept?\nb");
+        let Block::Text { text, .. } = Block::text(normalized.clone()) else {
+            unreachable!()
+        };
+        assert_eq!(&*text, normalized);
+    }
+
+    /// Options that hide a call hide the call, not what was said before it.
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn a_hidden_call_hides_only_itself() {
+        let call = tool::Use::new("ping", json!({})).with_id("toolu_1");
+        let result = tool::Result::new("toolu_1", "Pong.");
+
+        let said: Message = (
+            Role::Assistant,
+            vec![Block::text("Checking."), call.clone().into()],
+        )
+            .into();
+        assert_eq!(said.to_string(), "### Assistant\n\nChecking.");
+        let said: Message = (
+            Role::User,
+            vec![Block::text("Look."), result.clone().into()],
+        )
+            .into();
+        assert_eq!(said.to_string(), "### User\n\nLook.");
+
+        // Nothing else in the message: no heading for it either.
+        assert_eq!(Message::from(call).to_string(), "");
+        assert_eq!(Message::from(result).to_string(), "");
+    }
+
+    /// However a thought's deltas are batched, the block is the same.
+    #[test]
+    fn merge_deltas_keeps_an_earlier_batch_of_a_thought() {
+        let block = |thought: &str, signature: &str| Block::Thought {
+            thought: thought.to_owned().into(),
+            signature: signature.to_owned().into(),
+        };
+        let signature = || Delta::Signature {
+            signature: "sig".into(),
+        };
+
+        let mut thought = block("", "");
+        thought
+            .merge_deltas([Delta::thought("first "), Delta::thought("half, ")])
+            .unwrap();
+        thought
+            .merge_deltas([Delta::thought("second half"), signature()])
+            .unwrap();
+        assert_eq!(thought, block("first half, second half", "sig"));
+
+        // Signed: nothing goes on it, as one delta at a time.
+        thought
+            .merge_deltas([Delta::thought("more"), signature()])
+            .unwrap_err();
+        assert_eq!(thought, block("first half, second half", "sig"));
+    }
+
+    /// Both are optional in the API's reference.
+    #[test]
+    fn optional_request_fields_may_be_missing() {
+        let result: Block = serde_json::from_value(
+            json!({"type": "tool_result", "tool_use_id": "toolu_1"}),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            tool::Result::new("toolu_1", Content(vec![])).into()
+        );
+
+        let document: Block = serde_json::from_value(json!({
+            "type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": "x"},
+            "citations": {},
+        }))
+        .unwrap();
+        assert!(matches!(
+            document,
+            Block::Document {
+                citations: Some(CitationsConfig { enabled: false }),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn media_type_is_detected_from_the_extension() {
+        for (name, detected) in [
+            ("a.png", Some(MediaType::Png)),
+            ("photo.PNG", Some(MediaType::Png)),
+            ("IMG.JPG", Some(MediaType::Jpeg)),
+            ("dir.d/a.b.jpeg", Some(MediaType::Jpeg)),
+            ("x.apng", None),
+            ("notpng", None),
+            ("png", None),
+            ("dir.png/file", None),
+        ] {
+            assert_eq!(MediaType::detect(name), detected, "{name}");
+            assert_eq!(MediaType::is_supported(name), detected.is_some());
+        }
     }
 }
