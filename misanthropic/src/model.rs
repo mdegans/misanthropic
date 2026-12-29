@@ -832,7 +832,7 @@ where
         let name = name.into();
         let id: Result<Id, serde::de::value::Error> =
             Id::deserialize(name.as_ref().into_deserializer());
-        id.map_or_else(|_| Model::Custom(name), Model::Anthropic)
+        id.map_or(Model::Custom(name), Model::Anthropic)
     }
 }
 

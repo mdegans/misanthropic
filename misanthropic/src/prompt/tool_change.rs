@@ -431,7 +431,7 @@ impl<'de> Deserialize<'de> for ToolChange {
             block.is_tool_change()
                 && serde_json::to_value(block).is_ok_and(|v| v == value)
         });
-        Ok(known.map_or_else(|| Self::Other(value), Self::Known))
+        Ok(known.map_or(Self::Other(value), Self::Known))
     }
 }
 
