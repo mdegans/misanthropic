@@ -305,6 +305,24 @@ async fn stream_replays_captured_sse() {
     assert_eq!(text, "27 * 453 = 12,231");
 }
 
+/// RUSTSEC-2026-0733: this panicked in the parser the crate used before.
+#[tokio::test]
+async fn a_stream_may_start_with_a_byte_order_mark() {
+    let (server, client) = setup().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(format!("\u{feff}{THINKING_SSE}")),
+        )
+        .mount(&server)
+        .await;
+
+    let stream = client.stream(prompt()).await.unwrap();
+    let text: String = stream.text().try_collect().await.unwrap();
+
+    assert_eq!(text, "27 * 453 = 12,231");
+}
+
 #[tokio::test]
 async fn request_follows_the_prompts_stream_flag() {
     let (server, client) = setup().await;

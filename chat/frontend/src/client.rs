@@ -1,7 +1,7 @@
-use eventsource_stream::Eventsource;
 use misanthropic::{
     exports::futures::{Stream, StreamExt},
     prompt::UserMessage,
+    sse,
 };
 use model::response::Response;
 
@@ -14,10 +14,6 @@ pub enum Error {
     Reqwest(#[from] reqwest::Error),
     #[error(transparent)]
     SerdeWasmBindgen(#[from] serde_wasm_bindgen::Error),
-    #[error(transparent)]
-    EventsourceStream(
-        #[from] eventsource_stream::EventStreamError<reqwest::Error>,
-    ),
     #[error("JsValue error: {0:?}")]
     JsValue(wasm_bindgen::JsValue),
     /// The backend refused the request, saying why.
@@ -41,15 +37,10 @@ impl Client {
     pub async fn stream(
         &self,
     ) -> Result<impl Stream<Item = Result<Response, Error>>, Error> {
-        let events = self
-            .client
-            .get(format!("{BACKEND}/events"))
-            .send()
-            .await?
-            .bytes_stream()
-            .eventsource();
+        let response =
+            self.client.get(format!("{BACKEND}/events")).send().await?;
 
-        Ok(events.map(|event: Result<eventsource_stream::Event, _>| {
+        Ok(sse::events(response.bytes_stream()).map(|event| {
             let event = event?;
             let val =
                 js_sys::JSON::parse(&event.data).map_err(Error::JsValue)?;

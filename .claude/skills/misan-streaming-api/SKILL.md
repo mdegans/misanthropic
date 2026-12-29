@@ -515,7 +515,7 @@ input JSON deltas). A block that ends mid-value (e.g. `max_tokens`) yields
 ## Server-Sent Events (SSE) backend
 
 Under the hood, `Client::stream` sends a POST with `stream: true` and wraps the
-response `bytes_stream()` with `eventsource_stream`. The `Stream` type
+response `bytes_stream()` with `misanthropic::sse::events`. The `Stream` type
 implements `futures::Stream` and handles SSE parsing, per-event JSON
 deserialization, and error extraction automatically.
 
@@ -527,7 +527,7 @@ deserialization, and error extraction automatically.
 - **`FilterExt`** is auto-implemented for any
   `Stream<Item = Result<Event, Error>> + Sized + Send`, so combinators chain.
 - **Error items in the stream** are Anthropic API errors delivered via SSE,
-  carrying the raw `eventsource_stream::Event`. HTTP-level errors are returned
+  carrying the raw `sse::Event`. HTTP-level errors are returned
   from `client.stream()` itself, before the stream begins.
 - **Owned data, no lifetimes** — `Delta`, assembled `Message`/`tool::Use`, and
   the other public types own their data and carry no lifetime parameter, so

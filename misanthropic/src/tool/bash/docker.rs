@@ -22,7 +22,6 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -887,7 +886,7 @@ impl Drop for DockerSandbox {
 /// Aggregate a `POST /run` SSE response into an [`ExecResult`]: `chunk` events
 /// append to stdout/stderr; the terminal `outcome` event sets the flags.
 async fn aggregate(resp: reqwest::Response) -> Result<ExecResult, BashError> {
-    let mut events = resp.bytes_stream().eventsource();
+    let mut events = crate::sse::events(resp.bytes_stream());
     let mut result = ExecResult::default();
     while let Some(event) = events.next().await {
         let event = event.map_err(|e| BashError::Protocol(e.to_string()))?;

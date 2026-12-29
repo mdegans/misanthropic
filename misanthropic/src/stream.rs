@@ -13,6 +13,7 @@ use crate::{
         self, IncompleteBlock, Meta, StopReason, Unknown, UnknownError, Usage,
         meta::Attached, unknown::tagged_or_other,
     },
+    sse,
 };
 use futures::{StreamExt, pin_mut};
 use serde::{Deserialize, Serialize};
@@ -803,28 +804,28 @@ impl MessageDelta {
 #[cfg_attr(test, derive(strum::VariantNames))]
 #[non_exhaustive]
 pub enum Error {
-    /// [`eventsource_stream::EventStreamError`] wrapping a [`reqwest::Error`].
+    /// The connection failed.
     #[error("HTTP error: {error}")]
     Stream {
         #[from]
-        /// Error from the `eventsource_stream` crate.
-        error: eventsource_stream::EventStreamError<reqwest::Error>,
+        /// Error from the response body.
+        error: reqwest::Error,
     },
     /// JSON parsing error.
     #[error("JSON error: {error}")]
     Parse {
         /// Error from [`serde_json`].
         error: serde_json::Error,
-        /// [`eventsource_stream::Event`] that did not parse.
-        event: eventsource_stream::Event,
+        /// [`sse::Event`] that did not parse.
+        event: sse::Event,
     },
     /// Error from the API.
     #[error("API error: {error}")]
     Anthropic {
         /// Error from the API.
         error: AnthropicError,
-        /// [`eventsource_stream::Event`] containing the error.
-        event: eventsource_stream::Event,
+        /// [`sse::Event`] containing the error.
+        event: sse::Event,
     },
     /// Message assembly error (delta without message start, etc).
     #[error("Message assembly error: {message}")]
@@ -898,7 +899,7 @@ enum ErrorRepr<'a> {
     },
 }
 
-/// An [`eventsource_stream::Event`], which isn't `Serialize` itself.
+/// An [`sse::Event`], which isn't `Serialize` itself.
 #[derive(Serialize)]
 struct EventRepr<'a> {
     event: &'a str,
@@ -907,8 +908,8 @@ struct EventRepr<'a> {
     retry: Option<std::time::Duration>,
 }
 
-impl<'a> From<&'a eventsource_stream::Event> for EventRepr<'a> {
-    fn from(event: &'a eventsource_stream::Event) -> Self {
+impl<'a> From<&'a sse::Event> for EventRepr<'a> {
+    fn from(event: &'a sse::Event) -> Self {
         Self {
             event: &event.event,
             data: &event.data,
@@ -1079,34 +1080,27 @@ impl Recorder {
 static_assertions::assert_impl_all!(Stream: futures::Stream, Send);
 
 /// `event`, for an error, without any text that quotes the credential.
-fn unquoted(
-    event: eventsource_stream::Event,
-    sent: &Sent,
-) -> eventsource_stream::Event {
+fn unquoted(event: sse::Event, sent: &Sent) -> sse::Event {
     let shown = |text: String| sent.shown(&text).to_owned();
-    eventsource_stream::Event {
+    sse::Event {
         event: shown(event.event),
         data: shown(event.data),
-        id: shown(event.id),
+        id: sent.shown(&event.id).into(),
         retry: event.retry,
     }
 }
 
 impl Stream {
-    /// Create a new stream from an [`eventsource_stream::EventStream`] or
-    /// similar stream of [`eventsource_stream::Event`]s.
+    /// Create a new stream from [`sse::events`] or a similar stream of
+    /// [`sse::Event`]s.
     // `stream::Error` is 136 B, but `Result<Event, Error>` is sized by the
     // `Event` success variant (184 B) regardless, so boxing the error wouldn't
     // shrink it. Permanent allow, not a deferral.
     #[allow(clippy::result_large_err)]
     pub fn new<S>(stream: S) -> Self
     where
-        S: futures::Stream<
-                Item = Result<
-                    eventsource_stream::Event,
-                    eventsource_stream::EventStreamError<reqwest::Error>,
-                >,
-            > + Send
+        S: futures::Stream<Item = Result<sse::Event, reqwest::Error>>
+            + Send
             + 'static,
     {
         Self::answering(Sent::default(), stream)
@@ -1117,12 +1111,8 @@ impl Stream {
     #[allow(clippy::result_large_err)] // As above.
     pub(crate) fn answering<S>(sent: Sent, stream: S) -> Self
     where
-        S: futures::Stream<
-                Item = Result<
-                    eventsource_stream::Event,
-                    eventsource_stream::EventStreamError<reqwest::Error>,
-                >,
-            > + Send
+        S: futures::Stream<Item = Result<sse::Event, reqwest::Error>>
+            + Send
             + 'static,
     {
         Self {
@@ -1258,10 +1248,10 @@ impl Stream {
                     .or_else(|| line.strip_prefix("{\"Err\":"))
                     .and_then(|rest| rest.strip_suffix('}'))
                     .unwrap_or(line);
-                Ok(eventsource_stream::Event {
+                Ok(sse::Event {
                     event: String::new(),
                     data: data.to_string(),
-                    id: String::new(),
+                    id: "".into(),
                     retry: None,
                 })
             })
@@ -2362,7 +2352,7 @@ pub(crate) mod tests {
         let literal = |json: &str| {
             serde_json::from_str::<serde_json::Value>(json).unwrap()
         };
-        let event = || eventsource_stream::Event {
+        let event = || sse::Event {
             event: "error".into(),
             data: "{".into(),
             id: "7".into(),
@@ -2604,7 +2594,7 @@ pub(crate) mod tests {
             text.lines().tuples().map(|(event, data, _empty)| {
                 assert!(_empty.is_empty());
 
-                Ok(eventsource_stream::Event {
+                Ok(sse::Event {
                     event: event.strip_prefix("event: ").unwrap().into(),
                     data: data.strip_prefix("data: ").unwrap().into(),
                     id: "".into(),
@@ -2647,7 +2637,7 @@ pub(crate) mod tests {
                     let data = serde_json::to_string(&error_event).unwrap();
                     Err(Error::Anthropic {
                         error: error_event.into(),
-                        event: eventsource_stream::Event {
+                        event: sse::Event {
                             event: "error".into(),
                             data,
                             id: "".into(),
@@ -4564,8 +4554,6 @@ pub(crate) mod tests {
     /// `message_stop`; one the file leaves unterminated is never delivered.
     #[tokio::test]
     async fn sse_fixtures_terminate_every_event() {
-        use eventsource_stream::Eventsource;
-
         let fixtures = raw_sse_fixtures();
         assert!(fixtures.len() >= 6, "{fixtures:?}");
         for path in fixtures {
@@ -4573,10 +4561,10 @@ pub(crate) mod tests {
             let written =
                 text.lines().filter(|l| l.starts_with("event:")).count();
             let parsed: Vec<_> =
-                futures::stream::iter([Ok::<_, std::convert::Infallible>(
-                    text.into_bytes(),
-                )])
-                .eventsource()
+                sse::events(futures::stream::iter([Ok::<
+                    _,
+                    std::convert::Infallible,
+                >(text)]))
                 .map(|event| event.unwrap().event)
                 .collect()
                 .await;

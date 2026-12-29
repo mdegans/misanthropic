@@ -451,7 +451,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bashd"
-version = "1.0.0-alpha.35"
+version = "1.0.0-alpha.36"
 dependencies = [
  "async-stream",
  "axum",
@@ -641,7 +641,6 @@ name = "chat-frontend"
 version = "0.1.0"
 dependencies = [
  "dioxus",
- "eventsource-stream",
  "futures",
  "getrandom 0.4.4",
  "js-sys",
@@ -1764,17 +1763,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "eventsource-stream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
-dependencies = [
- "futures-core",
- "nom 7.1.3",
- "pin-project-lite",
 ]
 
 [[package]]
@@ -2934,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "misanthropic"
-version = "1.0.0-alpha.35"
+version = "1.0.0-alpha.36"
 dependencies = [
  "arboard",
  "async-stream",
@@ -2945,7 +2933,6 @@ dependencies = [
  "dioxus",
  "dioxus-ssr",
  "env_logger",
- "eventsource-stream",
  "futures",
  "image",
  "itertools 0.16.0",
@@ -2981,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "misanthropic-derive"
-version = "1.0.0-alpha.35"
+version = "1.0.0-alpha.36"
 dependencies = [
  "proc-macro2",
  "quote",

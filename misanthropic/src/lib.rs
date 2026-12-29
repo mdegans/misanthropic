@@ -72,6 +72,8 @@ mod skill_docs;
 pub mod skills;
 pub use skills::SkillId;
 
+pub mod sse;
+
 pub mod stream;
 pub use stream::Stream;
 
@@ -136,7 +138,6 @@ mod tests;
 /// dependency bloat.
 pub mod exports {
     pub use base64;
-    pub use eventsource_stream;
     pub use futures;
     #[cfg(feature = "image")]
     pub use image;
