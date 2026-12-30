@@ -525,6 +525,21 @@ pub(crate) fn kind_of(raw: &Value) -> String {
 }
 
 impl UnknownError {
+    /// The same, for an error to show: with [`name`](crate::utils::name) for
+    /// the `kind`, which a server chose.
+    pub(crate) fn shown(mut self) -> Self {
+        let (Self::Block { kind }
+        | Self::Event { kind }
+        | Self::Delta { kind }
+        | Self::ToolResult { kind }
+        | Self::Citation { kind }
+        | Self::Caller { kind }
+        | Self::ToolChange { kind }
+        | Self::StopReason { kind }) = &mut self;
+        *kind = crate::utils::name(kind).into_owned();
+        self
+    }
+
     /// The `type` that was not recognised.
     pub fn kind(&self) -> &str {
         match self {

@@ -27,6 +27,7 @@ use crate::{
         meta::Attached, unknown::tagged_or_other,
     },
     sse,
+    utils::{debug_by_display, json_error, name},
 };
 use futures::{StreamExt, pin_mut};
 use serde::{Deserialize, Serialize};
@@ -544,19 +545,32 @@ impl Delta {
 
 /// Error when applying a [`Delta`] to a [`Content`] [`Block`] and the types do
 /// not match. Also from [`Delta::merge`].
-#[derive(Serialize, thiserror::Error, Debug)]
-#[error("`Delta::{from:?}` canot be applied to `{to}`.")]
+///
+/// It names the kind of the delta, in `Debug` and as JSON too, and doesn't show
+/// what is in it.
+#[derive(Serialize, thiserror::Error)]
+#[error("`{}` cannot be applied to `{to}`.", .from.kind())]
 pub struct ContentMismatch {
     /// The delta that failed to apply.
+    #[serde(serialize_with = "by_kind")]
     pub from: Delta,
     /// The name of what it doesn't fit.
     pub to: &'static str,
 }
 
-impl ContentMismatch {}
+/// A `delta` in an error, as JSON: its kind.
+fn by_kind<S>(delta: &Delta, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(delta.kind())
+}
 
-/// Error when applying a [`Delta`].
-#[derive(Serialize, thiserror::Error, Debug)]
+debug_by_display!(ContentMismatch, DeltaError);
+
+/// Error when applying a [`Delta`]. Like [`ContentMismatch`], it doesn't show
+/// what is in it.
+#[derive(Serialize, thiserror::Error)]
 #[allow(missing_docs)]
 #[non_exhaustive]
 pub enum DeltaError {
@@ -568,7 +582,10 @@ pub enum DeltaError {
     Parse { error: String },
     /// There is no block to apply the delta to.
     #[error("Cannot apply delta because there is no block to apply it to.")]
-    NoBlock { delta: Delta },
+    NoBlock {
+        #[serde(serialize_with = "by_kind")]
+        delta: Delta,
+    },
 }
 
 impl From<ContentMismatch> for DeltaError {
@@ -619,6 +636,20 @@ impl Delta {
                 estimated_tokens, ..
             } => *estimated_tokens,
             _ => None,
+        }
+    }
+
+    /// Which it is, for an error.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Text { .. } => "Delta::Text",
+            Self::Json { .. } => "Delta::Json",
+            Self::Thought { .. } => "Delta::Thought",
+            Self::Signature { .. } => "Delta::Signature",
+            Self::RedactedThought { .. } => "Delta::RedactedThought",
+            Self::CitationsDelta { .. } => "Delta::CitationsDelta",
+            Self::Compaction { .. } => "Delta::Compaction",
+            Self::Other(_) => "Delta::Other",
         }
     }
 
@@ -708,24 +739,12 @@ impl Delta {
                 }
                 signature.replace(signature_delta);
             }
-            // Every other case is a mismatch.
+            // Every other case is a mismatch: the other deltas are a single
+            // event each, and nothing says how two of `Other` combine.
             (to, from) => {
                 return Err(ContentMismatch {
                     from,
-                    to: match to {
-                        Delta::Text { .. } => "Delta::Text",
-                        Delta::Json { .. } => "Delta::Json",
-                        Delta::Thought { .. } => "Delta::Thought",
-                        // Each delta below is a single event. Merge impossible.
-                        Delta::Signature { .. } => "Delta::Signature",
-                        Delta::RedactedThought { .. } => {
-                            "Delta::RedactedThought"
-                        }
-                        Delta::CitationsDelta { .. } => "Delta::CitationsDelta",
-                        Delta::Compaction { .. } => "Delta::Compaction",
-                        // Nothing says how two of them combine.
-                        Delta::Other(_) => "Delta::Other",
-                    },
+                    to: to.kind(),
                 });
             }
         }
@@ -811,7 +830,11 @@ impl MessageDelta {
 }
 
 /// Stream error. This can be JSON parsing errors or errors from the API.
-#[derive(Debug, thiserror::Error)]
+///
+/// Its text, its `Debug` and its JSON show no secret of the request, if a server
+/// quotes it. An error of assembly doesn't show the content it is about at all,
+/// but its kind: a [`delta`](Self::MessageAssembly::delta) is in the field.
+#[derive(thiserror::Error)]
 // Test-only: `skill_docs::tests` checks each variant is named in the skills.
 #[cfg_attr(test, derive(strum::VariantNames))]
 #[non_exhaustive]
@@ -892,8 +915,9 @@ pub enum Error {
 }
 
 /// The serialized shape of an [`Error`], tagged by `type`. Some of the wrapped
-/// errors don't implement `Serialize`, so they ride as their message.
-#[derive(Serialize)]
+/// errors don't implement `Serialize`, so they ride as their message. It is what
+/// `Debug` shows too.
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ErrorRepr<'a> {
     Stream {
@@ -910,7 +934,8 @@ enum ErrorRepr<'a> {
     },
     MessageAssembly {
         message: String,
-        delta: &'a Option<Delta>,
+        /// Its kind.
+        delta: Option<&'static str>,
     },
     Delta {
         message: String,
@@ -934,7 +959,7 @@ enum ErrorRepr<'a> {
 }
 
 /// An [`sse::Event`], which isn't `Serialize` itself.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct EventRepr<'a> {
     event: &'a str,
     data: &'a str,
@@ -953,11 +978,23 @@ impl<'a> From<&'a sse::Event> for EventRepr<'a> {
     }
 }
 
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.repr().fmt(f)
+    }
+}
+
 impl Serialize for Error {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
+        self.repr().serialize(serializer)
+    }
+}
+
+impl Error {
+    fn repr(&self) -> ErrorRepr<'_> {
         let message = self.to_string();
         match self {
             Error::Stream { .. } => ErrorRepr::Stream { message },
@@ -971,6 +1008,7 @@ impl Serialize for Error {
                 event: event.into(),
             },
             Error::MessageAssembly { delta, .. } => {
+                let delta = delta.as_ref().map(Delta::kind);
                 ErrorRepr::MessageAssembly { message, delta }
             }
             Error::Delta { error } => ErrorRepr::Delta { message, error },
@@ -985,7 +1023,6 @@ impl Serialize for Error {
             },
             Error::Unknown { error } => ErrorRepr::Unknown { message, error },
         }
-        .serialize(serializer)
     }
 }
 
@@ -1607,8 +1644,11 @@ impl BlockScan {
             .map(|element| match element {
                 Ok(value) => Ok(Event::JsonObject { index, value }),
                 Err(error) => Err(Error::JsonAssembly {
-                    message: format!("Array element does not parse: {error}")
-                        .into(),
+                    message: format!(
+                        "Array element does not parse: {}",
+                        json_error(&error)
+                    )
+                    .into(),
                     index,
                 }),
             })
@@ -1970,7 +2010,7 @@ where
                                 "a delta that is no input for the call `{}` \
                                  of `{}`: the call is incomplete, and \
                                  dropped",
-                                call.id, call.name,
+                                name(&call.id), name(&call.name),
                             )
                             .into(),
                             delta: Some(delta),
@@ -2006,7 +2046,7 @@ where
                                              `{}` is nested too deep to be \
                                              saved and loaded again: the call \
                                              is dropped",
-                                            call.id, call.name,
+                                            name(&call.id), name(&call.name),
                                         )
                                         .into(),
                                         delta: None,
@@ -2015,7 +2055,11 @@ where
                                 }
                                 Err(err) => {
                                     yield Assembled::Event(Err(Error::MessageAssembly {
-                                        message: format!("Failed to parse JSON: {}", err).into(),
+                                        message: format!(
+                                            "Failed to parse JSON: {}",
+                                            json_error(&err)
+                                        )
+                                        .into(),
                                         delta: None,
                                     }));
                                     continue;
@@ -2060,7 +2104,7 @@ where
                                 "part of the stream was lost inside the call \
                                  `{}` of `{}`: the call is incomplete, and \
                                  dropped",
-                                call.id, call.name,
+                                name(&call.id), name(&call.name),
                             )
                             .into(),
                             delta: None,
@@ -2539,7 +2583,7 @@ pub trait FilterExt:
 
             while let Some(result) = stream.next().await {
                 if let Some(error) = result.as_ref().ok().and_then(Event::unknown) {
-                    yield Err(error.into());
+                    yield Err(error.shown().into());
                     // Not to go on: a block's deltas would follow without the
                     // block, and end up in the one before it.
                     return;
@@ -2758,7 +2802,8 @@ pub trait FilterExt:
                     Some(serde_json::from_value(value).map_err(|error| {
                         Error::JsonAssembly {
                             message: format!(
-                                "Element does not deserialize: {error}"
+                                "Element does not deserialize: {}",
+                                json_error(&error)
                             )
                             .into(),
                             index,
@@ -2849,8 +2894,7 @@ pub(crate) mod tests {
             shape(mismatch.into())["error"],
             literal(
                 r#"{"ContentMismatch":{"error":{
-                    "from":{"type":"text_delta","text":"x"},
-                    "to":"Block::Thought"}}}"#
+                    "from":"Delta::Text","to":"Block::Thought"}}}"#
             )
         );
 
@@ -5813,6 +5857,158 @@ pub(crate) mod tests {
         assert!(e.contains("block 0, which never started"), "{e}");
         assert!(unfinished.contains("cut short"), "{unfinished}");
         assert!(message.unwrap().inner.content.is_empty());
+    }
+
+    /// The adapters don't know the request, and so not its secrets. Whatever a
+    /// server quotes the key in, no error of theirs, of a prompt's or of a
+    /// message's shows it.
+    #[test]
+    fn no_error_of_assembly_shows_the_content() {
+        use crate::prompt::{ApplyEventError, ExtendError, TurnOrderError};
+        use futures::executor::block_on;
+
+        // Made up.
+        const KEY: &str = "sk-ant-api03-Zq7Xw2Vb9Nm4Kj6Hg8Fd3Sa5Po1Iu0Yt";
+        let call = |kind: &str| {
+            format!(
+                r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"{kind}","id":"{KEY}","name":"{KEY}","input":{{}}}}}}"#
+            )
+        };
+        let unknown = |delta: &str| {
+            format!(
+                r#"{{"type":"content_block_delta","index":0,"delta":{delta}}}"#
+            )
+        };
+        let odd = unknown(&format!(r#"{{"type":"{KEY}","x":"{KEY}"}}"#));
+        let signature = unknown(&format!(
+            r#"{{"type":"signature_delta","signature":"{KEY}"}}"#
+        ));
+        let key_json = format!(r#"["{KEY}", 1]"#);
+        let [stop_delta, stop] = stopped(KEY);
+        let streams: Vec<Vec<String>> = vec![
+            // What the fuzzer found: text for a call.
+            vec![call("server_tool_use"), block_stop(0), text(0, KEY)],
+            vec![call("tool_use"), text(0, KEY), block_stop(0)],
+            vec![call("tool_use"), odd.clone(), block_stop(0)],
+            vec![call("tool_use"), input(0, KEY), block_stop(0)],
+            vec![call("tool_use"), BAD_INPUT.into(), block_stop(0)],
+            vec![call("tool_use"), input(0, &"[".repeat(120)), block_stop(0)],
+            vec![text_start(0), text(0, &key_json), signature.clone()],
+            vec![text_start(0), input(0, KEY), odd.clone()],
+            vec![text_start(0), text(0, &format!(r#"["{KEY}" {KEY}]"#))],
+            vec![text(0, KEY), input(1, KEY), signature],
+            vec![format!(r#"{{"type":"{KEY}"}}"#)],
+            vec![
+                format!(
+                    r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"{KEY}","text":"{KEY}"}}}}"#
+                ),
+                odd,
+            ],
+            vec![stop_delta, stop],
+        ];
+
+        let mut shown = vec![];
+        let mut show = |error: Error| {
+            shown.push(format!("{error} {error:?} {error:#?}"));
+            shown.push(serde_json::to_string(&error).unwrap());
+        };
+        let mut others = vec![];
+        for events in &streams {
+            let jsonl = turn(events);
+            // And without the start of the message.
+            let (_, headless) = jsonl.split_once('\n').unwrap();
+            for jsonl in [&jsonl, headless] {
+                let stream = || Stream::replay(jsonl);
+                let errors = |items: Vec<Result<Event, Error>>| {
+                    items.into_iter().filter_map(Result::err)
+                };
+                errors(block_on(stream().with_json().collect()))
+                    .chain(errors(block_on(stream().with_tool_use().collect())))
+                    .chain(errors(block_on(stream().with_message().collect())))
+                    .chain(errors(block_on(stream().deny_unknown().collect())))
+                    .chain(
+                        block_on(
+                            stream().json_items::<u8>().collect::<Vec<_>>(),
+                        )
+                        .into_iter()
+                        .filter_map(Result::err),
+                    )
+                    .for_each(&mut show);
+                let mut prompt = Prompt::user("Hi!");
+                for stream in [
+                    block_on(prompt.clone().extend(stream())).map(drop),
+                    block_on(prompt.extend(stream().with_tool_use())).map(drop),
+                ] {
+                    if let Err(error) = stream {
+                        others.push(format!("{error} {error:?}"));
+                    }
+                }
+            }
+        }
+
+        // By hand, what no stream above ends in.
+        let delta = || Delta::Text { text: KEY.into() };
+        let event = || Event::ContentBlockDelta {
+            index: 0,
+            delta: delta(),
+            replayed: None,
+        };
+        let message = || Message::from((Role::Assistant, KEY.to_owned()));
+        for error in [
+            ApplyEventError::EmptyPrompt { event: event() },
+            ApplyEventError::NoBlock { event: event() },
+            ApplyEventError::UnexpectedIndex {
+                event: event(),
+                actual: 1,
+                max: 0,
+            },
+            DeltaError::NoBlock { delta: delta() }.into(),
+            TurnOrderError::UnansweredToolUse {
+                message: message(),
+                unanswered: vec![KEY.into()],
+            }
+            .into(),
+            TurnOrderError::Unassembled {
+                message: message(),
+                kind: KEY.into(),
+            }
+            .into(),
+            TurnOrderError::RepeatedToolResult {
+                message: message(),
+                tool_use_id: KEY.into(),
+            }
+            .into(),
+        ] {
+            others.push(format!("{error} {error:?}"));
+            let error = ExtendError::from(error);
+            others.push(format!("{error} {error:?}"));
+        }
+        let mut call = Block::ToolUse {
+            call: tool::Use::new("f", serde_json::json!({"a": KEY})),
+        };
+        for json in [KEY, "[1]"] {
+            let delta = Delta::Json {
+                partial_json: json.into(),
+            };
+            let error = call.merge_deltas([delta]).unwrap_err();
+            others.push(format!("{error} {error:?}"));
+        }
+
+        shown.extend(others);
+        assert!(shown.len() > 100, "{}", shown.len());
+        for text in &shown {
+            assert!(!text.contains("Zq7Xw2Vb"), "{text}");
+        }
+        // The kinds are there.
+        for says in [
+            "`Delta::Text` cannot be applied to `Block::ServerToolUse`",
+            "the call `[45 bytes]` of `[45 bytes]`",
+            r#""delta":"Delta::Other""#,
+            "invalid type: string \"[45 bytes]\", expected u8",
+            "unknown content block `[45 bytes]`",
+        ] {
+            assert!(shown.iter().any(|text| text.contains(says)), "{says}");
+        }
     }
 
     /// The payload that an error shows is without the request's secrets.

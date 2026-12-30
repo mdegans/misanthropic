@@ -9,7 +9,7 @@ use crate::{
     model,
     stream::{self, DeltaError},
     tool::{self, CustomMethodDef},
-    utils::cold_path,
+    utils::{cold_path, debug_by_display, name, names},
 };
 use message::{CacheControl, Content};
 
@@ -553,7 +553,7 @@ pub enum BillTo {
 // `#[non_exhaustive]`: the wire turn-order grammar keeps growing (the tool
 // adjacency rules in #102 were the latest), so adding a variant must stay a
 // non-breaking change. Downstream `match` needs a `_` arm.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum TurnOrderError {
     /// The first message must be from the user — assistant and system turns
@@ -602,7 +602,7 @@ pub enum TurnOrderError {
     /// [`ToolUse`]: crate::prompt::message::Block::ToolUse
     /// [`ToolResult`]: crate::prompt::message::Block::ToolResult
     /// [`tool_use_id`]: crate::tool::Result::tool_use_id
-    #[error("{} client tool_use block(s) were not answered by the next turn: {}", .unanswered.len(), .unanswered.join(", "))]
+    #[error("{} client tool_use block(s) were not answered by the next turn: {}", .unanswered.len(), names(.unanswered))]
     UnansweredToolUse {
         /// The assistant message whose `tool_use` blocks went unanswered.
         message: Message,
@@ -628,7 +628,7 @@ pub enum TurnOrderError {
          of client tools called beside them, and then an assistant \
          continuation, may follow: {}",
         .unfinished.len(),
-        .unfinished.join(", ")
+        names(.unfinished)
     )]
     UnfinishedServerToolUse {
         /// The assistant message with the in-flight server tool call(s).
@@ -645,8 +645,8 @@ pub enum TurnOrderError {
     /// [`Assistant`]: crate::prompt::message::Role::Assistant
     /// [replace the older]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/manage-async-tool-calls#after-a-response-that-you-leave-out>
     #[error(
-        "two results for the call {tool_use_id} have no assistant turn \
-         between them"
+        "two results for the call {} have no assistant turn between them",
+        name(.tool_use_id)
     )]
     RepeatedToolResult {
         /// The message with the second result.
@@ -660,7 +660,8 @@ pub enum TurnOrderError {
     ///
     /// [async call]: crate::tool::Result#async-calls
     #[error(
-        "a result for the call {tool_use_id} follows the one that ended it"
+        "a result for the call {} follows the one that ended it",
+        name(.tool_use_id)
     )]
     ToolResultAfterEnd {
         /// The message with the late result.
@@ -671,8 +672,9 @@ pub enum TurnOrderError {
     /// A [running](crate::tool::Result::running) result for a client
     /// toolset's call: only calls to custom tools can be async.
     #[error(
-        "the call {tool_use_id} is to a toolset, which can't be answered as \
-         still running"
+        "the call {} is to a toolset, which can't be answered as still \
+         running",
+        name(.tool_use_id)
     )]
     RunningToolsetCall {
         /// The message with the result.
@@ -703,10 +705,11 @@ pub enum TurnOrderError {
     ///
     /// [`UnknownBlock::is_unassembled`]: crate::response::UnknownBlock::is_unassembled
     #[error(
-        "a {} turn holds an unknown `{kind}` block that arrived in pieces \
-         this crate could not assemble: remove it, or ask for the turn again \
+        "a {} turn holds an unknown `{}` block that arrived in pieces this \
+         crate could not assemble: remove it, or ask for the turn again \
          without streaming",
-        .message.role
+        .message.role,
+        name(.kind)
     )]
     Unassembled {
         /// The message with the block.
@@ -732,6 +735,8 @@ pub enum TurnOrderError {
     },
 }
 static_assertions::assert_impl_all!(TurnOrderError: Send, Sync);
+// Not the messages, or events, in them.
+debug_by_display!(TurnOrderError, PrewarmError, ApplyEventError);
 
 /// Where in `history` a turn is whose client calls are answered, the last
 /// thing in it, while server calls beside them [wait], and the ids of those.
@@ -869,7 +874,7 @@ static_assertions::assert_impl_all!(ExamplesError: Send, Sync);
 /// Why [`Prompt::prewarm`] made no request: it would have been billed and
 /// warmed nothing, been refused, or cost the caller something.
 // Not `Serialize`, like `TurnOrderError`.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum PrewarmError {
     /// No cache breakpoint is set, or only an [automatic](Prompt::auto_cache)
@@ -885,7 +890,7 @@ pub enum PrewarmError {
     /// has yet to run one of its own (a server tool's or an MCP server's),
     /// which it would, zero output tokens or not. Warm the prompt once that is
     /// settled.
-    #[error("the last turn isn't over: no result yet for {}", calls.join(", "))]
+    #[error("the last turn isn't over: no result yet for {}", names(.calls))]
     Unfinished {
         /// The ids of the calls.
         calls: Vec<String>,
@@ -3422,8 +3427,9 @@ where
     }
 }
 
-/// Reason for the error when applying a [`stream::Event`] to a [`Prompt`].
-#[derive(Debug, thiserror::Error, derive_more::IsVariant)]
+/// Reason for the error when applying a [`stream::Event`] to a [`Prompt`]. Its
+/// text and `Debug` don't show the event.
+#[derive(thiserror::Error, derive_more::IsVariant)]
 #[non_exhaustive]
 pub enum ApplyEventError {
     /// Turn Order is incorrect.
@@ -3450,7 +3456,7 @@ pub enum ApplyEventError {
     Delta(#[from] DeltaError),
     /// Unexpected index. Not necessarily out of bounds, but applying this event
     /// would be incorrect.
-    #[error("Index {actual} is unexpected.")]
+    #[error("Index {actual} is unexpected: it can only be {max}.")]
     UnexpectedIndex {
         /// The [`Event`](stream::Event) that caused the error.
         event: stream::Event,

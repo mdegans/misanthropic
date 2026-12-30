@@ -69,6 +69,14 @@ them is about, one thing differs on the wire: a `User-Agent` header.
   name. So do the values in the query of a `base_url`, which `Error::HTTP` no
   longer shows either. In a URL, what counts is a run of 16 characters, and
   neither the host nor a part of the path that is only words does.
+- **An error about a reply names the kind of what didn't fit, not its content.**
+  The errors of a stream's adapters, of `Prompt`, `Chat` and
+  `response::Message::json` are made where the request is not known, so they
+  showed whatever a server quoted, the client's key too: in their text, their
+  `Debug` or their JSON. The content is still in their fields. A `delta` in the
+  JSON is now a string, such as `"Delta::Text"`; `Debug` of a
+  `TurnOrderError` is its text; and a name or an id of more than 64
+  bytes, or with `sk-ant-` in it, is only its length.
 - **`FsMemoryBackend` and `FsEditorBackend` follow no symbolic link below their
   root.** One there led the model out of it, to read, write and delete. A path
   that is a link or goes through one is now refused (`MemoryError::Symlink`,

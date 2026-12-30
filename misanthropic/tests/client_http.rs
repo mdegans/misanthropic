@@ -3057,6 +3057,26 @@ async fn a_batch_result_over_the_limit_is_named() {
     assert!(matches!(all, Err(Error::TooLong { limit: l, .. }) if l == limit));
 }
 
+/// Nor does an error that is a result of a batch quote the key.
+#[tokio::test]
+async fn an_errored_batch_result_does_not_quote_the_key() {
+    let (server, mut client) = setup().await;
+    let key = format!("sk-ant-api03-{}", "Zq7_vR2-Xw9pLk4sTd8mY".repeat(5));
+    client.credential = Key::try_from(key[..108].to_string()).unwrap().into();
+    let error = error_body("api_error", &format!("got {}", &key[..108]));
+    let line = json!({
+        "custom_id": "a", "result": { "type": "errored", "error": error },
+    });
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(line))
+        .mount(&server)
+        .await;
+    let results = client.batch_results("b").await.unwrap();
+    let result = results.get(&"a".parse().unwrap()).unwrap();
+    assert!(matches!(result, BatchResult::Error(_)), "{result:?}");
+    assert!(!format!("{result:?}").contains("Zq7_vR2"), "{result:?}");
+}
+
 /// Of a failed answer only what may be shown is read, whatever the limit is,
 /// and the error says so.
 #[tokio::test]
