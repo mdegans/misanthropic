@@ -2970,8 +2970,11 @@ dependencies = [
 name = "misanthropic-derive"
 version = "1.0.0"
 dependencies = [
+ "misanthropic",
  "proc-macro2",
  "quote",
+ "schemars",
+ "serde",
  "syn 3.0.10",
 ]
 

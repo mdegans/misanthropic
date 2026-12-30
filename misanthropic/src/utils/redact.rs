@@ -319,6 +319,11 @@ mod tests {
                 r#"{"a":"\q{\"token\":\"ab\"#,
                 r#"{"a":"\\q{\"token\":\"[REDACTED]\""#,
             ),
+            // The other escapes, where the text is not JSON as a whole.
+            (
+                r#"{"a":"\q\b\f\n\r\t\u0041{\"token\":\"ab"#,
+                r#"{"a":"\\q\b\f\n\r\tA{\"token\":\"[REDACTED]\""#,
+            ),
             (
                 r#"1,\"token\":\"a\"}","token":"b"}"#,
                 r#"1,\"token\":\"[REDACTED]\"}","token":"[REDACTED]"}"#,

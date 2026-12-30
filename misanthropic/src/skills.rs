@@ -1321,4 +1321,27 @@ mod tests {
             Error::Anthropic(AnthropicError::NotFound { .. })
         ));
     }
+
+    /// The skill is called after the directory, so its name is checked too.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_directory_needs_a_name_that_can_be_sent() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &[u8]| {
+            let path = dir.path().join(OsStr::from_bytes(name));
+            std::fs::create_dir(&path).unwrap();
+            path
+        };
+        for (path, why) in [
+            (PathBuf::from("/"), "has no name"),
+            (named(&[b'a', 0xff]), "is not UTF-8"),
+            (named(b"a\nb"), "has a control character in its name"),
+        ] {
+            let error = Files::from_dir(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().ends_with(why), "{error}");
+        }
+    }
 }

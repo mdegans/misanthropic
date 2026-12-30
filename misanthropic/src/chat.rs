@@ -42,16 +42,25 @@
 //! The driver is generic over its [`Transport`] — an API [`Client`] and a
 //! local inference engine drive the same loop.
 //!
-//! ```ignore
+//! ```no_run
+//! # use misanthropic::{Prompt, Transport, chat::{BoxError, Chat}};
+//! # use misanthropic::{prompt::message::Role, tool::ToolBox};
+//! # async fn talk(
+//! #     client: impl Transport,
+//! #     toolbox: ToolBox,
+//! #     mut lines: tokio::sync::mpsc::Receiver<String>,
+//! # ) -> Result<(), BoxError> {
 //! Chat::new(client, Prompt::default(), toolbox)
-//!     .on_assistant(move |_state, msg| {
-//!         printer.line(format!("claude ▸ {}", msg.content));
+//!     .on_assistant(|_state, msg| {
+//!         println!("claude ▸ {}", msg.content);
 //!         [msg.into()] // seat the turn unchanged
 //!     })
-//!     .run((), async move |_state| {
+//!     .run((), async |_state: &mut ()| {
 //!         Ok(lines.recv().await.map(|line| vec![(Role::User, line).into()]))
 //!     })
 //!     .await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # System messages
@@ -3437,5 +3446,90 @@ mod tests {
         assert!(std::error::Error::source(&error).is_none());
         let boxed: BoxError = error.into();
         assert_eq!(boxed.to_string(), "stdin closed");
+    }
+
+    /// Every way `FinalWord`'s one more call can end but in a turn: it stops
+    /// with what came, and seats none of it.
+    #[cfg(feature = "mock")]
+    #[test]
+    fn a_final_word_that_is_no_turn_hands_back() {
+        use crate::mock::{self, MockTransport};
+
+        let parsed = |json: &str| {
+            serde_json::from_str::<response::Message>(json).unwrap()
+        };
+        let mut bored = text_response("to sum");
+        bored.stop_reason = Some(StopReason::Other("bored".into()));
+        let mut strange = text_response("to sum up");
+        strange.inner.content.push(
+            serde_json::from_str::<Block>(r#"{"type":"hologram"}"#).unwrap(),
+        );
+        for (last, kind) in [
+            (bored, "UnknownStopReason"),
+            (
+                parsed(include_str!(
+                    "../test/data/context/compact_on_demand.response.json"
+                )),
+                "Compaction",
+            ),
+            (
+                parsed(include_str!(
+                    "../test/data/prewarm/written.response.json"
+                )),
+                "Prewarm",
+            ),
+            (strange, "UnknownContent"),
+        ] {
+            let transport = Arc::new(
+                MockTransport::new()
+                    .then(mock::message(tool_response("call_1")))
+                    .then(mock::message(tool_response("call_2")))
+                    .then(mock::message(last)),
+            );
+            let chat = Chat::new(
+                transport.clone(),
+                Prompt::default(),
+                ToolBox::new().add(Echo::default()),
+            )
+            .deny_unknown()
+            .max_consecutive_tool_calls(1)
+            .on_budget_exhausted(BudgetPolicy::FinalWord);
+
+            let error = futures::executor::block_on(
+                chat.run((), beats(vec![user("go")])),
+            )
+            .unwrap_err();
+            let shown = format!("{:?}", error.kind);
+            assert!(shown.starts_with(&format!("{kind}(")), "{shown}");
+            assert_eq!(transport.len(), 3, "{kind}");
+            // The tail is the results of the calls, legal to resend.
+            let tail = error.prompt.messages.last().unwrap();
+            assert!(tail.content.iter().all(|b| b.is_tool_result()));
+        }
+    }
+
+    /// A stop that is of an error shows that error.
+    #[test]
+    fn a_stop_shows_its_error() {
+        let misplaced = Prompt::default()
+            .messages([(Role::Assistant, "Hi."), (Role::Assistant, "Hi.")])
+            .unwrap_err();
+        let too_late = Prompt::user("Hi.")
+            .system("Be brief.")
+            .cache()
+            .add_message((Role::Assistant, "Hi."))
+            .unwrap()
+            .cache_1h()
+            .unwrap_err();
+        for (stop, kind) in [
+            (Stop::Transport("no route".into()), "Transport("),
+            (Stop::Beat("no line".into()), "Beat("),
+            (Stop::Tool("no shell".into()), "Tool("),
+            (misplaced.into(), "TurnOrder("),
+            (too_late.into(), "Cache("),
+        ] {
+            let shown = format!("{stop:?}");
+            assert!(shown.starts_with(kind), "{shown}");
+        }
     }
 }

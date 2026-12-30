@@ -25,3 +25,12 @@ schema-order-check = []
 syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
+
+# For the doc-tests, whose code names `::misanthropic`. By path alone, so that
+# `cargo publish` leaves it out: this crate is published first.
+[dev-dependencies]
+misanthropic = { path = "../misanthropic", default-features = false, features = [
+    "derive",
+] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }

@@ -1317,4 +1317,35 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         dir.canonicalize().unwrap()
     }
+
+    /// What can't be done is an outcome that says why, not a failed request.
+    #[tokio::test]
+    async fn what_cannot_be_done_says_so() {
+        let base = start().await;
+        let sse = post_run(&base, serde_json::json!({"dance": true}))
+            .await
+            .text()
+            .await
+            .unwrap();
+        let error = parse(&sse).1.error.expect("an error");
+        assert!(matches!(error.kind, ErrorKind::Unsupported), "{error:?}");
+
+        let outcome = kill_job(&base, 999).await;
+        assert_eq!(outcome.job, Some(999));
+        let error = outcome.error.expect("an error");
+        assert!(matches!(error.kind, ErrorKind::NoSuchJob), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_cannot_start_says_so() {
+        let mut config = config();
+        config.workdir = sentinel("no-such-dir");
+        let base = start_with(config).await;
+        let (stdout, outcome) = foreground(&base, "echo hello", None).await;
+        assert_eq!(stdout, "");
+        assert_eq!(outcome.exit, None);
+        let error = outcome.error.expect("an error");
+        assert!(matches!(error.kind, ErrorKind::Spawn), "{error:?}");
+        assert!(error.message.contains("no-such-dir"), "{error:?}");
+    }
 }

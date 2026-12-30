@@ -1101,4 +1101,30 @@ mod tests {
         let boxed = BoxError::from(Error::IdentityTooLarge);
         assert!(matches!(Error::from(boxed), Error::IdentityTooLarge));
     }
+
+    /// By the `type` the API sends, each in words of its own.
+    #[test]
+    fn a_refusal_is_told_by_its_type() {
+        let kinds = [
+            ("invalid_request_error", Refusal::InvalidRequest),
+            ("authentication_error", Refusal::Authentication),
+            ("permission_error", Refusal::Permission),
+            ("rate_limit_error", Refusal::RateLimit),
+            ("api_error", Refusal::Api),
+            ("overloaded_error", Refusal::Overloaded),
+            ("timeout_error", Refusal::Timeout),
+            ("not_found_error", Refusal::Other),
+        ];
+        let mut said = std::collections::HashSet::new();
+        for (kind, refusal) in kinds {
+            let error: AnthropicError = serde_json::from_value(
+                serde_json::json!({"type": kind, "message": "a secret"}),
+            )
+            .unwrap();
+            assert_eq!(Refusal::from(&error), refusal, "{kind}");
+            let words = refusal.to_string();
+            assert!(!words.contains("a secret"), "{words}");
+            assert!(said.insert(words), "{kind} says what another does");
+        }
+    }
 }
