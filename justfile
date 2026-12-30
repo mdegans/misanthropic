@@ -23,20 +23,22 @@ test: && test-default test-no-default test-chat-backend
 
 # The crate with its default features, as most callers build it.
 # `--all-features` hides what these find: `partial-eq` and `log` are off by
-# default, and an import or an example can need one unnoticed. The lib-only
+# default, and an import or an example can need one unnoticed. So is `langsan`,
+# which rewrites text: the tests run here with text left as it is. The lib-only
 # clippy is the build without the self dev-dependency's `log` and `chat`.
 test-default:
     cargo clippy -p misanthropic -- -D warnings
     cargo clippy -p misanthropic --all-targets -- -D warnings
     cargo check -p misanthropic --examples
+    cargo test -p misanthropic
 
 # The crate with its default features off (`--all-features` would override
 # `--no-default-features`, so they're never combined). The lib-only clippy is
 # the featureless build; test builds also get the self dev-dependency's `log`
 # and `chat`. Examples needing more are skipped by their required-features.
-# `json-schema` again without defaults: the one build where its impls meet
-# `CowStr` as a plain `Cow` (no `langsan`) and no `batch` types. And `batch`
-# again without `log`, which every test build turns on: clippy only.
+# `json-schema` again without defaults: the one build where its impls meet no
+# `batch` types. And `batch` again without `log`, which every test build turns
+# on: clippy only.
 test-no-default:
     cargo clippy -p misanthropic --no-default-features
     cargo test -p misanthropic --no-default-features
@@ -44,25 +46,47 @@ test-no-default:
     cargo test -p misanthropic --no-default-features --features json-schema
     cargo clippy -p misanthropic --no-default-features --features batch
 
+# Every feature on its own, on top of the defaults, as CI does: the only run
+# that finds a missing cfg-gate. Slow, so not in the pre-commit hook.
+# Test every feature individually (needs jq).
+test-features:
+    ./features.sh
+
 # The chat backend alone, as it ships: without misanthropic's `langsan`, which
-# `--all-features` (and any build beside the workspace) turns on and which
-# rewrites text. CHAT_BACKEND_STRICT=1 makes its tests fail if text would not
-# survive, where the all-features run only checks that it refuses.
+# `--all-features` turns on and which rewrites text. CHAT_BACKEND_STRICT=1 makes
+# its tests fail if text would not survive, where the all-features run only
+# checks that it refuses.
 # Test the chat backend as it ships (without langsan).
 test-chat-backend:
     CHAT_BACKEND_STRICT=1 cargo test -p chat-backend
 
-# Feed broken streams to the parser, then to everything up to the assembled
-# message, for `seconds` each. Needs `cargo install cargo-fuzz` and nightly.
-fuzz seconds="60":
-    cd misanthropic && cargo +nightly fuzz run sse -- -max_total_time={{seconds}} -timeout=10
-    cd misanthropic && cargo +nightly fuzz run stream -- -max_total_time={{seconds}} -timeout=10
+# Feed what a broken server or a model could send to everything that reads it:
+# every target in misanthropic/fuzz, or the `targets` named, for `seconds` each,
+# `jobs` of them at once. Fails if one finds something, but runs them all. Needs
+# `cargo install cargo-fuzz`, nightly, and Linux (the `files` target is kept to
+# its directory by Landlock).
+# Fuzz every target for a minute.
+fuzz seconds="60" jobs="4" *targets:
+    python3 misanthropic/fuzz/run.py --each {{seconds}} --jobs {{jobs}} {{targets}}
+
+# The same for `hours`, the targets taking turns on `jobs` cores. A crash doesn't
+# stop it. What was found is in misanthropic/fuzz/night/<date>/summary.txt, up to
+# date after each turn, with the inputs beside it.
+# Fuzz every target all night.
+fuzz-night jobs="12" hours="10" *targets:
+    python3 misanthropic/fuzz/run.py --hours {{hours}} --jobs {{jobs}} {{targets}}
 
 # Build the docs with broken intra-doc links (and any rustdoc warning) treated as
 # errors — the doc half of the gate. Covers the lib (incl. the `__skills` skill
 # files) and the examples. `--no-deps` so only our own docs are checked.
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc -p misanthropic --all-features --no-deps --examples
+
+# The docs as docs.rs builds them: its features, and what needs which of them.
+# Needs nightly, as docs.rs uses.
+doc-rs:
+    RUSTDOCFLAGS="-D warnings --cfg docsrs" cargo +nightly doc -p misanthropic --no-deps --examples \
+        --features "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "misanthropic") | .metadata.docs.rs.features | join(",")')"
 
 # Known vulnerabilities in Cargo.lock (needs `cargo install cargo-audit`). Also a
 # CI job; not in the pre-commit hook, as it needs the network.

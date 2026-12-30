@@ -26,7 +26,7 @@ pub enum IncompleteBlock {
     Text {
         /// The text so far.
         #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
-        text: crate::CowStr,
+        text: crate::Text,
         /// Its citations so far.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         citations: Option<Vec<Citation>>,
@@ -95,7 +95,7 @@ pub enum IncompleteBlock {
 /// tests.
 impl IncompleteBlock {
     /// A [`Text`](Self::Text) without citations.
-    pub fn text(text: impl Into<crate::CowStr>) -> Self {
+    pub fn text(text: impl Into<crate::Text>) -> Self {
         Self::Text {
             text: text.into(),
             citations: None,

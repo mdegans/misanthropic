@@ -80,7 +80,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    Key, WorkspaceId,
+    Client, Key, WorkspaceId,
     account::string_id,
     client,
     credential::{AccessToken, BoxError, Error, Refusal, Source},
@@ -178,7 +178,7 @@ impl Federation {
             service_account: None,
             workspace: None,
             url: token_url(),
-            http: http(client::http()),
+            http: http(Client::http_builder()),
             timeout: TIMEOUT,
         }
     }
@@ -215,6 +215,10 @@ impl Federation {
     /// (`localhost`, `127.0.0.1`, `[::1]`), which is for tests, and for which
     /// the system's proxy settings are ignored. Nor can it have a user name or
     /// a password.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`] does.
     pub fn base_url(
         mut self,
         base: impl reqwest::IntoUrl,
@@ -226,7 +230,7 @@ impl Federation {
             return Err(Error::UrlLogin);
         }
         let http = match base.scheme() {
-            "https" => client::http(),
+            "https" => Client::http_builder(),
             _ if client::is_loopback_http(&base) => client::loopback_http(),
             _ => {
                 return Err(Error::InsecureUrl {
@@ -258,7 +262,7 @@ impl Federation {
             .post(self.url.clone())
             .json(&Exchange {
                 grant_type: GRANT_TYPE,
-                assertion: &assertion,
+                assertion: assertion.read(),
                 federation_rule_id: &self.rule,
                 organization_id: &self.organization,
                 service_account_id: self.service_account.as_ref(),
@@ -274,7 +278,7 @@ impl Federation {
         let mut body = Zeroizing::new(Vec::with_capacity(MAX_ANSWER_LEN));
         let mut too_long = false;
         while let Some(chunk) = response.chunk().await.map_err(http)? {
-            too_long = body.len() + chunk.len() > MAX_ANSWER_LEN;
+            too_long = body.len().saturating_add(chunk.len()) > MAX_ANSWER_LEN;
             if too_long {
                 break;
             }
@@ -444,7 +448,7 @@ fn shown(id: &str) -> &str {
 }
 
 fn token_url() -> Url {
-    Url::parse(Federation::TOKEN_URL).unwrap()
+    client::constant(Federation::TOKEN_URL)
 }
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -455,7 +459,7 @@ const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 #[derive(Serialize)]
 struct Exchange<'a> {
     grant_type: &'static str,
-    assertion: &'a Token,
+    assertion: &'a str,
     federation_rule_id: &'a FederationRuleId,
     organization_id: &'a OrganizationId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -723,7 +727,7 @@ fn read_blocking(path: &Path) -> Result<Token, Error> {
     };
     bytes.extend(next(&mut file)?);
     file.by_ref()
-        .take((limit - bytes.len()) as u64)
+        .take(limit.saturating_sub(bytes.len()) as u64)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
     if bytes.len() == limit && next(&mut file)?.is_some() {

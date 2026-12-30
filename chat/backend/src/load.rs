@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use misanthropic::Prompt;
+use misanthropic::{key::Token, Prompt};
 use sha2::{Digest, Sha256};
 
 /// Why a saved prompt was refused.
@@ -91,7 +91,13 @@ pub fn parse(bytes: &[u8], name: Option<&str>) -> Result<Prompt, LoadError> {
     }
     let prompt: Prompt = serde_json::from_slice(bytes)
         .map_err(|e| LoadError::NotAPrompt(locate(&e)))?;
-    let written = serde_json::to_vec_pretty(&prompt)
+    // As it was read: a prompt somebody wrote can have the tokens themselves.
+    let mut same = prompt.clone();
+    for server in same.mcp_servers.iter_mut().flatten() {
+        let token = server.authorization_token.take();
+        server.authorization_token = token.map(Token::serialized);
+    }
+    let written = serde_json::to_vec_pretty(&same)
         .map_err(|e| LoadError::NotAPrompt(locate(&e)))?;
     // A trailing newline is the only difference an editor or `>>` adds.
     let read = bytes.strip_suffix(b"\n").unwrap_or(bytes);
@@ -235,6 +241,17 @@ mod tests {
             parse(&bytes, None),
             Err(LoadError::Altered { .. })
         ));
+    }
+
+    /// A token somebody put in the file is no reason to refuse it.
+    #[test]
+    fn a_prompt_with_an_mcp_token_loads() {
+        let server = misanthropic::tool::McpServer::new("a", "https://a.test")
+            .authorization_token(Token::new("t0ken".into()).serialized());
+        let prompt = Prompt::user("Hi.").add_mcp_server(server);
+        let bytes = saved(&prompt);
+        assert!(String::from_utf8_lossy(&bytes).contains("t0ken"));
+        assert_eq!(parse(&bytes, None).unwrap(), prompt);
     }
 
     /// Every script must reach the API unchanged. `langsan` would strip

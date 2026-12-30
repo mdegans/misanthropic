@@ -11,7 +11,7 @@ use std::io::{BufRead, stdin};
 /// Invent new words and provide their definitions based on user-provided
 /// concepts or ideas.
 ///
-/// https://docs.anthropic.com/en/prompt-library/neologism-creator
+/// Adapted from an example in Anthropic's former prompt library.
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Args {
@@ -40,10 +40,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // zeroed on drop. When requests are made, the key header is marked as sensitive.
     let client = Client::new(key)?;
 
-    // Request a completion. `json!` can be used, the `Request` builder pattern,
-    // or anything serializable. Many common usage patterns are supported out of
-    // the box for building `Request`s, such as messages from a list of tuples
-    // of `Role` and `String`.
+    // Request a completion. A `Prompt` can be built in many ways, such as from
+    // a list of tuples of `Role` and `String`, and anything serializable can be
+    // sent in place of one.
     let message = client
         .message(Prompt::default().messages([(Role::User, args.prompt)])?)
         .await?;

@@ -47,16 +47,17 @@ use crate::{key::Token, prompt::message::CacheControl, utils::REDACTED};
 /// The [`authorization_token`](Self::authorization_token) is redacted in
 /// [`Debug`], in the client's logs and in a rendered [`Prompt`] (Markdown and
 /// HTML), along with everything in the [`url`](Self::url) after the host,
-/// where some servers want a secret too. But it is a field of the request
-/// body, and serde can't tell a request from a file, so **a serialized [`Prompt`] holds the token in the clear**. Call
-/// [`Prompt::forget_mcp_tokens`] on a prompt you save, and set the token again
-/// once it is loaded (it has likely expired by then anyway).
+/// where some servers want a secret too.
+///
+/// Nor is the token in a serialized [`Prompt`], unless you
+/// [opt in](Token::serialized): the client puts it into the request. **The
+/// `url` is saved whole.** Set the token again on a prompt you load, as the
+/// client refuses to send one whose token was left out.
 ///
 /// [MCP connector]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector>
 /// [zero data retention]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector#data-retention>
 /// [`Prompt`]: crate::Prompt
 /// [`Prompt::add_mcp_server`]: crate::Prompt::add_mcp_server
-/// [`Prompt::forget_mcp_tokens`]: crate::Prompt::forget_mcp_tokens
 /// [`Beta::McpClient20261121`]: crate::Beta::McpClient20261121
 /// [`Block::McpToolUse`]: crate::prompt::message::Block::McpToolUse
 /// [`Block::McpToolResult`]: crate::prompt::message::Block::McpToolResult
@@ -76,7 +77,8 @@ use crate::{key::Token, prompt::message::CacheControl, utils::REDACTED};
 )]
 #[non_exhaustive]
 pub struct McpServer {
-    /// The server's URL, `https` only.
+    /// The server's URL, `https` only. A key in it is kept out of errors and
+    /// logs as far as [`Token`](crate::key::Token#in-errors-and-logs) says.
     pub url: Cow<'static, str>,
     /// Your name for the server, unique in the request, by which an
     /// [`McpToolset`] refers to it. Keep to ASCII letters, digits, `-` and
@@ -84,7 +86,7 @@ pub struct McpServer {
     /// colon.
     pub name: Cow<'static, str>,
     /// OAuth access token, for a server that needs one. Getting and
-    /// refreshing it is [up to you].
+    /// refreshing it is [up to you]. Not serialized: see [`Token`].
     ///
     /// [up to you]: <https://platform.claude.com/docs/en/agents-and-tools/mcp-connector#authentication>
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -488,8 +490,13 @@ mod tests {
     #[test]
     fn logged_bodies_hide_secrets() {
         let prompt = Prompt::user("mcp_servers").add_mcp_server(server());
+        let mut prompt = prompt;
+        for server in prompt.mcp_servers.iter_mut().flatten() {
+            let token = server.authorization_token.take();
+            server.authorization_token = token.map(Token::serialized);
+        }
         let body = serde_json::to_value(&prompt).unwrap();
-        assert!(body.to_string().contains(TOKEN), "sent in the clear");
+        assert!(body.to_string().contains(TOKEN), "in the clear");
 
         let batch = serde_json::Value::Object(
             [(
@@ -508,11 +515,15 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_prompt_keeps_or_forgets_its_token() {
+    fn a_saved_prompt_says_that_it_had_a_token() {
         let mut prompt = Prompt::user("Hi.").add_mcp_server(server());
         let json = serde_json::to_string(&prompt).unwrap();
+        assert!(!json.contains(TOKEN));
         let back: Prompt = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, prompt);
+        assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        let server = back.mcp_servers.unwrap().remove(0);
+        assert!(server.authorization_token.unwrap().is_redacted());
+
         prompt.forget_mcp_tokens();
         let json = serde_json::to_string(&prompt).unwrap();
         assert!(!json.contains(TOKEN));

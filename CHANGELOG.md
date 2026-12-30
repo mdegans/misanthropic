@@ -1,10 +1,10 @@
 # Changelog
 
 All notable changes to this crate are documented here. The format is loosely
-based on [Keep a Changelog]. The crate follows [Semantic Versioning], with the
-caveat that **while pre-1.0 (`0.x` / `1.0.0-alpha.*`), breaking changes may land
-in any release** — they are collected under **Breaking** below so a downstream
-upgrading across pre-releases has one place to look.
+based on [Keep a Changelog]. From 1.0.0 on, the crate follows [Semantic
+Versioning]. Before it, breaking changes came in any release: they are collected
+under **Breaking**, so that whoever comes from a pre-release has one place to
+look.
 
 Entries marked **Breaking** require a downstream change. Conventional-commit
 `!` markers (`feat(x)!: …`) in the git history are the authoritative per-commit
@@ -15,6 +15,12 @@ record; this file aggregates them.
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-30
+
+**This is the first release since alpha.29.** Alpha.30 to alpha.36 were not
+published separately: their sections below, breaking changes included, are part
+of this one.
+
 Fixes from a review of the whole crate before 1.0. Of the requests that none of
 them is about, one thing differs on the wire: a `User-Agent` header.
 
@@ -23,9 +29,10 @@ them is about, one thing differs on the wire: a `User-Agent` header.
 - **HTML output no longer carries script URLs.** A link or image in `ToHtml`
   output whose URL is `javascript:`, `vbscript:`, `file:`, or `data:` other than
   a PNG, GIF, JPEG or WebP image now leads to `about:blank#blocked`. These are
-  the schemes cmark's safe mode leaves out; any other is kept. A heading's `on*`
-  attributes are left out too, for callers who turn on
-  `ENABLE_HEADING_ATTRIBUTES`.
+  the schemes cmark's safe mode leaves out; any other is kept. With
+  `ENABLE_HEADING_ATTRIBUTES`, a heading keeps its id, its classes and its
+  `dir`, `lang`, `role` and `title`. Any other attribute is left out: `on*`
+  ones run a script, and `style` loads what it names.
 - **`FsMemoryBackend` no longer lets the model delete the whole memory root.**
   `delete /memories` removed the directory with everything in it, files the
   model can't see included. Deleting or renaming the root is now refused with
@@ -36,9 +43,50 @@ them is about, one thing differs on the wire: a `User-Agent` header.
   that names a token is now `[REDACTED]` in both.
 - **Stray quotes no longer hide a secret from the redaction.** One unpaired `"`
   before the JSON, as in a proxy's plain text, made it miss every key after it.
+- **Nor does JSON quoted inside a JSON string.** A proxy that quotes the request
+  in the message of its own error, or a tool result that holds a response,
+  showed the tokens in it, in the log and in `Error::NonJsonResponse`. They are
+  redacted up to eight levels of quoting deep; a string with more in it is left
+  out whole. A key and value that a text only talks about go too.
 - **`cot`: a thought is no longer returned as speech** when an agent mixes tag
   kinds, or forgets a start tag before a later thought. The `dioxus` renderer
   hides thoughts by this.
+- **A server can no longer fill the memory with an answer that never ends.** An
+  answer, or one event of a stream, had no limit, and was kept for as long as it
+  came. Each can now have 512 MiB, which holds the largest file the API keeps
+  (500 MB). A longer one is the new `Error::TooLong`, or ends the stream in
+  `stream::Error::TooLong`, and both name the limit and
+  `Client::buffer_limit`, which sets another. Of a failed answer, 64 KiB are
+  read, and its error says so if there was more.
+- **Errors and the log no longer quote the other secrets of a request.** Only the
+  client's own credential was looked for by its value. The tokens and URLs of
+  MCP servers, and the fallback credit and resumption tokens, were known by
+  their names in JSON alone, and not at all in an `AnthropicError` or an error of
+  a stream. So a proxy that quoted the request in its message showed them. They
+  are now found by their value too, in any text, escaped for JSON or HTML as
+  well: in the message and the `details` of an API error, in what doesn't parse,
+  and in what is no JSON. A token shorter than 8 characters goes only by its
+  name. So do the values in the query of a `base_url`, which `Error::HTTP` no
+  longer shows either. In a URL, what counts is a run of 16 characters, and
+  neither the host nor a part of the path that is only words does.
+- **`FsMemoryBackend` and `FsEditorBackend` follow no symbolic link below their
+  root.** One there led the model out of it, to read, write and delete. A path
+  that is a link or goes through one is now refused (`MemoryError::Symlink`,
+  `EditorError::Symlink`), and a listing shows it as a link. The root itself can
+  be one. This is no protection from another program that writes there.
+- **`DockerSandbox` follows no redirect, uses no proxy and has limits.** What
+  answers is in the container with whatever the model runs. An impostor of
+  `bashd` could send the host's request on to any address the host reaches, or
+  fill its memory. More than 64 MiB of output from one command is now an error
+  (`bashd` itself stops at 10 MiB).
+- **A list that goes in circles ends in an error.** `Client::models`,
+  `batches`, `files`, `skills` and `skill_versions` were followed for as long
+  as the server named a next page that was not the last one again. They now stop
+  if a page has only what came before, or was already fetched, or after a hundred
+  empty pages in a row.
+- **`cot` takes one pass over the text.** Each thought searched all that was left
+  for every tag, so 300 KB of `<think></think>` took 4 seconds, and ten times as
+  much a hundred times as long.
 - **The `bash` skill said the sandbox has no network access by default; it
   has.** Every `Network` mode of `DockerSandbox` lets the agent's commands reach
   the internet and your LAN, as the API docs already said. Restrict it on the
@@ -46,27 +94,133 @@ them is about, one thing differs on the wire: a `User-Agent` header.
 
 ### Breaking
 
+- **A value this crate doesn't know is an `Other` everywhere**, where it was an
+  `Other`, a `Custom` or an `Unknown`. Renamed from `Custom`: `Model`,
+  `model::Line`, `model::Lifecycle`, `Beta`, `Effort`, `InferenceGeo`, `BillTo`,
+  `RedemptionMode`, `ContextEdit`, `batch::Status`, and the version of every
+  predefined tool (`WebSearchVersion`, `BashVersion`, …). Renamed from
+  `Unknown`: `Disposition`, `BatchResult`, `AnthropicError`, and the `Command` of
+  the bash, memory, text editor, computer and browser tools. So are the
+  `is_unknown()` of `Disposition` and `BatchResult`: `is_other()`. What is
+  serialized is the same. `MethodDef::Custom` and `SkillSource::Custom` stay, as
+  they mean what you made yourself, and so do the `Unknown` errors that report
+  something unknown.
+- **An MCP server's `authorization_token` is no longer serialized.** `[REDACTED]`
+  stands in for it in a saved `Prompt` or batch. The `Client` puts the token into
+  what it sends (all but a `request_raw` you fill yourself), so nothing changes
+  on the wire. A prompt that is saved and loaded has lost its token: sending it
+  is the new `Error::McpTokenLeftOut`, until you set the token again. To have it
+  serialized, for a transport of your own, make it with
+  `Token::new(token).serialized()`; a prompt with the token in it still loads.
+- **`Prompt::seat` takes only the message.** The one that takes the buffer for
+  system notes is `Prompt::seat_with`: rename the call, or drop a `&mut vec![]`.
+  With no buffer, a note that would have to wait is a `TurnOrderError`.
+- **`response::Message::json` refuses a reply that isn't finished**, with the new
+  `JsonError::Unfinished`: one that stopped at `max_tokens`, the server timeout
+  or the context window, that paused, or that is a compaction. It parsed what
+  there was, which can be valid JSON and still not all of it.
+- **The `langsan` feature is off by default.** It replaces everything from the
+  first disallowed character of a text to the last, so two `\r\n` could take most
+  of a document with them, and a changed prompt is a cache miss. Text is now sent
+  and received as it is, invisible characters included. To sanitize it as before,
+  turn the feature on:
+  `misanthropic = { version = "1", features = ["langsan"] }`.
+- **The `langsan` and `markdown` features no longer change the API.** Cargo
+  turns a feature on for every crate in a build, so one that enabled either
+  could break another that didn't. The text of a `Block::Text` (and of
+  `IncompleteBlock::Text`) is the new type `Text` in both builds, where it was a
+  `Cow<'static, str>` or, with `langsan`, a `langsan::CowStr`. It derefs to
+  `str` and converts from and to a `Cow` and a `String`. Write `.into()` where
+  you put a `Cow` in the field, `text.push_str(…)` for `text.to_mut().push_str(…)`,
+  and `Cow::from(text)` where you need one. `Block::const_text`,
+  `Message::HEADING` and `Content::SEP` are there with every feature set, and
+  `exports::langsan` is gone, as nothing public uses it: depend on `langsan`
+  yourself for more of it.
 - **A stream that ends before `message_stop` ends in an error**, the new
   `stream::Error::Unfinished`, unless an error from the API or the connection
   came before. A proxy that closed the connection cleanly in the middle of a
   message left `text()`, `deltas()` and `json_items()` with half an answer and
   no sign of it. A replayed recording that was cut off ends the same way, and
   so does the stream of a compatible server that never sends `message_stop`.
+- **`sse` has a limit on an event, and errors of its own.** `sse::events` yields
+  `Result<Event, sse::Error<E>>`, where `E` is the byte stream's error:
+  `Error::Stream` has that one, and `Error::TooLong` is the last item.
+  `Parser::push` gives a `Vec<Result<Event, TooLong>>`. `Stream::new` takes what
+  `sse::events` yields; for a stream of your own, `map_err(sse::Error::Stream)`.
+  New: `Parser::with_limit`, `Parser::events`, `sse::DEFAULT_LIMIT` and
+  `stream::Error::TooLong`.
+- **`Client` is `#[non_exhaustive]`, and has new public fields.** They
+  are `buffer_limit`, and `base`: the last `base_url`, so that the next one can
+  take it out again. You can't build one by its fields any more, with `..client`
+  or without. The fields stay public: make one with `Client::new` or
+  `Client::from_credential`, then set them
+  (`let mut other = client.clone(); other.credential = …;`).
+- **`BatchResult` has a new variant, `TooLong`**, for a result over
+  `Client::buffer_limit`, which goes for each result of a batch and not for all
+  of them. The others are kept, and `Ready::iter_missing` has its prompt. Batch
+  results are now read a line at a time, so the text of a large batch is no
+  longer in memory beside its results. Match it and `client::Error::TooLong` with
+  a `..`; for a test, there is `BatchResult::too_long(limit)`.
+- **A body or event of more than 16 MiB is not in the log** of the `log` feature,
+  nor in the error for an event that doesn't parse, only its length: that is the
+  most that is searched for secrets. `Stream::record` still has it.
 - **`with_tool_use` and `with_message` pass on `ContentBlockStop`** for blocks
   that are not calls. They took every one out of the stream, which no doc said.
   A call's own is still replaced by its assembled event.
+- **Conversions and variants that were there by accident are gone**:
+  - `HomeFs` is no longer `From<&str>`, which took any misspelling of `tmpfs`
+    for a volume, on disk. `"tmpfs".parse::<HomeFs>()` is an `UnknownHomeFs`
+    error for one, and `DockerSandbox::home_fs` takes a `HomeFs`.
+  - `DeltaError` is no longer `From<String>`: write `DeltaError::Parse { error }`.
+  - `DeltaError::OutOfBounds`, `stream::OutOfBounds` and
+    `ApplyEventError::Unsupported`, which nothing returned. Drop the arms.
 - **`Error::NonJsonResponse` has a new field**, `retry_after: Option<u32>`. Add
   it, or `..`, where you match on or build one.
+- **`AnthropicError::RateLimit` and `Overloaded` have no `retry_after` field.**
+  It is in `ErrorInfo`, for every kind of error. Read it with `retry_after()`;
+  to build an error that has one, set `error.info_mut().retry_after`. The JSON
+  is the same.
+- **A `batch::Pending` serializes whole**, as `{"prompts": …, "meta": …}`, and
+  deserializes, as `Prompts` do. It was written as its prompts alone, without
+  the batch's id, so a saved one could not be polled. For what it was, serialize
+  `pending.prompts()`. A saved `Ready` batch has the metadata too. To load a file
+  from before: `Pending::new(prompts, client.batch_meta(id).await?)`.
 - **The text of an `AnthropicError` has the status it came with**, not the one
   its kind usually has: `api error (503): …` for a 503. `Billing` and `Timeout`
   show theirs too, if they have one.
+- **The id of a batch is a `BatchId`**, like `FileId` and `SkillId`, where it was
+  a `String`: in `batch::Meta`, `batch::Deleted` and `Error::NoBatchResults`
+  (which is there with the `batch` feature only). `Client::batch_meta`,
+  `batch_results`, `batch_cancel` and `batch_delete` take `impl Into<BatchId>`:
+  a `&Meta`, `&Pending`, `&Ready` or `&BatchId`, a `String`, or a `&'static str`.
+  For a `&str` that lives shorter, write `id.to_owned()`; for the string of one,
+  `id.as_str()`. `Meta`, `Pending` and `Ready` are no longer `AsRef<str>`.
+  `Query::after` and `before` take `impl AsRef<str>`, and so any id. In JSON
+  schemas, `BatchId` is now this one, and a prompt's own `batch::Id` is
+  `BatchPromptId`.
+- **`client::Error::BatchId` is `Error::PromptId`**, as it is about the id of a
+  prompt in a batch, not that of a batch. Rename it where you match on it. In
+  JSON its `type` is `prompt_id`, and its text says which id it means.
 - **A list of files or skills that `has_more` and names no `next_page` is an
   error.** The API answers in that old shape to a client with the
   `files-api-2025-04-14` beta, and `Client::files()` ended after its first page
   as if that were all. Leave the beta out.
-- **A second `Client::base_url` replaces the first**, path and all, where it was
-  added under it. The base's query string, which was dropped, is now sent with
-  every request.
+- **A second `Client::base_url` replaces the first**, path, query string and all,
+  where it was added under it. The base's query string, which was dropped, is now
+  sent with every request.
+- **`Client::base_url` returns a `client::Result`**, like every other method,
+  not a `reqwest::Result`. A bad URL is an `Error::HTTP` with the error it was;
+  `?` works as before where the function returns `client::Error` or a boxed one.
+- **`Block::merge_deltas` refuses tool input that isn't an object** (`[1]`), and an
+  `input` that isn't one, with `DeltaError::Parse`. It returned `Ok` and dropped
+  the input.
+- **`FsMemoryBackend`'s `str_replace` and `insert` mind the extension allowlist**,
+  as `create` and `rename` do. A file with another extension can still be viewed
+  and deleted. To have it edited, add its extension with `with_extensions`.
+- **`mock::http_error` makes a 402 an `AnthropicError::Billing` and a 504 a
+  `Timeout`**, as the client does. Both were an `Other`.
+- **`DockerSandbox::start` refuses a `tmp_limit` of 0**, and a `home_limit` of 0
+  with a tmpfs home: to a tmpfs, that is no limit.
 - **`tool::memory::Known`**: `StrReplace::new_str` is an `Option` (`None`
   deletes `old_str`), and `View::view_range` is `Option<[i64; 2]>`, where `-1`
   as the end reads to the end of the file. Both are forms the memory tool's docs
@@ -75,28 +229,85 @@ them is about, one thing differs on the wire: a `User-Agent` header.
   `command` beside it, that is now a `Run`; before, it restarted the session,
   stopped its background jobs and never ran the command. The fix inside the
   sandbox needs the `misan-bashd` image of this release.
+- **The render options are `#[non_exhaustive]`**: `markdown::Options` (which is
+  `html::Options`), `dioxus::Options` and the enums in `dioxus::opts`, so that
+  there can be more of them. For `Options { attrs: true, ..Default::default() }`
+  write `Options::default().with_attrs()`, or set the field of a `mut` one. New:
+  `with_inner`, `with_attrs` and `with_heading_level`, and a setter per field of
+  `dioxus::Options`: `Options::default().thought(opts::Thought::Hidden)`. A
+  `match` on one of the `opts` needs a `_` arm.
 - **`ToolBox::load_json` keeps the box's own name**, where it took the saved
   one. A box renamed since the save offered methods it didn't route, so every
   call to a custom tool failed.
 - **A foreground bash command is over when its shell exits**, not when
   everything it started has closed its output. What it leaves behind (`server
   &`) lives on, its later output is discarded, and `ExecResult::advice` says so.
+- **The types a bash sandbox answers with are `#[non_exhaustive]`**:
+  `ExecResult`, `Ready`, `Outcome`, `Chunk`, `ProtocolError` and `Reply` of
+  `tool::bash`, so that they can grow. In a `BashSandbox` of your own, write
+  `ExecResult::default().stdout(out).exit(0)` and
+  `Ready::new(version, "/bin/bash", false)` for the struct expressions. New for
+  a daemon: `Chunk::new`, `ProtocolError::new`, and the setters of `Outcome`. A
+  `match` on `Reply` needs a `_` arm.
 - **`BashSandbox::kill` of a job that has already ended is an error** with
   `DockerSandbox`. It reported success, having signalled nothing.
 - **`DockerSandbox::start` fails when the `setup` script does.** It carried on
   without what the script was to install. The script's exit code is its last
   command's, so begin one of several commands with `set -e`.
+- **`BashTool` adds a line to the system prompt** when it starts: that each
+  command runs in a fresh shell, and what persists. Models know the predefined
+  `bash` tool as one shell that lives on, and its definition takes no
+  description. The line is added once, also when a saved prompt is resumed.
+- **`openai`: a failed tool result's text begins with `Error:`**, unless it did
+  already. The format has no error flag, so `is_error` was dropped, and a
+  failure looked like a success. Images in a result are still left out.
+- **`openai`: arguments of a tool call that are JSON but no object** (`null`,
+  `[1]`) are kept as the string they came as, like those that are not JSON. A
+  `null` was a `null` input.
+- **`exports::base64` and `exports::pulldown_cmark_to_cmark` are gone**, and no
+  public type holds one of theirs, so that either can be updated in any release.
+  `ImageDecodeError::Base64` has an opaque `Base64Error`, and
+  `markdown::Error` is no longer `From` the writer's error. Depend on the crates
+  yourself if you use them; to send a PDF you have in memory, there is
+  `DocumentSource::from_pdf(bytes)`. The crate docs now list the dependencies
+  that are part of the API.
+- **There are no `pulldown-cmark` and `xml-rs` features**, which nobody meant to
+  offer: turn on `markdown` or `html`.
 - **The Claude 3.x `Id`s are `#[deprecated]`**: Anthropic's own API has retired
-  them. They still compile, with a warning.
+  them. They still compile, with a warning. For a platform that still serves
+  one, pass its id there as a string: the spelling may differ, as Amazon
+  Bedrock's `anthropic.claude-3-haiku-20240307-v1:0` does.
 
 ### Changed
 
+- **`Model::supports_system_role` is true for Opus, Sonnet and Haiku 5.5, Opus and
+  Sonnet 5.6, and Fable 5.1 and 5.2**, each seen to honor a system message in the
+  middle of a conversation. `Prompt::resolve_role`, and with it the notifications
+  that `Chat` seats, now use one there, where it was a user turn.
 - **Every request carries `Client::USER_AGENT`.** None had a `User-Agent`.
+- **`Client::http_builder()`** is the `reqwest::ClientBuilder` that
+  `Client::inner` is made with. Set a timeout on it, say, and keep the
+  compiled-in roots, the redirect policy and the headers. The docs had some 20
+  lines to copy for that.
+- **The docs on docs.rs show every feature**, where they left out `markdown`,
+  `html`, `dioxus`, `openai`, `mock`, `cot`, `notepad` and the tools for bash,
+  memory, text editing, computers and browsers, and mark what needs which.
 - **`Error::retry_after()`** says how long any failed response asks to wait, the
   API's or a gateway's. Also new: `ErrorInfo::retry_after` and
   `credential::Error::retry_after()`.
-- **`Chat` keeps the container a turn's code ran in** in `Prompt::container`
-  once the turn has gone on in it. Clear it to start a new one.
+- **`Chat` keeps the container a turn's code ran in** for every later turn, in
+  `Prompt::container`. `Chat::fresh_container` starts the next user turn in a new
+  one, with the same skills.
+- `RichBash`'s `run` tells the model to keep state in files, as shell state
+  doesn't persist between commands.
+- **The `misan-messages-api` skill is half as long.** What few programs need is
+  in guides beside it (`AGENT_LOOPS.md`, `CONVERSATIONS.md`, `SERVER_TOOLS.md`,
+  `BATCHES_AND_FILES.md`), so copy the whole directory. New in it: thinking,
+  images, client settings and offline tests.
+- The examples' `--model opus`, `sonnet` and `haiku` mean Opus 5.6, Sonnet 5.6
+  and Haiku 5.5.
+- A `str_replace` in the memory tool or the text editor whose text is found more
+  than a hundred times lists the first hundred lines, and says how many more.
 - **Bash results say more to the model**: when output was cut at the size limit,
   whether a background job still runs or how it ended (`check_output` and `poll`
   read "started background job" for both), and in a completion note whether the
@@ -104,10 +315,29 @@ them is about, one thing differs on the wire: a `User-Agent` header.
 - `Client::request` returns a whole message as one if a server ignores `stream:
   true`; `Client::stream` is then an `Error::UnexpectedResponse`.
 - The `python` and `website_wizard` examples use current models.
-- CI: a failed `cargo audit` blocks the merge, and a change to `bashd/` or the
-  `Dockerfile` needs a release.
+- `just fuzz` runs twelve targets, from two: whole replies and errors, prompts,
+  `with_json`, OpenAI chunks, thoughts, Markdown and HTML, tool commands, the
+  filesystem tools and the client over a socket are new. `just fuzz-night` goes
+  on after a crash, and sums up what it found. The build now checks for
+  overflows, which it let pass.
+- CI: a failed `cargo audit` blocks the merge, and a change to `bashd/`, the
+  `Dockerfile` or `Cargo.lock`, which the sandbox image is built with, needs a
+  release.
 
 ### Fixed
+
+Thoughts, rendering and counts:
+
+- **`cot` no longer panics or hangs on tags of your own.** An end tag that
+  overlaps its start tag, or an empty tag, did one or the other. An empty tag is
+  now never found, one string can both start and end a thought, and the two lists
+  can differ in length (which panicked in debug builds). The default tags split a
+  text as before.
+- **Absurd token counts can't panic.** Adding `TokenCounts` or `Usage`, as `Chat`
+  and `Usage::billed` do, stops at `u64::MAX`. It panicked in debug builds and
+  wrapped in release ones.
+- **Rendering to Markdown or HTML can't panic on a block that has no JSON.** The
+  reason is shown in its place.
 
 Client:
 
@@ -136,10 +366,16 @@ Client:
   tokens.
 - `Client::message` and `Client::stream` return an `Error::InvalidInput` for a
   prompt that is no JSON object, where they panicked.
+- An endpoint set to a URL that can have no path (`data:x`) is an
+  `Error::InvalidInput` where a path is to be added to it. It panicked.
 - `Client::batch` and `Client::tagged_batch` don't send a prompt's `stream`,
   which the API refuses once the batch has ended.
 - A serialized `Error::HTTP` says why a redirect was refused or a request could
   not be built, as its `Display` does.
+- **`Error::is_retryable` is true for an answer that broke off.** It was not, so
+  the poll loop in `batch::Error`'s docs gave up on a finished batch whose
+  download was cut off. `credential::Error::is_retryable` stays false for one, as
+  an exchange may have used up its identity token.
 - An errored `BatchResult` is written with its `request_id` where the API has
   it, beside the inner error and not in it.
 
@@ -173,9 +409,28 @@ Streams:
   fallback model answered, `usage.cache_creation` was still that of the model
   that declined, and `Usage::billed` counted it twice. It now comes from the
   `iterations`, and is `None` if they don't add up to the total.
+- **A clipped call with a million open brackets no longer hangs the stream.**
+  Closing its input took time by the square of their number. JSON nested more
+  than 128 deep is not read anyway, and is given up on at once.
+- **What ends a stream is one error**, whichever way it is read. With
+  `with_json` an `overloaded_error` in the middle of a list was followed by a
+  `JsonAssembly` that suggested `max_tokens`. A connection that breaks inside a
+  call or a list is one too: what was lost is said if the stream goes on.
+- **A lost start is said once, and always.** When the start of a message's first
+  block, or of the message, was lost, `with_message` gave an error for every
+  delta. When that of a call was, `with_tool_use`, `with_message` and
+  `with_json` gave none, and the message arrived with a `stop_reason` of
+  `tool_use` and no such call.
+- **`Delta::merge` no longer overflows on the server's token estimates.** Two
+  huge ones panicked in a debug build, and made a small sum in any other.
 
 Prompts and messages:
 
+- **A prompt can no longer be saved that does not load again.** `serde_json`
+  reads JSON up to 127 levels deep, and the input of a call can come almost as
+  deep, before the prompt is around it. A turn with JSON nested more than 100
+  deep is now refused with `TurnOrderError::TooDeep`, a stream event with
+  `ApplyEventError::TooDeep`, and a streamed call is dropped, with an error.
 - **`response::Message::json` reads the last text block**, as Anthropic says to,
   where it read the first. With a server tool that was the text written around
   the search, and after a fallback midway through a stream the unfinished JSON
@@ -204,6 +459,17 @@ Prompts and messages:
   already signed.
 - A `tool_result` without `content`, and `citations` without `enabled`, are read
   as the API reads them. Either failed the whole `Prompt`.
+- **Two `#[serde(flatten)]`ed enums in one struct have a schema that can be
+  satisfied**, too: one `anyOf` with a branch for each combination. They were an
+  `allOf` of two unions, each closed to the other's properties, which the API
+  refuses.
+- **`sanitize_for_anthropic` no longer drops a `oneOf` beside an `anyOf`.** They
+  are combined in the same way. Where that can't be done (a `$ref`, or more than
+  1000 combinations), the `oneOf` goes into an `allOf`, which the API refuses, and
+  says so.
+- `Image::encode` can make a JPEG, with the `jpeg` feature. It was always an
+  error, as a JPEG has no alpha channel: what is transparent is now shown on
+  white.
 - `Prompt::push_examples` leaves the output format alone when it fails.
 - `MediaType::detect` goes by the extension, in upper or lower case: `IMG.JPG`
   is a JPEG, and `x.apng` is no PNG.
@@ -226,6 +492,8 @@ Tools:
   at its end.
 - A memory `rename` can't give a file a name without an allowed extension, which
   hid it from every listing.
+- `ToolBox::named` takes the names the API does: ASCII letters, digits, `_` and
+  `-`, up to 128. It refused `box2`, and took `café`.
 - A tool added to a `ToolBox` between two `Chat` runs is connected to the box's
   mailbox, so its notifications arrive.
 - `MethodBuilder`'s `string_param` and the like add their parameter, and require
@@ -244,6 +512,20 @@ Bash sandbox (those of `bashd` need the `misan-bashd` image of this release):
   to survive.
 - **bashd**: `kill`, `restart` and a job's timeout reach a background job whose
   shell has exited while something it started still runs.
+- **bashd**: `restart` also stops what an earlier command left running (`server
+  &`), which ran on and kept its port, and answers once it is gone.
+- **bashd**: `restart`, `kill` and timeouts reach what runs under `timeout`, or
+  as a job of `set -m`, in a process group of its own. Each command runs in its
+  own session now, started with the `setsid` program, which `bashd` needs on
+  Linux (the image has it). What a command starts with `setsid` itself lives on.
+- **bashd**: with `persist_cwd`, a command that `restart` stopped could set the
+  working directory after the restart had reset it.
+- **bashd**: a job's output that was saved and can't be read is reported. It was
+  left out without a word.
+- **bashd**, and `DockerSandbox::wait`: a timeout can have a fraction of a second.
+  Half a second was sent as 0, and didn't wait at all.
+- **bashd**: a `wait` with a timeout past what the clock can hold no longer
+  panics.
 - **bashd**: `poll` and `wait` no longer lose what a job writes just before it
   ends. `RichBash`'s completion note could miss the last lines.
 - **bashd**: a character that falls across two reads is no longer replaced with
@@ -258,11 +540,27 @@ Bash sandbox (those of `bashd` need the `misan-bashd` image of this release):
 - `DockerSandbox`: an HTTP error from `bashd` (a command over its 2 MB limit), a
   response that ends early and a malformed event are errors, not empty
   successful results.
+- `DockerSandbox`: a tmpfs home is the run user's, whoever that is. With
+  `.user("bob").home_fs("tmpfs")` it was the `agent`'s, and bob couldn't enter
+  it. A volume home is bob's too when `workdir` is elsewhere.
+- `DockerSandbox`: a `poll` after a `kill` gives what is new, not all of the
+  output again.
+- `RichBash`'s `check_output` tells the model that it gets only what is new. It
+  promised the output so far.
 - `DockerSandbox`: a `setup` script may end in a newline or a comment.
 - `DockerSandbox`: a sandbox started again after a teardown no longer skips the
   first output of its background jobs.
 - `RichBash` sends the note it promises for a job still running at teardown, so
   a resumed conversation learns that the job was stopped.
+
+Tools and `Chat`:
+
+- A `str_replace` in the memory tool or the text editor, of a text found on
+  every line of a long file, took time by the square of the file's length.
+- `Chat`: a `track_usage` sink whose lock was poisoned by a panic elsewhere no
+  longer makes the run panic and lose the response.
+
+- The `memory` and `text-editor` features build again without their `-fs` ones.
 
 Other formats, and the chat demo:
 
@@ -272,6 +570,10 @@ Other formats, and the chat demo:
   they answer.
 - `openai`: a prompt with only server tools no longer sends `"tools": []`, nor a
   tool choice.
+- `openai`: a tool choice that names a tool that isn't converted, such as a
+  server tool, is left out with it, also when other tools remain.
+- `openai`: an assistant's turn of only thinking is left out. It became a message
+  with neither content nor calls, which OpenAI refuses.
 - `openai`: a tool call with no arguments has an empty object as its `input`,
   and one whose arguments are not JSON (cut off, say) keeps them as a string.
   Both were `null`.
@@ -282,10 +584,10 @@ Other formats, and the chat demo:
 
 Documentation:
 
-- `Block::Text`, the README and the skill say what the default `langsan` feature
-  does: in requests and responses, everything from the first disallowed
-  character of a text to the last becomes `[N BYTES SANITIZED]`. `\r` is one, so
-  replace `\r\n` with `\n` first, or build without the feature.
+- `Block::Text`, the README and the skill say what the `langsan` feature, which
+  is now off by default, does: in requests and responses, everything from the
+  first disallowed character of a text to the last becomes
+  `[N BYTES SANITIZED]`. `\r` is one, so replace `\r\n` with `\n` first.
 - `Client::batch_poll` says which errors are worth another poll: those that
   `Error::is_retryable` says are, not all but one.
 - The bash docs and `RichBash`'s method descriptions say what persists between
@@ -294,14 +596,17 @@ Documentation:
 - `Disposition`'s example loop stops on a `tool_use` without a call, as a failed
   compaction on demand can be, where it asked again, and goes on in the
   container the turn's code ran in.
+- `Client::loopback` says what one of your own has to keep: no proxy, and
+  `localhost` pinned to this machine. `Client::base_url` says why an access
+  token can't go over plain `http` on a private network.
 - `Container::expires_at` is no deadline: an idle container is restored by its
   id for 30 days, and a programmatic call waits about 4 minutes.
 - `with_json` and `json_items` say that elements repeat after a fallback midway
   through a stream. With `eager_input_streaming`, a number at the very end of a
   call cut off at `max_tokens` may be the first digits of a longer one.
 - `Fallback::output_config` says that one of its fields alone can't be cleared.
-- `openai` says that a tool result's `is_error`, and anything in it but text, is
-  left out, and `skills::Files::from_dir` that an empty directory is.
+- `openai` says that anything but text in a tool result is left out, and
+  `skills::Files::from_dir` that an empty directory is.
 - The README says what a `wasm32-unknown-unknown` build needs: `uuid` with a
   source of randomness.
 
@@ -309,10 +614,6 @@ Documentation:
 
 The crate reads Server-Sent Events itself, in place of `eventsource-stream`.
 Requests are sent byte for byte as in the section below.
-
-**This is the first release since alpha.29.** Alpha.30 to alpha.35 were not
-published separately: their sections below, breaking changes included, are part
-of this one.
 
 ### Security
 

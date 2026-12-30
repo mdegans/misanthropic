@@ -11,12 +11,6 @@ mod toolbox;
 pub use toolbox::ToolBox;
 
 mod mcp;
-#[cfg(any(
-    feature = "client",
-    feature = "log",
-    feature = "markdown",
-    test
-))]
 pub(crate) use mcp::redact_url;
 pub use mcp::{McpServer, McpTool, McpToolConfig, McpToolListing, McpToolset};
 
@@ -49,9 +43,9 @@ pub use misanthropic_derive::ToolArgs;
 
 /// `#[tool]` — the all-in-one path: an attribute on an `impl` block that
 /// generates the [`Method`] / [`ToolArgs`] / [`Methods`] wiring from
-/// `#[method]`-tagged async fns. Wrap the result in [`Typed`] (or
-/// [`ToolBox::add_typed`]) to use as a [`Tool`]. For finer control, hand-write
-/// [`Method`] impls and reach for [`macro@ToolArgs`] instead.
+/// `#[method]`-tagged async fns, and an `impl` [`Tool`]: add the type to a
+/// [`ToolBox`] as it is, with no [`Typed`] around it. For finer control,
+/// hand-write [`Method`] impls and reach for [`macro@ToolArgs`] instead.
 #[cfg(feature = "derive")]
 pub use misanthropic_derive::tool;
 
@@ -105,6 +99,25 @@ pub use toolset::{CommandError, MemberConfig, ScrollDirection};
 /// filesystem backends (`memory::FsMemoryBackend`, `text_editor::FsEditorBackend`).
 #[cfg(any(feature = "memory-fs", feature = "text-editor-fs"))]
 mod fs;
+
+/// The lines where a `str_replace`'s text was found more than once, for the
+/// model: the first hundred, and how many more. A short text can be on every
+/// line of a long file.
+#[cfg(any(feature = "memory-fs", feature = "text-editor-fs"))]
+fn list_lines(lines: &[usize]) -> String {
+    const MOST: usize = 100;
+
+    let shown = lines
+        .iter()
+        .take(MOST)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match lines.len().saturating_sub(MOST) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
 
 /// Constrain the [`Assistant`]'s choice of [`CustomMethodDef`]s.
 ///
@@ -500,7 +513,7 @@ impl ServerMethodDef {
     /// The bare wire `name` the model emits for this tool (e.g. `"memory"`,
     /// `"web_search"`) — *not* the versioned `type` tag. Used by
     /// [`ToolBox`] to route client-executed predefined
-    /// tools (like [`memory`](Self::Memory)) by their fixed, un-namespaced name.
+    /// tools (like `memory`) by their fixed, un-namespaced name.
     ///
     /// A client toolset's is its calls' [`toolset_name`](Use::toolset_name):
     /// their [`name`](Use::name) is a member's, like `"left_click"`. An
@@ -618,7 +631,8 @@ macro_rules! server_tool_setters {
             }
 
             /// Set whether this tool loads only when a [tool
-            /// search](ToolSearch) finds it.
+            /// search](ToolSearch) finds it. Then a cache breakpoint can't be
+            /// on it.
             pub fn defer_loading(mut self, defer_loading: bool) -> Self {
                 self.defer_loading = Some(defer_loading);
                 self
@@ -756,14 +770,14 @@ macro_rules! tool_version {
     ($version:ident, $prefix:literal, { $($known:ident = $name:literal),+ $(,)? }) => {
         impl $version {
             /// Every known version (all variants but
-            /// [`Custom`](Self::Custom)), oldest first.
+            /// [`Other`](Self::Other)), oldest first.
             pub const KNOWN: &'static [Self] = &[$(Self::$known),+];
 
             /// The version as it is on the wire.
             pub fn name(&self) -> &str {
                 match self {
                     $(Self::$known => $name,)+
-                    Self::Custom(name) => name,
+                    Self::Other(name) => name,
                 }
             }
         }
@@ -775,7 +789,7 @@ macro_rules! tool_version {
         }
 
         /// A string names a known version, or a
-        /// [`Custom`](Self::Custom) one.
+        /// [`Other`](Self::Other) one.
         impl<T> From<T> for $version
         where
             T: Into<Cow<'static, str>>,
@@ -786,7 +800,7 @@ macro_rules! tool_version {
                     .iter()
                     .find(|known| known.name() == name)
                     .cloned()
-                    .unwrap_or(Self::Custom(name))
+                    .unwrap_or(Self::Other(name))
             }
         }
 
@@ -899,7 +913,7 @@ pub enum WebSearchVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for the [web search tool] ([`ServerMethodDef::WebSearch`]).
@@ -1103,7 +1117,7 @@ pub enum WebFetchVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for the [web fetch tool] ([`ServerMethodDef::WebFetch`]).
@@ -1486,7 +1500,7 @@ pub enum CodeExecutionVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for the [code execution] server tool
@@ -1567,7 +1581,7 @@ pub enum MemoryVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for Anthropic's [memory tool] ([`ServerMethodDef::Memory`]) — a
@@ -1686,7 +1700,7 @@ pub enum TextEditorVersion {
     /// `text_editor_20250429` had another tool name, which this crate does not
     /// send.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for Anthropic's [text editor tool]
@@ -1816,7 +1830,7 @@ pub enum BashVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for Anthropic's [bash tool] ([`ServerMethodDef::Bash`]) — a
@@ -2218,7 +2232,7 @@ pub trait Tool: Send {
     /// The [`MethodDef`]s this [`Tool`] contributes to a [`Prompt`]'s tools
     /// array. Usually [`Custom`](MethodDef::Custom) method schemas you execute,
     /// but a client-executed *predefined* tool (e.g. the
-    /// [`memory`] backend) instead contributes a
+    /// `memory` tool's backend) instead contributes a
     /// [`Server`](MethodDef::Server) def — added by versioned name, routed by its
     /// fixed bare name rather than namespaced. See
     /// [`ToolBox`].
@@ -2265,13 +2279,16 @@ pub trait Tool: Send {
     /// I/O belongs in [`on_init`](Self::on_init), which runs later.
     fn connect(&mut self, _mailbox: Mailbox) {}
 
-    /// Called once when the tool is first added to a prompt or toolbox.
-    /// Use this to set up initial context, instructions, or static content.
+    /// Called when a conversation starts or resumes, by [`ToolBox::prepare`]
+    /// (which the `Chat` driver calls once per run) or [`Prompt::init_tool`].
+    /// Adding the tool to a [`ToolBox`] doesn't call it. Use this to set up
+    /// initial context, instructions, or static content.
     ///
     /// # Note:
-    /// - This is called only once per tool lifetime in a conversation
-    /// - Use for setting up tool instructions, initial context blocks
-    /// - Should be idempotent in case called multiple times
+    /// - A resumed conversation calls it again, on a prompt that has what the
+    ///   last call wrote: update that rather than adding to it.
+    ///
+    /// [`Prompt::init_tool`]: crate::Prompt::init_tool
     async fn on_init(
         &mut self,
         _prompt: &mut Prompt,
@@ -2279,13 +2296,17 @@ pub trait Tool: Send {
         Ok(())
     }
 
-    /// Called before each turn/message exchange.
+    /// Called before each turn, by [`ToolBox::update_turn_context`] or
+    /// [`Prompt::update_tool_context`].
     /// Use this to update dynamic context, recent state, or per-turn information.
     ///
     /// # Note:
-    /// - This is called before each user message or assistant response
+    /// - The `Chat` driver calls it once per beat, before it takes the beat,
+    ///   and not again for the requests that answer tool calls
     /// - Use for updating dynamic content like recent memories, current state
     /// - Should efficiently update existing content rather than appending
+    ///
+    /// [`Prompt::update_tool_context`]: crate::Prompt::update_tool_context
     async fn on_turn(
         &mut self,
         _prompt: &mut Prompt,
@@ -2478,6 +2499,7 @@ impl crate::markdown::ToMarkdown for CustomMethodDef {
                     Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
                         "json".into(),
                     ))),
+                    // Can't panic because a `Value` always serializes
                     Event::Text(
                         serde_json::to_string_pretty(&payload).unwrap().into(),
                     ),
@@ -2534,6 +2556,8 @@ mod received {
                 <super::MethodBuilder as schemars::JsonSchema>::json_schema(
                     generator,
                 );
+            // None of this can panic, because the schema is always the one
+            // derived for `MethodBuilder`: a struct, with these fields.
             let properties = schema
                 .get_mut("properties")
                 .and_then(serde_json::Value::as_object_mut)
@@ -2765,6 +2789,10 @@ impl MethodBuilder {
     /// the API default (`["direct"]`). For the common "callable only from a
     /// code-execution container" case, see [`programmatic`](Self::programmatic).
     ///
+    /// The API guides the model by it but doesn't block other calls, so it is
+    /// [no security boundary]: be ready for a direct call.
+    ///
+    /// [no security boundary]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling#the-allowed-callers-field>
     /// [`allowed_callers`]: CustomMethodDef::allowed_callers
     pub fn allowed_callers(
         mut self,
@@ -2786,7 +2814,7 @@ impl MethodBuilder {
     }
 
     /// Set a cache breakpoint at this [`CustomMethodDef`] by setting [`cache_control`] to
-    /// [`Ephemeral`] See [`Prompt::cache`] for more information.
+    /// [`Ephemeral`]. See [`Prompt::cache`] for more information.
     ///
     /// [`cache_control`]: CustomMethodDef::cache_control
     /// [`Ephemeral`]: crate::prompt::message::CacheControl::Ephemeral
@@ -2807,22 +2835,22 @@ impl MethodBuilder {
     ///     "properties": {
     ///         "letter": {
     ///             "type": "string",
-    ///             "description": "The letter to count",
+    ///             "description": "The letter to count"
     ///         },
     ///         "string": {
     ///             "type": "string",
-    ///             "description": "The string to count letters in",
-    ///         },
+    ///             "description": "The string to count letters in"
+    ///         }
     ///     },
-    ///     "required": ["letter", "string"],
-    /// },
+    ///     "required": ["letter", "string"]
+    /// }
     /// ```
     ///
-    /// NOTE: On [`build`], There is some very basic validation done on the
-    /// schema to ensure that it is an object with properties and required
-    /// fields. This is not exhaustive and does not guarantee that the schema
-    /// will be accepted by the API or that the agent will be able to use the
-    /// tool.
+    /// NOTE: [`build`] checks only that the schema is a non-empty object and
+    /// that each `required` key is one of its `properties` (both may be left
+    /// out), and with `schema-order-check` their order. This does not
+    /// guarantee that the schema will be accepted by the API or that the agent
+    /// will be able to use the tool.
     ///
     /// [JSON Schema]: <https://json-schema.org/>
     /// [`build`]: MethodBuilder::build
@@ -2924,6 +2952,7 @@ impl MethodBuilder {
 
             obj
         } else {
+            // Can't panic because a `Value` always serializes, here and below
             return Err(format!(
                 "Input `schema` not an object: `{}`",
                 serde_json::to_string_pretty(schema).unwrap(),
@@ -3079,6 +3108,10 @@ impl MethodBuilder {
     /// This is the *authoring* check. A received definition —
     /// deserialized, or via [`CustomMethodDef::try_from`] a `Value` — is only
     /// checked structurally, so a prompt written elsewhere still parses.
+    ///
+    /// # Errors
+    /// If the name, the description or the schema is unset or empty, or the
+    /// schema is [invalid](ToolBuildError::InvalidInputSchema).
     pub fn build(self) -> std::result::Result<CustomMethodDef, ToolBuildError> {
         self.build_checked(
             " To send it as-is, use `MethodBuilder::build_unchecked()`.",
@@ -3181,7 +3214,7 @@ impl CustomMethodDef {
     }
 
     /// Create a cache breakpoint at this [`CustomMethodDef`] by setting [`cache_control`]
-    /// to [`Ephemeral`] See [`Prompt::cache`] for more information.
+    /// to [`Ephemeral`]. See [`Prompt::cache`] for more information.
     ///
     /// Uses the default 5-minute TTL. For a 1-hour TTL, use
     /// [`cache_1h`](Self::cache_1h).
@@ -3611,7 +3644,7 @@ impl Use {
 
     /// Answer this call with a failure: [`Result::failed`], with its
     /// [`toolset_name`](Self::toolset_name).
-    pub fn failed(&self, reason: impl Into<crate::CowStr>) -> Result {
+    pub fn failed(&self, reason: impl Into<crate::Text>) -> Result {
         self.answer(Result::failed(self.id.clone(), reason))
     }
 
@@ -3697,6 +3730,7 @@ impl crate::markdown::ToMarkdown for Use {
                     Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
                         "json".into(),
                     ))),
+                    // Can't panic because a `Value` always serializes
                     Event::Text(
                         serde_json::to_string_pretty(&self.input)
                             .unwrap()
@@ -3712,6 +3746,7 @@ impl crate::markdown::ToMarkdown for Use {
                     Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
                         "json".into(),
                     ))),
+                    // Can't panic because derived Serialize, with string keys
                     Event::Text(
                         serde_json::to_string_pretty(self).unwrap().into(),
                     ),
@@ -3771,7 +3806,7 @@ impl std::fmt::Display for Use {
 ///
 /// [`Assistant`]: crate::prompt::message::Role::Assistant
 /// [`User`]: crate::prompt::message::Role::User
-/// [`Message`]: crate::prompt::message
+/// [`Message`]: crate::prompt::message::Message
 /// [`Chat`]: <https://docs.rs/misanthropic/latest/misanthropic/chat/struct.Chat.html>
 /// [`Capabilities::async_tools`]: crate::model::Capabilities::async_tools
 /// [async tools]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools>
@@ -3799,7 +3834,7 @@ pub struct Result {
     pub toolset_name: Option<Cow<'static, str>>,
     /// Use prompt caching. See [`Prompt::cache`] for more information.
     ///
-    /// crate::prompt::Prompt::cache
+    /// [`Prompt::cache`]: crate::prompt::Prompt::cache
     pub cache_control: Option<crate::prompt::message::CacheControl>,
     /// Private, so the two wire fields it stands for are read by method and
     /// set by constructor.
@@ -3999,9 +4034,9 @@ impl Result {
     /// reason was given.`
     pub fn failed(
         id: impl Into<Cow<'static, str>>,
-        reason: impl Into<crate::CowStr>,
+        reason: impl Into<crate::Text>,
     ) -> Self {
-        let reason: crate::CowStr = reason.into();
+        let reason: crate::Text = reason.into();
         let content = if reason.trim().is_empty() {
             Content::text("The call failed. No reason was given.")
         } else {
@@ -4110,6 +4145,7 @@ impl crate::markdown::ToMarkdown for Result {
                     Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
                         "json".into(),
                     ))),
+                    // Can't panic because derived Serialize, with string keys
                     Event::Text(
                         serde_json::to_string_pretty(self).unwrap().into(),
                     ),
@@ -4160,6 +4196,7 @@ impl ObjectSchema<'_> {
 
 impl Property<'_> {
     fn into_value(self) -> serde_json::Value {
+        // As above.
         serde_json::to_value(self).expect("a Property is valid JSON")
     }
 }
@@ -4490,7 +4527,7 @@ mod tests {
         }
 
         let future = Bash::default().version("bash_20990101");
-        assert!(matches!(future.version, BashVersion::Custom(_)));
+        assert!(matches!(future.version, BashVersion::Other(_)));
         assert!(future.version > Bash::latest().version);
         assert_eq!(Bash::default().version("bash_20250124"), Bash::latest());
 
@@ -4559,7 +4596,7 @@ mod tests {
             WebSearch::latest()
         );
         let future = WebSearch::default().version("web_search_20990101");
-        assert!(matches!(future.version, WebSearchVersion::Custom(_)));
+        assert!(matches!(future.version, WebSearchVersion::Other(_)));
         assert!(future.version > WebSearch::latest().version);
         for version in WebSearchVersion::KNOWN {
             assert_eq!(serde_json::to_value(version).unwrap(), version.name());

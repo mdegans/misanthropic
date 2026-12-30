@@ -51,10 +51,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "client")]
 use crate::{
     Client,
-    client::{
-        Body, Repeat, Result, accepted, file_name, ok_body, parse_json, under,
-        unnamed,
-    },
+    client::{Body, Repeat, Result, accepted, file_name, parse_json, under},
     page,
 };
 use crate::{
@@ -760,13 +757,16 @@ impl Client {
         futures::StreamExt::boxed(async_stream::try_stream! {
             let first = Query::default().limit(LIMIT).source(source);
             let mut query = Some(first);
+            let mut walk = page::Walk::default();
             while let Some(asked) = query {
                 let page = self.skills_page(asked.clone()).await?;
-                let next = asked.next(&page);
+                let ids = page.iter().map(|skill| skill.id.as_str());
+                let step = walk.step(ids, page.next_page.as_deref());
+                query = asked.next(&page);
                 for skill in page {
                     yield skill;
                 }
-                query = page::advance(&asked, next)?;
+                step?;
             }
         })
     }
@@ -854,14 +854,17 @@ impl Client {
         let skill = skill.into();
         futures::StreamExt::boxed(async_stream::try_stream! {
             let mut query = Some(TokenQuery::default());
+            let mut walk = page::Walk::default();
             while let Some(asked) = query {
-                let limited = asked.clone().limit(LIMIT);
+                let limited = asked.limit(LIMIT);
                 let page = self.skill_versions_page(&skill, limited).await?;
-                let next = page.next();
+                let ids = page.iter().map(|version| version.id.as_str());
+                let step = walk.step(ids, page.next_page.as_deref());
+                query = page.next();
                 for version in page {
                     yield version;
                 }
-                query = page::advance(&asked, next)?;
+                step?;
             }
         })
     }
@@ -902,7 +905,9 @@ impl Client {
     }
 
     /// The files of one version of a skill you uploaded, as a zip archive.
-    /// The API answers a `403` for one of Anthropic's.
+    /// The API answers a `403` for one of Anthropic's. One larger than the
+    /// [`buffer_limit`](Self::buffer_limit) is an
+    /// [`Error::TooLong`](crate::client::Error::TooLong).
     pub async fn download_skill_version<S, V>(
         &self,
         skill: S,
@@ -918,7 +923,7 @@ impl Client {
             [skill.as_str(), "versions", version.as_str(), "content"],
         )?;
         let response = accepted(self.get_raw(url).await?).await?;
-        Ok(response.bytes().await.map_err(unnamed)?.into())
+        self.whole(response).await
     }
 
     /// [Delete] one version of a skill, for good, by its [`SkillVersionId`]:
@@ -950,13 +955,10 @@ impl Client {
         form: reqwest::multipart::Form,
     ) -> Result<Body> {
         let method = reqwest::Method::POST;
-        ok_body(
-            self.send(Repeat::Never, method, url, |request| {
-                request.multipart(form)
-            })
-            .await?,
-        )
-        .await
+        let send = self.send(Repeat::Never, method, url, |request| {
+            request.multipart(form)
+        });
+        self.ok_body(send.await?).await
     }
 }
 

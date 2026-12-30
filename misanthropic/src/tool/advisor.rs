@@ -20,7 +20,7 @@ pub enum AdvisorVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for the [advisor tool] ([`ServerMethodDef::Advisor`]): the
@@ -196,7 +196,7 @@ mod tests {
             assert_eq!(MethodDef::from(config).name(), "advisor");
         }
         let future = Advisor::new("x").version("advisor_20990101");
-        assert!(matches!(future.version, AdvisorVersion::Custom(_)));
+        assert!(matches!(future.version, AdvisorVersion::Other(_)));
         for version in AdvisorVersion::KNOWN {
             assert_eq!(serde_json::to_value(version).unwrap(), version.name());
         }

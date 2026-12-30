@@ -1016,7 +1016,7 @@ mod tests {
     #[cfg(feature = "batch")]
     #[test]
     fn batch_request_and_meta_match_schemas() {
-        use crate::batch::{Batches, Deleted, Meta, Prompts};
+        use crate::batch::{Batches, Deleted, Meta, Pending, Prompts};
 
         let prompts: Prompts<Prompt> =
             [Prompt::default().add_message((Role::User, "Hi.")).unwrap()]
@@ -1046,6 +1046,10 @@ mod tests {
             "results_url": "https://api.anthropic.com/v1/messages/batches/msgbatch_01/results",
         });
         assert_wire_valid::<Meta>(&meta, "batch meta");
+        let prompts = [(crate::batch::Id::default(), Prompt::default())];
+        let pending = Pending::new(prompts, Meta::new("msgbatch_01"));
+        let saved = serde_json::to_value(pending).unwrap();
+        assert_wire_valid::<Pending<Prompt>>(&saved, "pending batch");
 
         let mut future = meta;
         future["processing_status"] = "a_future_status".into();
@@ -1132,11 +1136,8 @@ mod tests {
         ] {
             assert_wire_valid::<AnthropicError>(&raw, "anthropic error");
         }
-        let error = AnthropicError::RateLimit {
-            message: "slow down".into(),
-            retry_after: Some(3),
-            info: Default::default(),
-        };
+        let mut error = AnthropicError::new("rate_limit_error", "slow down");
+        error.info_mut().retry_after = Some(3);
         assert_serialized_valid(&error, "rate limit with retry_after");
     }
 

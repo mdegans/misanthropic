@@ -94,8 +94,9 @@ pub struct Prompt {
     /// [`Model`](model::Model) to use for inference.
     pub model: model::Model,
     /// Input [`prompt::message`]s. If this ends with an [`Assistant`]
-    /// [`Message`], the completion will be constrained by that last message.
-    /// Otherwise a new [`Assistant`] [`Message`] will be generated.
+    /// [`Message`], the model continues that message (prefill), which newer
+    /// models refuse with a 400. Otherwise a new [`Assistant`] [`Message`]
+    /// will be generated.
     ///
     /// See [Anthropic docs] for more information.
     ///
@@ -104,7 +105,7 @@ pub struct Prompt {
     /// [Anthropic docs]: <https://docs.anthropic.com/en/api/messages>
     pub messages: Vec<Message>,
     /// Max tokens to generate. See Anthropic [docs] for the maximum number of
-    /// tokens for each model.
+    /// tokens for each model. 4096 in [`Prompt::default`].
     ///
     /// Zero is a cache pre-warm, not an error: the API answers with an empty
     /// message ([`is_prewarm`]) and bills the input. Get such a request from
@@ -195,15 +196,16 @@ pub struct Prompt {
     /// instructs the Assistant to use `<thinking>` tags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Thinking>,
-    /// Structured output configuration. When set, the response is
-    /// constrained by grammar-based decoding to a single [`Text`] [`Block`]
-    /// whose body matches the configured schema.
+    /// Structured output, [`Effort`] and [`TaskBudget`]. With an
+    /// [`OutputConfig::format`], the response is constrained by grammar-based
+    /// decoding to a single [`Text`] [`Block`] whose body matches the
+    /// configured schema.
     ///
-    /// Changing [`OutputConfig::format`] invalidates the [prompt cache] for
-    /// the conversation thread. Incompatible with message prefilling and
-    /// [`citations`]; combinable with [`strict`] [tool use], [streaming],
-    /// and [batching]. A [`Refusal`] [`StopReason`] can occur here when the
-    /// model declines to produce structured output.
+    /// Changing [`OutputConfig::format`] invalidates the [prompt cache] for the
+    /// conversation thread. A format is incompatible with message prefilling
+    /// and [`citations`], and combinable with [`strict`] [tool use],
+    /// [streaming], and [batching]. A [`Refusal`] [`StopReason`] can occur here
+    /// when the model declines to produce structured output.
     ///
     /// [`Text`]: crate::prompt::message::Block::Text
     /// [`Block`]: crate::prompt::message::Block
@@ -452,7 +454,7 @@ pub enum InferenceGeo {
     Us,
     /// Any other region, by its wire name.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Who [pays for a request](https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/link-and-bill-a-customer).
@@ -502,16 +504,17 @@ pub enum BillTo {
     UserProfile,
     /// Anyone else, by the wire name.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Message turn order is incorrect. A pure prompt-construction fault the caller
 /// can fix before any request is sent.
 ///
 /// [`User`] and [`Assistant`] turns must alternate. A [`System`] turn may not
-/// open the conversation; it must follow a user turn and either end the array
-/// or immediately precede an assistant turn. Several in a row are held to that
-/// as one (probed on `count_tokens`, 2026-12-23).
+/// open the conversation; it must follow a user turn, or an assistant turn
+/// [ending in a server-tool result](message::Message::ends_in_server_tool_result),
+/// and either end the array or immediately precede an assistant turn. Several
+/// in a row are held to that as one (probed on `count_tokens`, 2026-12-23).
 ///
 /// **Directives:** a system message with no content that only sets the effort
 /// ([`SystemMessage::effort`]) may stand anywhere, even first or between a
@@ -567,7 +570,8 @@ pub enum TurnOrderError {
     /// `second` is not a legal turn after `first`. Either two user or two
     /// assistant turns are adjacent, or a [`System`] turn is misplaced — it
     /// must follow a user turn or an assistant turn
-    /// [ending in a server-tool result](crate::prompt::message::Message::ends_in_server_tool_result),
+    /// [ending in a server-tool result](crate::prompt::message::Message::ends_in_server_tool_result)
+    /// (or that is only a [`Compaction`](message::Block::Compaction) block),
     /// and must precede an assistant turn or end the array.
     ///
     /// [`System`]: crate::prompt::message::Role::System
@@ -679,7 +683,7 @@ pub enum TurnOrderError {
     /// A [`System`] turn that [offers or withdraws a tool][change] follows an
     /// assistant turn ending in a server-tool result, which the API takes for
     /// a paused one, directly or after other [`System`] turns. Resume the
-    /// turn, then change the tools. [`Prompt::seat`] waits by itself.
+    /// turn, then change the tools. [`Prompt::seat_with`] waits by itself.
     ///
     /// [`System`]: crate::prompt::message::Role::System
     /// [change]: SystemMessage::add_tool
@@ -709,6 +713,22 @@ pub enum TurnOrderError {
         message: Message,
         /// The block's `type`.
         kind: String,
+    },
+    /// A turn holds JSON that is nested more than 100 deep, in the input of a
+    /// call or a tool's result, say. `serde_json` reads no deeper than 127, so
+    /// the prompt could be saved, but not loaded again. No tool needs it: a
+    /// model that writes it is broken, or was told to.
+    #[error(
+        "a {} turn holds JSON nested {depth} deep: with more than {} the \
+         prompt could be saved, but not loaded again",
+        .message.role,
+        crate::utils::MAX_DEPTH
+    )]
+    TooDeep {
+        /// The message with it.
+        message: Message,
+        /// How deep the message's own JSON is nested.
+        depth: usize,
     },
 }
 static_assertions::assert_impl_all!(TurnOrderError: Send, Sync);
@@ -758,6 +778,7 @@ fn check_waiting_calls(
         return Ok(());
     }
     Err(TurnOrderError::UnfinishedServerToolUse {
+        // In range: `waiting_calls` found `at` in this `history`.
         message: history[at].clone(),
         unfinished: waiting.into_iter().map(String::from).collect(),
     })
@@ -886,7 +907,7 @@ pub enum Seated {
     Merged,
     /// A [`System`](message::Role::System) note held in the caller's buffer
     /// because the tail forbids a system turn; it seats on the first later
-    /// [`seat`](Prompt::seat) that opens a legal slot.
+    /// [`seat_with`](Prompt::seat_with) that opens a legal slot.
     Buffered,
 }
 
@@ -1014,14 +1035,21 @@ impl Prompt {
     /// [async call]: crate::tool::Result#async-calls
     /// [`messages`]: Prompt::messages
     pub fn check_turn_order(&self) -> Result<(), TurnOrderError> {
+        self.check_turn_order_from(0)
+    }
+
+    /// [`Self::check_turn_order`], where the messages before the one `at` this
+    /// index were each checked, though not against those from there on.
+    fn check_turn_order_from(&self, at: usize) -> Result<(), TurnOrderError> {
         let turns = self.messages.iter().filter(|m| !m.is_directive());
         if let Some(first) = turns.clone().next().filter(|m| !m.may_open()) {
             return Err(TurnOrderError::BadFirst {
                 message: first.clone(),
             });
         }
-        for message in &self.messages {
+        for message in self.messages.iter().skip(at) {
             message.check_assembled()?;
+            message.check_depth()?;
             Self::check_results(message)?;
         }
         turns.clone().zip(turns.clone().skip(1)).try_for_each(
@@ -1031,6 +1059,7 @@ impl Prompt {
             .iter()
             .enumerate()
             .try_for_each(|(at, next)| {
+                // In range: `at` is the index of `next`.
                 check_waiting_calls(
                     &self.messages[..at],
                     next,
@@ -1102,15 +1131,15 @@ impl Prompt {
         }
     }
 
-    /// Add a [`Message`] to [`messages`]. When adding multiple messages, use
-    /// [`add_messages`] or [`push_messages`] for better performance.
+    /// Add a [`Message`] to [`messages`]. For several, use [`add_messages`].
     ///
     /// # Errors
-    /// - If the turn order is incorrect.
+    /// - If the turn order is incorrect. The prompt is gone then: to keep it,
+    ///   use [`push_message`].
     ///
     /// [`messages`]: Prompt::messages
     /// [`add_messages`]: Prompt::add_messages
-    /// [`push_messages`]: Prompt::push_messages
+    /// [`push_message`]: Prompt::push_message
     pub fn add_message<M>(mut self, message: M) -> Result<Self, TurnOrderError>
     where
         M: Into<Message>,
@@ -1121,16 +1150,14 @@ impl Prompt {
     }
 
     /// Push a [`Message`] to [`messages`]. Like [`add_message`] but in place.
-    /// When adding multiple messages, use [`push_messages`] or [`add_messages`]
-    /// for better performance.
+    /// To add several, all or none, use [`push_messages`].
     ///
     /// # Errors
-    /// - If the turn order is incorrect.
+    /// - If the turn order is incorrect (and leaves self unmodified).
     ///
     /// [`add_message`]: Prompt::add_message
     /// [`messages`]: Prompt::messages
     /// [`push_messages`]: Prompt::push_messages
-    /// [`add_messages`]: Prompt::add_messages
     pub fn push_message<M>(
         &mut self,
         message: M,
@@ -1140,6 +1167,7 @@ impl Prompt {
     {
         let message: Message = message.into();
         message.check_assembled()?;
+        message.check_depth()?;
         Self::check_results(&message)?;
         match self.last_turn() {
             Some(last) => {
@@ -1259,18 +1287,51 @@ impl Prompt {
         M: Into<Message>,
         Ms: IntoIterator<Item = M>,
     {
-        let mut count = 0;
-        self.messages.extend(messages.into_iter().map(|m| {
-            count += 1;
-            m.into()
-        }));
-        if let Err(e) = self.check_turn_order() {
+        let before = self.messages.len();
+        self.messages.extend(messages.into_iter().map(Into::into));
+        if let Err(e) = self.check_turn_order_from(before) {
             // Undo our changes.
-            self.messages.truncate(self.messages.len() - count);
+            self.messages.truncate(before);
 
             Err(e)
         } else {
             Ok(self)
+        }
+    }
+
+    /// Append `message`, keeping the conversation legal *and* portable, as
+    /// [`seat_with`](Self::seat_with) does, for a caller with no [`System`]
+    /// notes to hold back. One that can't go here is an error, and the caller
+    /// still has to place it.
+    ///
+    /// ```
+    /// # use misanthropic::{Prompt, prompt::{Seated, message::Role}};
+    /// # fn main() -> Result<(), misanthropic::prompt::TurnOrderError> {
+    /// let mut prompt = Prompt::user("Hi.");
+    /// assert_eq!(prompt.seat((Role::User, "Hello?"))?, Seated::Merged);
+    /// assert_eq!(prompt.seat((Role::Assistant, "Hi!"))?, Seated::Appended);
+    /// // It has to wait for the next user turn.
+    /// assert!(prompt.seat((Role::System, "Be terse.")).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// [`TurnOrderError`] if the append (or merge) would break turn order. The
+    /// prompt is then as it was.
+    ///
+    /// [`System`]: message::Role::System
+    pub fn seat<M>(&mut self, message: M) -> Result<Seated, TurnOrderError>
+    where
+        M: Into<Message>,
+    {
+        let mut waiting = vec![];
+        let seated = self.seat_with(message, &mut waiting)?;
+        // At most the one note. The gate says why it can't go here, or takes
+        // it: one that only sets the effort may go anywhere.
+        match waiting.pop() {
+            Some(note) => self.push_message(note).map(|_| Seated::Appended),
+            None => Ok(seated),
         }
     }
 
@@ -1290,8 +1351,8 @@ impl Prompt {
     ///   assistant turn [ending in a server-tool result][ends] (checked with
     ///   [`may_precede`], the wire rule, stricter than the docs) — concatenating
     ///   into the tail if that tail is *itself* a system turn. Otherwise it
-    ///   accumulates in `pending` to seat on the first later `seat` that opens
-    ///   a slot. Buffering never errors. Notes that last differently
+    ///   accumulates in `pending` to seat on the first later `seat_with` that
+    ///   opens a slot. Buffering never errors. Notes that last differently
     ///   ([`clear_at`]) or set the [`effort`] stay messages of their own, in
     ///   order. (An effort-only message may stand anywhere, but waits here
     ///   too: it applies from the next user turn either way.)
@@ -1302,7 +1363,7 @@ impl Prompt {
     /// must pass the turn to the assistant next; seating another user turn
     /// there is an illegal [`BadTransition`]. `pending` is caller-owned (a
     /// driver's per-session field) so casual code that never touches system
-    /// notes keeps [`add_message`]/[`push_message`] and passes `&mut vec![]`.
+    /// notes keeps [`add_message`]/[`push_message`], or [`seat`](Self::seat).
     ///
     /// A turn that fell back midway is seated without what the declining model
     /// left that the API won't take back (see
@@ -1315,7 +1376,8 @@ impl Prompt {
     /// # Errors
     /// [`TurnOrderError`] if the append (or merge) would break turn order.
     /// System content is buffered, not appended, so it never errors here (but
-    /// for an [`Unassembled`](TurnOrderError::Unassembled) block).
+    /// for an [`Unassembled`](TurnOrderError::Unassembled) block, or one that
+    /// is [`TooDeep`](TurnOrderError::TooDeep)).
     ///
     /// [`Chat`]: <https://docs.rs/misanthropic/latest/misanthropic/chat/struct.Chat.html>
     /// [`clear_at`]: SystemMessage::clear_at
@@ -1327,7 +1389,7 @@ impl Prompt {
     /// [`BadTransition`]: TurnOrderError::BadTransition
     /// [`push_message`]: Prompt::push_message
     /// [`add_message`]: Prompt::add_message
-    pub fn seat<M>(
+    pub fn seat_with<M>(
         &mut self,
         message: M,
         pending: &mut Vec<SystemMessage>,
@@ -1337,10 +1399,12 @@ impl Prompt {
     {
         let message: Message = message.into();
         message.check_assembled()?;
+        message.check_depth()?;
 
         // Operator content never seats onto the user channel: buffer it, and
         // seat it the instant the tail allows.
         if message.role.is_system() {
+            // Can't panic: that is only refused for another role.
             let note = message
                 .try_into()
                 .expect("a System message converts to SystemMessage");
@@ -1554,7 +1618,8 @@ impl Prompt {
     /// Clear it once the retry is answered. If server tools ran before the
     /// refusal, the retry has to [continue the refused response] instead.
     /// Not redeemed in a batch or by a request that continues a
-    /// [thread](Self::on_thread), and [`Client::count_tokens`] leaves it out.
+    /// [thread](Self::on_thread), refused on a [`resumable`](Self::resumable)
+    /// one, and left out by [`Client::count_tokens`].
     ///
     /// [`model`]: Self::model
     /// [`fallbacks`]: Self::fallbacks
@@ -1655,6 +1720,7 @@ impl Prompt {
 
         if !response.inner.content.is_empty() {
             let blocks: Message = response.inner.clone().into();
+            blocks.check_depth()?;
             match self.messages.last_mut() {
                 Some(last) if last.role.is_assistant() => {
                     Self::merge_into(last, blocks)?;
@@ -1690,6 +1756,19 @@ impl Prompt {
         if id.is_some() {
             self.container.get_or_insert_default().id = id;
         }
+    }
+
+    /// Run the next request in a new container, keeping the skills asked for.
+    #[cfg(feature = "chat")]
+    pub(crate) fn leave_container(&mut self) {
+        self.container = self
+            .container
+            .take()
+            .filter(|container| !container.skills.is_empty())
+            .map(|container| Container {
+                id: None,
+                ..container
+            });
     }
 
     /// Remove a spent [`ResumptionToken`], leaving the prompt
@@ -1836,22 +1915,11 @@ impl Prompt {
     /// Add a [`Block`] to the [`system`] prompt [`Content`]. If there is no
     /// [`system`] prompt, one will be created with the supplied `block`.
     ///
-    /// Among the types that can convert to a [`Block`] are:
-    /// * [`str`] slices
-    /// * [`String`]
-    /// * [`message::Image`] base64-encoded images
-    ///
-    /// With the `image` feature flag:
-    /// * [`image::RgbaImage`] images (they will be encoded as PNG)
-    /// * [`image::DynamicImage`] images (they will be converted to RGBA and
-    ///   encoded as PNG)
-    ///
-    /// For other image formats, see the [`message::Image::encode`] method,
-    /// the [`MediaType`] enum, and the image codec feature flags.
+    /// The API takes only text here, such as a [`str`] or a [`String`]: put
+    /// images and documents in a user message.
     ///
     /// [`system`]: Prompt::system
     /// [`Block`]: message::Block
-    /// [`MediaType`]: message::MediaType
     pub fn add_system<B>(mut self, block: B) -> Self
     where
         B: Into<message::Block>,
@@ -2121,8 +2189,10 @@ impl Prompt {
         self
     }
 
-    /// Drop the [`authorization_token`] of every MCP server, before a
-    /// [`Prompt`] is saved or shown: serialized, it holds them in the clear.
+    /// Drop the [`authorization_token`] of every MCP server, as if they had
+    /// none. To save a [`Prompt`] there is no need to: a token is [not
+    /// serialized](crate::key::Token), and what stands in for it says that
+    /// there was one, which this doesn't.
     ///
     /// ```
     /// # use misanthropic::{Prompt, tool::McpServer};
@@ -2131,9 +2201,9 @@ impl Prompt {
     /// #     McpServer::new("wiki", "https://mcp.example.com/mcp")
     /// #         .authorization_token(token),
     /// # );
-    /// let mut saved = prompt.clone();
-    /// saved.forget_mcp_tokens();
-    /// assert!(!serde_json::to_string(&saved)?.contains("not-a-token"));
+    /// let mut public = prompt.clone();
+    /// public.forget_mcp_tokens();
+    /// assert!(!serde_json::to_string(&public)?.contains("authorization_token"));
     /// # Ok::<(), serde_json::Error>(())
     /// ```
     ///
@@ -2370,8 +2440,11 @@ impl Prompt {
     /// # Errors
     /// - [`ExamplesError::Serialize`] if an exemplar will not serialize.
     /// - [`ExamplesError::TurnOrder`] if the first pair's user turn collides
-    ///   with a preceding user turn (the prompt is left unmodified).
+    ///   with a preceding user turn.
     ///
+    /// The prompt is gone then: to keep it, use [`push_examples`].
+    ///
+    /// [`push_examples`]: Prompt::push_examples
     /// [`output_config`]: Prompt::output_config
     /// [`json_schema`]: Prompt::json_schema
     pub fn add_examples<I, U, A>(
@@ -2487,7 +2560,8 @@ impl Prompt {
     /// block already marked.
     fn plan_end(&self, cache_control: CacheControl) -> Plan {
         let last = self.messages.len().checked_sub(1);
-        // `settled` gives back one that takes no marker if none does.
+        // `settled` gives back one that takes no marker if none does. Either
+        // way it is `last` or an index before it, so in range.
         let last = last.map(|last| self.settled(last)).filter(|&last| {
             let last = &self.messages[last];
             !last.is_directive() && !last.is_turn_scoped()
@@ -2497,6 +2571,7 @@ impl Prompt {
             return self.plan(end, cache_control, &[last]);
         }
 
+        // In range, both: `i` is found in what it indexes.
         let end = match &self.system {
             Some(system) => {
                 let i = system.auto_cache_index();
@@ -2736,12 +2811,14 @@ impl Prompt {
     /// 4-marker budget by evicting older message-level breakpoints.
     ///
     /// The window lands on indices `[len-1, len-3, …, len-1 - 2(n-1)]`,
-    /// skipping any position that would fall before message 0. The 2-step
-    /// spacing matches the typical "push assistant + push user_results
-    /// per round" cadence: when this method is called again after another
-    /// such pair is pushed, the new `len-1 - 2k` aligns with the previous
-    /// call's `len-1 - 2(k-1)`, so an already-marked message gets re-marked
-    /// (a no-op when present) rather than the marker jumping role.
+    /// skipping any position that would fall before message 0. A message that
+    /// takes no marker ([turn-scoped], or only setting the effort) passes its
+    /// place to the one before it. The 2-step spacing matches the typical "push
+    /// assistant + push user_results per round" cadence: when this method is
+    /// called again after another such pair is pushed, the new `len-1 - 2k`
+    /// aligns with the previous call's `len-1 - 2(k-1)`, so an already-marked
+    /// message gets re-marked (a no-op when present) rather than the marker
+    /// jumping role.
     ///
     /// This pins the rolling window to the role of the trailing message at
     /// the *first* call's marker site. Subsequent calls in the same cadence
@@ -2770,10 +2847,10 @@ impl Prompt {
     ///
     /// # Typical usage
     ///
-    /// Call [`cache`] once after building the initial prompt to mark the
-    /// `tools` / `system` prefix, then `cache_windowed(2)` after each
-    /// tool-use round. With 1 prefix marker + 2 message markers this fits
-    /// inside the 4-budget with one slot left over.
+    /// Call [`cache`] once, before adding messages, to mark the `tools` /
+    /// `system` prefix, then `cache_windowed(2)` after each tool-use round.
+    /// With 1 prefix marker + 2 message markers this fits inside the 4-budget
+    /// with one slot left over.
     ///
     /// Uses the default 5-minute ephemeral TTL. For 1-hour TTL use
     /// [`cache_windowed_1h`](Prompt::cache_windowed_1h), or pass
@@ -2781,6 +2858,7 @@ impl Prompt {
     /// [`cache_windowed_with`](Prompt::cache_windowed_with).
     ///
     /// [`cache`]: Prompt::cache
+    /// [turn-scoped]: message::RoleMessage::is_turn_scoped
     pub fn cache_windowed(&mut self, n: usize) {
         let plan = self.plan_window(n, CacheControl::ephemeral());
         self.apply(plan);
@@ -2905,6 +2983,8 @@ impl Prompt {
     ///   response when the last message isn't the assistant turn
     ///   `message_start` opened (e.g. an event before `message_start`).
     /// - [`NoBlock`] for a delta or block stop when that turn has no blocks.
+    /// - [`TooDeep`](ApplyEventError::TooDeep) for JSON nested too deep to be
+    ///   loaded again.
     /// - [`UnexpectedIndex`] for a block event whose index isn't the next
     ///   block (a start) or the last one (a delta or a stop).
     /// - [`ResumedTurn`] for the `message_start` of a [resumed] turn whose
@@ -3010,6 +3090,19 @@ impl Prompt {
             event => event,
         };
 
+        // Before it is in the prompt. The turn has one level more around a
+        // block than the event has.
+        let depth = match &event {
+            Event::Message { message } => {
+                crate::utils::json_depth(&message.inner)
+            }
+            event => crate::utils::json_depth(event).saturating_add(1),
+        };
+        if depth > crate::utils::MAX_DEPTH {
+            cold_path();
+            return Err(ApplyEventError::TooDeep { event, depth });
+        }
+
         // Every other event applies to the turn `message_start` pushed.
         let last = match self.messages.last_mut() {
             Some(last) if last.role.is_assistant() => last,
@@ -3040,7 +3133,10 @@ impl Prompt {
                 Some(open)
                     if index == open
                         && matches!(delta, stream::Delta::Other(_))
-                        && last.content[open].is_only_shown() =>
+                        && last
+                            .content
+                            .last()
+                            .is_some_and(message::Block::is_only_shown) =>
                 {
                     #[cfg(feature = "log")]
                     log::warn!(
@@ -3148,13 +3244,14 @@ impl Prompt {
         Ok(())
     }
 
-    /// Extend a prompt with an [`Extendable`](ExtendOntoPrompt) object. This also functions as a
-    /// append. This is useful for streaming prompts. This is async because some
-    /// of the extendables, like [`stream::FilterExt`], are async.
+    /// Extend a prompt with an [`ExtendOntoPrompt`]: a [`Message`], a
+    /// [`stream::Event`], or a whole stream of them, applied as
+    /// [`handle_stream_event`](Self::handle_stream_event) does.
     ///
     /// # Errors
     /// - If the turn order is incorrect.
-    /// - If the stream of events cannot be applied to the prompt.
+    /// - If the stream fails, or an event cannot be applied to the prompt.
+    ///   What came before stays, so the prompt can end in part of a turn.
     // Pre-existing, surfaced by clippy 1.98's `result_large_err`: the 136-byte
     // `ExtendError::Stream(stream::Error)` dwarfs the 8-byte `Ok`. The real fix
     // is to box that variant, which is what the sibling `ApplyEvent` variant
@@ -3172,7 +3269,10 @@ impl Prompt {
         extendable.extend_onto(self).await
     }
 
-    /// Helper for the above.
+    /// [`extend`](Self::extend) with a pinned stream.
+    ///
+    /// # Errors
+    /// As for [`extend`](Self::extend).
     // Pre-existing, surfaced by clippy 1.98's `result_large_err`: the 136-byte
     // `ExtendError::Stream(stream::Error)` dwarfs the 8-byte `Ok`. The real fix
     // is to box that variant, which is what the sibling `ApplyEvent` variant
@@ -3326,16 +3426,6 @@ where
 #[derive(Debug, thiserror::Error, derive_more::IsVariant)]
 #[non_exhaustive]
 pub enum ApplyEventError {
-    /// The [`Event`] is not supported by the [`Prompt`]. It cannot logically be
-    /// applied to a [`Prompt`] at all (e.g. a [`Ping`] event).
-    ///
-    /// [`Event`]: stream::Event
-    /// [`Ping`]: stream::Event::Ping
-    #[error("This `Event` cannot be appended to a `Prompt`.")]
-    Unsupported {
-        /// The unsupported [`Event`](stream::Event).
-        event: stream::Event,
-    },
     /// Turn Order is incorrect.
     #[error(transparent)]
     TurnOrderError {
@@ -3364,9 +3454,10 @@ pub enum ApplyEventError {
     UnexpectedIndex {
         /// The [`Event`](stream::Event) that caused the error.
         event: stream::Event,
-        /// The actual index.
+        /// The index the event has.
         actual: usize,
-        /// The maximum index.
+        /// The one index it could have: the next block's for a start, the last
+        /// block's for a delta or a stop.
         max: usize,
     },
     /// Event cannot be applied to an empty prompt.
@@ -3386,6 +3477,19 @@ pub enum ApplyEventError {
         /// The [`MessageStart`](stream::Event::MessageStart).
         event: stream::Event,
     },
+    /// JSON in the event is nested so deep that the prompt could be saved, but
+    /// not loaded again: see [`TurnOrderError::TooDeep`].
+    #[error(
+        "The `Event` holds JSON nested {depth} deep: with more than {} the \
+         prompt could be saved, but not loaded again.",
+        crate::utils::MAX_DEPTH
+    )]
+    TooDeep {
+        /// The [`Event`](stream::Event) that caused the error.
+        event: stream::Event,
+        /// How deep the turn's JSON would be nested with it.
+        depth: usize,
+    },
     /// The turn has no content block for this delta or block stop to apply
     /// to (it came before any `content_block_start`).
     #[error("The last message has no content block for this `Event`.")]
@@ -3397,13 +3501,10 @@ pub enum ApplyEventError {
 
 #[cfg(feature = "markdown")]
 impl crate::markdown::ToMarkdown for Prompt {
-    /// Format the [`Prompt`] as markdown in OpenAI style. H3 headings are used
-    /// for "System", "Tool", "User", and "Assistant" messages even though
-    /// technically there are only [`User`] and [`Assistant`] [`Role`]s.
-    ///
-    /// [`User`]: message::Role::User
-    /// [`Assistant`]: message::Role::Assistant
-    /// [`Role`]: message::Role
+    /// Format the [`Prompt`] as markdown in OpenAI style: "System", "User" and
+    /// "Assistant" headings, and "Tool" for a user message of tool results.
+    /// They are H3 unless
+    /// [`heading_level`](crate::markdown::Options::heading_level) is set.
     fn markdown_events_custom(
         &self,
         options: crate::markdown::Options,
@@ -3479,9 +3580,7 @@ impl crate::markdown::ToMarkdown for Prompt {
                                     ),
                                 )),
                                 Event::Text(
-                                    serde_json::to_string_pretty(custom)
-                                        .unwrap()
-                                        .into(),
+                                    crate::markdown::json(custom, true).into(),
                                 ),
                                 Event::End(TagEnd::CodeBlock),
                             ]
@@ -3495,9 +3594,7 @@ impl crate::markdown::ToMarkdown for Prompt {
                                     ),
                                 )),
                                 Event::Text(
-                                    serde_json::to_string_pretty(server)
-                                        .unwrap()
-                                        .into(),
+                                    crate::markdown::json(server, true).into(),
                                 ),
                                 Event::End(TagEnd::CodeBlock),
                             ]
@@ -3520,7 +3617,9 @@ impl crate::markdown::ToMarkdown for Prompt {
         // tokens somebody could spend
         let settings: Box<dyn Iterator<Item = Event<'_>>> = if options.settings
         {
-            let mut rest = serde_json::to_value(self).unwrap();
+            let mut rest = serde_json::to_value(self).unwrap_or_else(|error| {
+                format!("(can't be shown as JSON: {error})").into()
+            });
             if let Some(map) = rest.as_object_mut() {
                 map.retain(|key, _| {
                     !matches!(
@@ -3552,9 +3651,9 @@ impl crate::markdown::ToMarkdown for Prompt {
                         pulldown_cmark::CodeBlockKind::Fenced("json".into()),
                     )),
                     Event::Text(
-                        crate::utils::redact(
-                            &serde_json::to_string_pretty(&rest).unwrap(),
-                        )
+                        crate::utils::redact(&crate::markdown::json(
+                            &rest, true,
+                        ))
                         .into(),
                     ),
                     Event::End(TagEnd::CodeBlock),
@@ -4006,7 +4105,7 @@ mod tests {
             let mut seated = base();
             let outcome = turns
                 .into_iter()
-                .try_for_each(|turn| seated.seat(turn, &mut vec![]).map(drop));
+                .try_for_each(|turn| seated.seat(turn).map(drop));
             assert_eq!(outcome.is_ok(), legal, "seat: {case}");
         }
 
@@ -4018,16 +4117,16 @@ mod tests {
             .unwrap();
         assert_eq!(prompt.unfinished_server_tool_uses(), [search]);
         let before = prompt.clone();
-        let error = prompt.seat(user(vec![text()]), &mut vec![]).unwrap_err();
+        let error = prompt.seat(user(vec![text()])).unwrap_err();
         assert!(matches!(
             error,
             TurnOrderError::UnfinishedServerToolUse { unfinished, .. }
                 if unfinished == [search]
         ));
         assert_eq!(prompt, before);
-        prompt.seat(answered, &mut vec![]).unwrap();
+        prompt.seat(answered).unwrap();
         assert!(prompt.unfinished_server_tool_uses().is_empty());
-        prompt.seat(user(vec![text()]), &mut vec![]).unwrap();
+        prompt.seat(user(vec![text()])).unwrap();
     }
 
     /// Offline mirror of the live "abandoning a paused server tool" probe
@@ -4215,16 +4314,18 @@ mod tests {
         let mut pending = vec![];
         let reminder = SystemMessage::from("Work it out step by step.")
             .clear_at(ClearAt::NextUserMessage);
-        prompt.seat(reminder, &mut pending).unwrap();
+        prompt.seat_with(reminder, &mut pending).unwrap();
         let response = client.message(&prompt).await.unwrap();
         assert_eq!(response.input_transformations.as_deref(), Some(&[][..]));
 
         let thoughts = response.inner.content.thoughts().count();
-        prompt.seat(response, &mut pending).unwrap();
+        prompt.seat_with(response, &mut pending).unwrap();
         prompt
-            .seat(SystemMessage::effort(Effort::Low), &mut pending)
+            .seat_with(SystemMessage::effort(Effort::Low), &mut pending)
             .unwrap();
-        prompt.seat((Role::User, "Say OK."), &mut pending).unwrap();
+        prompt
+            .seat_with((Role::User, "Say OK."), &mut pending)
+            .unwrap();
         // The edit that breaks the thinking's prefix.
         let prompt = prompt.system("Be brief.");
         let response = client.message(&prompt).await.unwrap();
@@ -4319,7 +4420,7 @@ mod tests {
         // After a user turn they seat at once.
         let mut pending = vec![];
         let mut now = Prompt::user("hi");
-        let seated = notes().map(|n| now.seat(n, &mut pending).unwrap());
+        let seated = notes().map(|n| now.seat_with(n, &mut pending).unwrap());
         use Seated::*;
         assert_eq!(
             seated,
@@ -4332,13 +4433,17 @@ mod tests {
             .add_message((Role::Assistant, "hello"))
             .unwrap();
         for note in notes() {
-            assert_eq!(later.seat(note, &mut pending).unwrap(), Buffered);
+            assert_eq!(later.seat_with(note, &mut pending).unwrap(), Buffered);
         }
         assert_eq!(pending.len(), 4);
-        later.seat((Role::User, "go on"), &mut pending).unwrap();
+        later
+            .seat_with((Role::User, "go on"), &mut pending)
+            .unwrap();
         assert!(pending.is_empty());
         assert_eq!(later.messages[3..], expected);
-        later.seat((Role::Assistant, "ok"), &mut pending).unwrap();
+        later
+            .seat_with((Role::Assistant, "ok"), &mut pending)
+            .unwrap();
         later.check_turn_order().unwrap();
     }
 
@@ -4369,19 +4474,19 @@ mod tests {
         let mut pending = vec![];
 
         assert_eq!(
-            prompt.seat((Role::User, "hi"), &mut pending).unwrap(),
+            prompt.seat_with((Role::User, "hi"), &mut pending).unwrap(),
             Seated::Appended
         );
         assert_eq!(
             prompt
-                .seat((Role::Assistant, "one."), &mut pending)
+                .seat_with((Role::Assistant, "one."), &mut pending)
                 .unwrap(),
             Seated::Appended
         );
         // A second assistant turn concatenates onto the tail.
         assert_eq!(
             prompt
-                .seat((Role::Assistant, "two."), &mut pending)
+                .seat_with((Role::Assistant, "two."), &mut pending)
                 .unwrap(),
             Seated::Merged
         );
@@ -4396,14 +4501,14 @@ mod tests {
         // buffers instead of erroring.
         let mut prompt = Prompt::default();
         let mut pending = vec![];
-        prompt.seat((Role::User, "hi"), &mut pending).unwrap();
+        prompt.seat_with((Role::User, "hi"), &mut pending).unwrap();
         prompt
-            .seat((Role::Assistant, "hello"), &mut pending)
+            .seat_with((Role::Assistant, "hello"), &mut pending)
             .unwrap();
 
         assert_eq!(
             prompt
-                .seat((Role::System, "be terse"), &mut pending)
+                .seat_with((Role::System, "be terse"), &mut pending)
                 .unwrap(),
             Seated::Buffered
         );
@@ -4416,11 +4521,11 @@ mod tests {
         // Tail is a user turn → the note seats immediately, ending the array.
         let mut prompt = Prompt::default();
         let mut pending = vec![];
-        prompt.seat((Role::User, "hi"), &mut pending).unwrap();
+        prompt.seat_with((Role::User, "hi"), &mut pending).unwrap();
 
         assert_eq!(
             prompt
-                .seat((Role::System, "be terse"), &mut pending)
+                .seat_with((Role::System, "be terse"), &mut pending)
                 .unwrap(),
             Seated::Appended
         );
@@ -4436,22 +4541,45 @@ mod tests {
         // first later seat that produces a legal (user) tail.
         let mut prompt = Prompt::default();
         let mut pending = vec![];
-        prompt.seat((Role::User, "hi"), &mut pending).unwrap();
+        prompt.seat_with((Role::User, "hi"), &mut pending).unwrap();
         prompt
-            .seat((Role::Assistant, "hello"), &mut pending)
+            .seat_with((Role::Assistant, "hello"), &mut pending)
             .unwrap();
         prompt
-            .seat((Role::System, "be terse"), &mut pending)
+            .seat_with((Role::System, "be terse"), &mut pending)
             .unwrap();
         assert!(!pending.is_empty());
 
         // A new user turn opens the slot; the note follows it.
         prompt
-            .seat((Role::User, "still there?"), &mut pending)
+            .seat_with((Role::User, "still there?"), &mut pending)
             .unwrap();
         assert!(pending.is_empty());
         assert_eq!(prompt.messages.len(), 4);
         assert_eq!(prompt.messages[3].role, Role::System);
+        prompt.check_turn_order().unwrap();
+    }
+
+    /// With nowhere to keep a note, one that has to wait is an error and not
+    /// lost.
+    #[test]
+    fn seat_without_a_buffer_loses_no_note() {
+        let mut prompt = Prompt::user("hi");
+        let seated = prompt.seat((Role::System, "be terse")).unwrap();
+        assert_eq!(seated, Seated::Appended);
+        prompt.seat((Role::Assistant, "hello")).unwrap();
+
+        let before = prompt.clone();
+        let error = prompt.seat((Role::System, "be polite")).unwrap_err();
+        let TurnOrderError::BadTransition { second, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(second.content.to_string(), "be polite");
+        assert_eq!(prompt, before);
+
+        // This one may go anywhere.
+        let effort = SystemMessage::effort(Effort::Low);
+        assert_eq!(prompt.seat(effort).unwrap(), Seated::Appended);
         prompt.check_turn_order().unwrap();
     }
 
@@ -4461,18 +4589,20 @@ mod tests {
         // travel merged into a single system turn.
         let mut prompt = Prompt::default();
         let mut pending = vec![];
-        prompt.seat((Role::User, "hi"), &mut pending).unwrap();
+        prompt.seat_with((Role::User, "hi"), &mut pending).unwrap();
         prompt
-            .seat((Role::Assistant, "hello"), &mut pending)
+            .seat_with((Role::Assistant, "hello"), &mut pending)
             .unwrap();
         prompt
-            .seat((Role::System, "be terse"), &mut pending)
+            .seat_with((Role::System, "be terse"), &mut pending)
             .unwrap();
         prompt
-            .seat((Role::System, "and polite"), &mut pending)
+            .seat_with((Role::System, "and polite"), &mut pending)
             .unwrap();
 
-        prompt.seat((Role::User, "go on"), &mut pending).unwrap();
+        prompt
+            .seat_with((Role::User, "go on"), &mut pending)
+            .unwrap();
         let system = prompt.messages.last().unwrap();
         assert_eq!(system.role, Role::System);
         assert_eq!(system.content.len(), 2);
@@ -4486,18 +4616,18 @@ mod tests {
         // consecutive system turns merge into one.
         let mut prompt = Prompt::default();
         let mut pending = vec![];
-        prompt.seat((Role::User, "hi"), &mut pending).unwrap();
+        prompt.seat_with((Role::User, "hi"), &mut pending).unwrap();
         // First note seats as a fresh system turn after the user tail.
         assert_eq!(
             prompt
-                .seat((Role::System, "be terse"), &mut pending)
+                .seat_with((Role::System, "be terse"), &mut pending)
                 .unwrap(),
             Seated::Appended
         );
         // Second note lands on the system tail → concatenated in place.
         assert_eq!(
             prompt
-                .seat((Role::System, "and polite"), &mut pending)
+                .seat_with((Role::System, "and polite"), &mut pending)
                 .unwrap(),
             Seated::Merged
         );
@@ -4516,7 +4646,7 @@ mod tests {
         let mut pending = vec![];
         assert_eq!(
             prompt
-                .seat((Role::System, "be terse"), &mut pending)
+                .seat_with((Role::System, "be terse"), &mut pending)
                 .unwrap(),
             Seated::Buffered
         );
@@ -4538,11 +4668,11 @@ mod tests {
         let mut prompt = Prompt::default();
         let mut pending = vec![];
         prompt
-            .seat((Role::User, "what time is it?"), &mut pending)
+            .seat_with((Role::User, "what time is it?"), &mut pending)
             .unwrap();
 
         let err = prompt
-            .seat((Role::User, Content(vec![result])), &mut pending)
+            .seat_with((Role::User, Content(vec![result])), &mut pending)
             .unwrap_err();
         assert!(matches!(err, TurnOrderError::ToolResultNotLeading { .. }));
         // The failed merge left the tail as it was.
@@ -4566,16 +4696,20 @@ mod tests {
 
         let mut prompt = Prompt::default();
         let mut pending = vec![];
-        prompt.seat((Role::User, "fetch it"), &mut pending).unwrap();
         prompt
-            .seat(
+            .seat_with((Role::User, "fetch it"), &mut pending)
+            .unwrap();
+        prompt
+            .seat_with(
                 (Role::Assistant, Content(vec![search_use, search_result])),
                 &mut pending,
             )
             .unwrap();
 
         assert_eq!(
-            prompt.seat((Role::System, "note"), &mut pending).unwrap(),
+            prompt
+                .seat_with((Role::System, "note"), &mut pending)
+                .unwrap(),
             Seated::Appended
         );
         assert_eq!(prompt.messages.last().unwrap().role, Role::System);
@@ -4596,17 +4730,24 @@ mod tests {
         let mut prompt = Prompt::user("search it");
         let mut pending = vec![];
         prompt
-            .seat((Role::Assistant, Content(vec![search_use])), &mut pending)
+            .seat_with(
+                (Role::Assistant, Content(vec![search_use])),
+                &mut pending,
+            )
             .unwrap();
 
-        let err = prompt.seat((Role::User, "nvm"), &mut pending).unwrap_err();
+        let err = prompt
+            .seat_with((Role::User, "nvm"), &mut pending)
+            .unwrap_err();
         assert!(matches!(
             err,
             TurnOrderError::UnfinishedServerToolUse { .. }
         ));
         assert_eq!(prompt.messages.len(), 2);
         assert_eq!(
-            prompt.seat((Role::System, "note"), &mut pending).unwrap(),
+            prompt
+                .seat_with((Role::System, "note"), &mut pending)
+                .unwrap(),
             Seated::Buffered
         );
     }
@@ -4839,7 +4980,7 @@ mod tests {
         for (geo, wire) in [
             (InferenceGeo::Global, "global"),
             (InferenceGeo::Us, "us"),
-            (InferenceGeo::Custom("mars".into()), "mars"),
+            (InferenceGeo::Other("mars".into()), "mars"),
         ] {
             assert_eq!(serde_json::to_value(&geo).unwrap(), wire);
             let back: InferenceGeo =
@@ -4849,7 +4990,7 @@ mod tests {
         for (bill_to, wire) in [
             (BillTo::Organization, "self"),
             (BillTo::UserProfile, "user_profile"),
-            (BillTo::Custom("mars".into()), "mars"),
+            (BillTo::Other("mars".into()), "mars"),
         ] {
             assert_eq!(serde_json::to_value(&bill_to).unwrap(), wire);
             let back: BillTo = serde_json::from_value(wire.into()).unwrap();
@@ -5990,7 +6131,7 @@ mod tests {
         assert!(!prompt.resume(&done).unwrap());
         assert_eq!(prompt.messages, before);
         assert_eq!(prompt.resumption, Some(Resumption::enabled()));
-        assert_eq!(prompt.seat(done, &mut vec![]).unwrap(), Seated::Merged);
+        assert_eq!(prompt.seat(done).unwrap(), Seated::Merged);
 
         // No complete block: only the token is new.
         let mut empty = paused;
@@ -6087,8 +6228,8 @@ mod tests {
         );
 
         let mut prompt = Prompt::user("q");
-        prompt.seat(paused.clone(), &mut vec![]).unwrap();
-        let merged = prompt.seat(fell_back.clone(), &mut vec![]).unwrap();
+        prompt.seat(paused.clone()).unwrap();
+        let merged = prompt.seat(fell_back.clone()).unwrap();
         assert_eq!(merged, Seated::Merged);
         let blocks = &prompt.messages[1].content;
         assert_eq!(
@@ -6188,7 +6329,7 @@ mod tests {
         let turn: Message = (message::Role::Assistant, turn).into();
 
         let mut prompt = Prompt::user("Go.");
-        prompt.seat(turn.clone(), &mut vec![]).unwrap();
+        prompt.seat(turn.clone()).unwrap();
         assert_eq!(
             prompt.messages[1].content.0,
             [
@@ -6200,12 +6341,12 @@ mod tests {
                 call("live").into()
             ]
         );
-        prompt.seat(answer(), &mut vec![]).unwrap();
+        prompt.seat(answer()).unwrap();
 
         let mut prompt = Prompt::user("Go.").resumable();
-        prompt.seat(turn.clone(), &mut vec![]).unwrap();
+        prompt.seat(turn.clone()).unwrap();
         assert_eq!(prompt.messages[1], turn);
-        prompt.seat(answer(), &mut vec![]).unwrap();
+        prompt.seat(answer()).unwrap();
     }
 
     /// The reply to a turn whose server tool waits has its results in the

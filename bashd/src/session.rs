@@ -1,4 +1,4 @@
-//! Executing one bash command: spawn `bash -lc <cmd>` in its own process group,
+//! Executing one bash command: spawn `bash -lc <cmd>` in a session of its own,
 //! stream tagged output, and reap it OS-authoritatively.
 //!
 //! [`run_command`] is the shared runner the HTTP [`server`](crate::server)
@@ -6,17 +6,18 @@
 //! the exit code come from OS process-wait — never an in-band sentinel — so
 //! nothing the command prints can fake "I'm done."
 
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::collections::HashSet;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use misanthropic::tool::bash::{
     Chunk, ErrorKind, ProtocolError, Reply, Stream,
 };
-use nix::sys::signal::{Signal, killpg};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc::UnboundedSender;
@@ -41,6 +42,126 @@ pub(crate) struct RunParams<'a> {
     pub cwd_capture: Option<&'a Path>,
     /// What ends the run: the shell, or everything that holds its output.
     pub until: Until,
+    /// Where the command's session is noted, for a restart to stop.
+    pub sessions: &'a Sessions,
+}
+
+/// The sessions of the commands run so far, as far as something still runs in
+/// them: a command over since long may have left a server behind.
+///
+/// A session and not a process group, as `timeout` and `set -m` put what they
+/// run in groups of its own. Only another session (`setsid`) is out of reach.
+/// Off Linux, where nothing says which session a process is in, it is the
+/// command's own group alone.
+pub(crate) struct Sessions {
+    /// The `setsid` program. Starting a session here would take `unsafe`.
+    #[cfg(target_os = "linux")]
+    setsid: PathBuf,
+    /// Each by the pid of the shell that leads it.
+    running: Mutex<HashSet<Pid>>,
+}
+
+impl Sessions {
+    /// None so far. An error if there is no `setsid` to start one with.
+    pub(crate) fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            setsid: std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            )
+            .map(|dir| dir.join("setsid"))
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no `setsid` in the PATH, to run commands with",
+                )
+            })?,
+            running: Mutex::default(),
+        })
+    }
+
+    /// A command that runs `shell` in a new session, which has its pid.
+    fn command(&self, shell: &Path) -> std::process::Command {
+        // Not a group leader, or `setsid` would fork, and have another pid.
+        #[cfg(target_os = "linux")]
+        {
+            let mut command = std::process::Command::new(&self.setsid);
+            command.arg(shell);
+            command
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut command = std::process::Command::new(shell);
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            command
+        }
+    }
+
+    /// Note a new command's session, and forget those that are gone: once
+    /// nothing is left in one, its number may be used again.
+    fn add(&self, session: Pid) {
+        let mut running = crate::server::lock(&self.running);
+        running.retain(|session| !groups_of(*session).is_empty());
+        running.insert(session);
+    }
+
+    /// Stop every session, as a timeout does: SIGTERM, `grace`, SIGKILL.
+    /// Returns once what was in them is gone or killed.
+    pub(crate) async fn stop_all(&self, grace: Duration) {
+        let sessions = std::mem::take(&mut *crate::server::lock(&self.running));
+        let mut stops: tokio::task::JoinSet<()> = sessions
+            .into_iter()
+            .map(|session| stop_session(session, grace))
+            .collect();
+        while stops.join_next().await.is_some() {}
+    }
+}
+
+/// The process groups in `session` that something still runs in.
+#[cfg(target_os = "linux")]
+fn groups_of(session: Pid) -> HashSet<Pid> {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        // The one group that is known without looking.
+        return HashSet::from_iter(is_alive(session).then_some(session));
+    };
+    processes
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
+        })
+        // One that is gone by now is no longer of interest.
+        .filter_map(|entry| std::fs::read(entry.path().join("stat")).ok())
+        .filter_map(|stat| group_and_session(&String::from_utf8_lossy(&stat)))
+        .filter(|(_, of)| *of == session)
+        .map(|(group, _)| group)
+        .collect()
+}
+
+/// The process groups in `session` that something still runs in.
+#[cfg(not(target_os = "linux"))]
+fn groups_of(session: Pid) -> HashSet<Pid> {
+    HashSet::from_iter(is_alive(session).then_some(session))
+}
+
+/// The process group and the session in a `/proc/<pid>/stat`, unless the
+/// process is dead and only waits to be reaped.
+#[cfg(target_os = "linux")]
+fn group_and_session(stat: &str) -> Option<(Pid, Pid)> {
+    // `pid (name) state ppid pgrp session …`, where the name is whatever the
+    // process chose, parentheses and spaces included.
+    let (_, fields) = stat.rsplit_once(')')?;
+    let mut fields = fields.split_ascii_whitespace();
+    let state = fields.next()?;
+    let mut ids = fields.skip(1).map(|id| id.parse().ok().map(Pid::from_raw));
+    let ids = (ids.next()??, ids.next()??);
+    (!matches!(state, "Z" | "X")).then_some(ids)
+}
+
+/// Whether a process is left in the group.
+fn is_alive(pgid: Pid) -> bool {
+    killpg(pgid, None).is_ok()
 }
 
 /// When a command that leaves processes behind (`server &`) is over.
@@ -81,7 +202,7 @@ const DRAIN: Duration = Duration::from_millis(500);
 
 /// Run one command to completion, streaming tagged [`Chunk`]s on `tx`. Returns
 /// the terminal facts. If `cancel` fires (the consumer dropped — e.g. an SSE
-/// client disconnected, or a background `kill`), the process group is signalled
+/// client disconnected, or a background `kill`), its session is signalled
 /// and reaped early.
 ///
 /// With [`RunDone::left_behind`], chunks may still be sent after this returns:
@@ -110,9 +231,7 @@ pub(crate) async fn run_command(
         None => params.command.to_string(),
     };
 
-    // Build via std so we can set the process group with the *safe*
-    // `process_group(0)` (no `pre_exec`/unsafe), then adopt into tokio.
-    let mut std_cmd = std::process::Command::new(params.shell);
+    let mut std_cmd = params.sessions.command(params.shell);
     std_cmd
         .arg("-lc")
         .arg(&script)
@@ -120,7 +239,6 @@ pub(crate) async fn run_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    std_cmd.process_group(0);
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
 
@@ -133,21 +251,26 @@ pub(crate) async fn run_command(
                 truncated: false,
                 left_behind: false,
                 new_cwd: None,
-                spawn_error: Some(ProtocolError {
-                    kind: ErrorKind::Spawn,
-                    message: format!(
+                spawn_error: Some(ProtocolError::new(
+                    ErrorKind::Spawn,
+                    format!(
                         "failed to spawn {:?} in {:?}: {e}",
                         params.shell, params.cwd
                     ),
-                }),
+                )),
             };
         }
     };
-    // The child leads its own group (pgid == pid), so signalling the pgid
-    // reaches the whole tree it spawns.
-    let pgid = child.id().map(|p| Pid::from_raw(p as i32));
+    // The child leads its own session (sid == pid), which has the whole tree
+    // it spawns.
+    let session = child.id().map(|p| Pid::from_raw(p as i32));
+    if let Some(session) = session {
+        params.sessions.add(session);
+    }
 
     let budget = Arc::new(Budget::new(params.max_output_bytes));
+    // Neither can panic, because both were set to `Stdio::piped()` above and
+    // nothing has taken them since.
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
     let out_task = tokio::spawn(read_stream(
@@ -200,12 +323,12 @@ pub(crate) async fn run_command(
         };
     }
     if matches!(end, End::TimedOut | End::Cancelled) {
-        stop(&mut child, pgid, params.grace).await;
+        stop(&mut child, session, params.grace).await;
     }
     let left_behind = match end {
         End::Output => false,
         End::Shell => true,
-        // Only what left the group (`setsid`) can have outlived it.
+        // Only what left the session (`setsid`) can have outlived it.
         End::TimedOut | End::Cancelled => {
             tokio::time::timeout(DRAIN, closed).await.is_err()
         }
@@ -247,25 +370,56 @@ enum End {
     Cancelled,
 }
 
-/// Stop the whole group: SIGTERM, `grace` for it to go, then SIGKILL for
-/// whatever is left of it, also when the shell itself went at once.
+/// [`stop_session`], and reap the shell that leads it.
 async fn stop(
     child: &mut tokio::process::Child,
-    pgid: Option<Pid>,
+    session: Option<Pid>,
     grace: Duration,
 ) {
-    let Some(pgid) = pgid else { return };
-    // A signal fails only when there is no one left to get it.
-    let _ = killpg(pgid, Signal::SIGTERM);
-    let gone = async {
-        let _ = child.wait().await;
-        while killpg(pgid, None).is_ok() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let Some(session) = session else { return };
+    // Just spawned, it may not lead a session yet. Its pid is its own until
+    // it is reaped, which `id` says.
+    if child.id().is_some() && groups_of(session).is_empty() {
+        let _ = kill(session, Signal::SIGTERM);
+    }
+    let shell = async {
+        if tokio::time::timeout(grace, child.wait()).await.is_err() {
+            // Wherever it is: waiting for it must end.
+            let _ = child.start_kill();
+            let _ = child.wait().await;
         }
     };
-    if tokio::time::timeout(grace, gone).await.is_err() {
-        let _ = killpg(pgid, Signal::SIGKILL);
-        let _ = child.wait().await;
+    tokio::join!(shell, stop_session(session, grace));
+}
+
+/// Stop the whole session: SIGTERM, `grace` for it to go, then SIGKILL for
+/// whatever is left of it, also when the shell itself went at once.
+async fn stop_session(session: Pid, grace: Duration) {
+    const PAUSE: Duration = Duration::from_millis(20);
+
+    let signal = |signal| {
+        for group in groups_of(session) {
+            // It fails only when there is no one left to get it.
+            let _ = killpg(group, signal);
+        }
+    };
+    let gone = async || {
+        while !groups_of(session).is_empty() {
+            tokio::time::sleep(PAUSE).await;
+        }
+    };
+    signal(Signal::SIGTERM);
+    if tokio::time::timeout(grace, gone()).await.is_ok() {
+        return;
+    }
+    // Again for what was started between a look and the signal, but not for
+    // ever: the kernel may hold on to one.
+    for _ in 0..50 {
+        signal(Signal::SIGKILL);
+        tokio::time::sleep(PAUSE).await;
+        if groups_of(session).is_empty() {
+            return;
+        }
     }
 }
 
@@ -316,7 +470,7 @@ async fn read_stream<R: AsyncRead + Unpin>(
     let send = |data: String| {
         if !data.is_empty() {
             // No receiver: the run is over, and only draining is left.
-            let _ = tx.send(Reply::Chunk(Chunk { id, stream, data }));
+            let _ = tx.send(Reply::Chunk(Chunk::new(id, stream, data)));
         }
     };
     let mut buf = vec![0u8; 8192];
@@ -326,6 +480,8 @@ async fn read_stream<R: AsyncRead + Unpin>(
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let take = budget.take(n);
+                // Can't panic, because `take` is at most `n`, and a read
+                // is of at most `buf.len()` bytes.
                 send(decode(&mut held, &buf[..take]));
                 if take < n {
                     // The rest of the character is past the cap.
@@ -350,6 +506,8 @@ fn decode(held: &mut Vec<u8>, bytes: &[u8]) -> String {
             std::str::from_utf8(tail).is_err_and(|e| e.error_len().is_none())
         })
         .map_or(0, <[u8]>::len);
+    // Neither can panic, because `unfinished` is the length of a part of
+    // `held`.
     let rest = held.split_off(held.len() - unfinished);
     let whole = std::mem::replace(held, rest);
     String::from_utf8_lossy(&whole).into_owned()
@@ -381,9 +539,10 @@ mod tests {
                 command,
                 timeout_secs,
                 max_output_bytes,
-                grace: Duration::from_secs(5),
+                grace: Duration::from_secs(1),
                 cwd_capture: None,
                 until: Until::ShellExits,
+                sessions: &Sessions::new().unwrap(),
             },
             0,
             &tx,
@@ -454,6 +613,33 @@ mod tests {
         assert!(done.timed_out, "sleep 30 should time out");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_lines_are_read_past_the_name() {
+        let ids = |stat| {
+            group_and_session(stat).map(|(g, s)| (g.as_raw(), s.as_raw()))
+        };
+        assert_eq!(ids("7 (sleep) S 1 5 3 0 -1"), Some((5, 3)));
+        assert_eq!(ids("7 (a) R 9 9 9) S 1 5 3 0"), Some((5, 3)));
+        assert_eq!(ids("7 (sleep) Z 1 5 3 0"), None, "dead");
+        for broken in ["", "7 (sleep", "7 (sleep) S 1 5", "7 (a) S 1 x 3"] {
+            assert_eq!(ids(broken), None, "{broken}");
+        }
+    }
+
+    /// The bug: once the shell's process was in another group, no signal
+    /// reached it, and the timeout waited for it to end by itself.
+    #[tokio::test]
+    async fn a_timeout_reaches_a_shell_that_changed_its_group() {
+        let command = "set -m; sleep 20 & exec perl -e \
+                       '$SIG{TERM} = \"IGNORE\"; setpgrp(0, $ARGV[0]); \
+                       sleep 20' $!";
+        let begun = std::time::Instant::now();
+        let (_, done) = run(command, Some(1), 10 << 20).await;
+        assert!(done.timed_out);
+        assert!(begun.elapsed() < Duration::from_secs(5), "held");
+    }
+
     #[tokio::test]
     async fn captures_final_cwd() {
         let capture = std::env::temp_dir()
@@ -470,6 +656,7 @@ mod tests {
                 grace: Duration::from_secs(5),
                 cwd_capture: Some(&capture),
                 until: Until::ShellExits,
+                sessions: &Sessions::new().unwrap(),
             },
             0,
             &tx,

@@ -50,7 +50,8 @@ pub enum CommandError {
         toolset: &'static str,
     },
     /// The input is not a command at all, for lack of an object or of its
-    /// `action`.
+    /// `action`; or it names a command (`action`, or `name` for the browser)
+    /// where the call's own name does.
     #[error("not a command: {0}")]
     Input(#[from] serde_json::Error),
 }
@@ -90,6 +91,7 @@ where
 {
     // Strings, numbers and arrays under string keys: this can't fail.
     let value = serde_json::to_value(command).expect("a command is valid JSON");
+    // Can't panic: a `Value` with no such key is `Null` there.
     let name = value[tag].as_str().unwrap_or_default().to_owned();
     let input: Map<String, Value> = value
         .as_object()

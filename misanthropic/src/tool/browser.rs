@@ -116,7 +116,7 @@ pub enum BrowserToolsetVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for [browser use] ([`ServerMethodDef::BrowserToolset`]): a
@@ -174,7 +174,7 @@ toolset::toolset_setters!(BrowserToolset, BrowserToolsetVersion);
 /// [`TryFrom`].
 ///
 /// A known/unknown union, like the other client-executed tools' commands. A
-/// known member with input it doesn't take is [`Unknown`](Self::Unknown) too,
+/// known member with input it doesn't take is [`Other`](Self::Other) too,
 /// so answer that with an error rather than a panic.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
@@ -184,7 +184,7 @@ pub enum Command {
     Known(Known),
     /// An unrecognized command, kept verbatim so it round-trips. Handle it
     /// yourself or return an error to the model.
-    Unknown {
+    Other {
         /// The member's name.
         name: Cow<'static, str>,
         /// The command's input.
@@ -992,7 +992,7 @@ mod tests {
             [("mouse_move", element), ("scroll_to", point), ("fly", "{}")]
         {
             assert!(
-                matches!(command(name, input), Command::Unknown { name: n, .. }
+                matches!(command(name, input), Command::Other { name: n, .. }
                     if n == name)
             );
         }

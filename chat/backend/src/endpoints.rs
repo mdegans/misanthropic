@@ -272,7 +272,7 @@ async fn download(State(state): State<AppState>) -> impl IntoResponse {
         .banner
         .source
         .unwrap_or_else(|| "prompt.json".into());
-    match serde_json::to_string_pretty(&session.saved()) {
+    match serde_json::to_string_pretty(&session.prompt) {
         Ok(json) => (
             StatusCode::OK,
             [
@@ -461,7 +461,7 @@ impl Worker {
             let Some(path) = session.dump().cloned() else {
                 return;
             };
-            (path, serde_json::to_string_pretty(&session.saved()))
+            (path, serde_json::to_string_pretty(&session.prompt))
         };
         let result = match json {
             Ok(json) => write_private(&path, json.as_bytes()).await,
@@ -1034,10 +1034,21 @@ mod tests {
         assert_eq!(first.messages.len(), 2);
         harness.say("Second.").await;
         let second = load::read(&path).await.unwrap();
-        let mut prompt = harness.prompt().await;
+        let prompt = harness.prompt().await;
         assert_ne!(second, prompt, "the MCP token is not saved");
-        prompt.forget_mcp_tokens();
-        assert_eq!(second, prompt);
+        assert_eq!(second.messages, prompt.messages);
+        // Loaded again, the talk goes on without it, and says so.
+        let session = Session::loaded(
+            second.clone(),
+            "talk".into(),
+            vec![],
+            Settings::default(),
+        )
+        .unwrap();
+        let servers = session.prompt.mcp_servers.as_ref().unwrap();
+        assert!(servers[0].authorization_token.is_none());
+        let told = |note: &String| note.contains("\"wiki\" was not saved");
+        assert!(session.view().banner.notes.iter().any(told));
         assert_eq!(second.messages.len(), 4);
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }

@@ -12,8 +12,23 @@ use crate::{
     },
 };
 
-/// Options for converting to a [`dioxus`] [`Element`].
+/// Options for converting to a [`dioxus`] [`Element`]. The default shows speech
+/// and images, and that there are thoughts, and hides the rest.
+///
+/// Documents, search results and container uploads have no option: each is
+/// shown as a line of text. A compaction summary is never shown.
+///
+/// Start from the default, and set what is to differ:
+///
+/// ```
+/// use misanthropic::dioxus::{Options, opts};
+///
+/// let options = Options::default()
+///     .thought(opts::Thought::Hidden)
+///     .system(opts::System::Show { class: "system".into() });
+/// ```
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Options {
     /// [`System`] prompt options.
     ///
@@ -59,12 +74,41 @@ impl Default for Options {
     }
 }
 
+/// A setter per field.
+macro_rules! setters {
+    ($($field:ident: $type:ty),* $(,)?) => {
+        impl Options {
+            $(
+                #[doc = concat!(
+                    "Set [`", stringify!($field),
+                    "`](Self#structfield.", stringify!($field), ")."
+                )]
+                pub fn $field(mut self, $field: $type) -> Self {
+                    self.$field = $field;
+                    self
+                }
+            )*
+        }
+    };
+}
+
+setters![
+    system: opts::System,
+    thought: opts::Thought,
+    tool_use: opts::ToolUse,
+    tool_result: opts::ToolResult,
+    image: opts::Image,
+    speech: opts::Speech,
+    unknown: opts::Unknown,
+];
+
 /// Types for [`Options`].
 pub mod opts {
     use super::*;
 
     /// A heading level.
     #[derive(Copy, Clone, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub enum HeadingLevel {
         /// `<h1>`.
         H1,
@@ -81,7 +125,7 @@ pub mod opts {
     }
 
     impl HeadingLevel {
-        /// Convert to a [`HeadingLevel::element`] with the given text `content`.
+        /// A heading [`Element`] of this level, with the text `content`.
         pub fn element(self, content: Cow<'static, str>) -> Element {
             match self {
                 HeadingLevel::H1 => rsx!(h1 { "{content}" }),
@@ -112,6 +156,7 @@ pub mod opts {
 
     /// System prompt mode.
     #[derive(Clone, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub enum System {
         /// No element at all.
         Hidden,
@@ -129,15 +174,17 @@ pub mod opts {
 
     /// Thought mode.
     #[derive(Clone, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub enum Thought {
         /// Hide thoughts.
         Hidden,
-        /// No content.
+        /// That there is a thought, but not what: "Thinking..." for one in
+        /// [`cot`](crate::cot) tags, an empty element for a thinking block.
         Placeholder {
             /// Classes to add.
             class: Cow<'static, str>,
         },
-        /// Show thoughts with `thought` class.
+        /// Show thoughts.
         Show {
             /// Classes to add.
             class: Cow<'static, str>,
@@ -148,6 +195,7 @@ pub mod opts {
     ///
     /// [`tool::Use`]: crate::tool::Use
     #[derive(Clone, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub enum ToolUse {
         /// Hide tool use.
         Hidden,
@@ -169,6 +217,7 @@ pub mod opts {
 
     /// [`crate::tool::Result`] options.
     #[derive(Clone, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub enum ToolResult {
         /// Hide tool result.
         Hidden,
@@ -194,6 +243,7 @@ pub mod opts {
     ///
     /// [`Image`]: crate::prompt::message::Image
     #[derive(Clone, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub enum Image {
         /// Hide images.
         Hidden,
@@ -202,7 +252,8 @@ pub mod opts {
             /// Classes to add.
             class: Cow<'static, str>,
         },
-        /// Show images.
+        /// Show images. One by file id has no data to show, so it is a line of
+        /// text.
         Show {
             /// Classes to add.
             class: Cow<'static, str>,
@@ -211,6 +262,7 @@ pub mod opts {
 
     /// Unknown block options.
     #[derive(Clone, Default, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub enum Unknown {
         /// Hide unknown blocks.
         #[default]
@@ -222,8 +274,10 @@ pub mod opts {
         },
     }
 
-    /// Speech options.
+    /// Speech options. In a user's message they apply to all of its content,
+    /// tool results included.
     #[derive(Clone, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub enum Speech {
         /// Hide speech (Why would you do this?).
         Hidden,
@@ -1011,15 +1065,14 @@ mod tests {
 
     #[test]
     fn hidden_renders_only_documents() {
-        let opts = Options {
-            system: opts::System::Hidden,
-            thought: opts::Thought::Hidden,
-            tool_use: opts::ToolUse::Hidden,
-            tool_result: opts::ToolResult::Hidden,
-            image: opts::Image::Hidden,
-            speech: opts::Speech::Hidden,
-            unknown: opts::Unknown::Hidden,
-        };
+        let opts = Options::default()
+            .system(opts::System::Hidden)
+            .thought(opts::Thought::Hidden)
+            .tool_use(opts::ToolUse::Hidden)
+            .tool_result(opts::ToolResult::Hidden)
+            .image(opts::Image::Hidden)
+            .speech(opts::Speech::Hidden)
+            .unknown(opts::Unknown::Hidden);
         let html = render(&opts);
 
         assert!(!html.contains("Hi!"));

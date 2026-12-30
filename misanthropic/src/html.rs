@@ -9,13 +9,15 @@ pub use crate::markdown::{DEFAULT_OPTIONS, Options, VERBOSE_OPTIONS};
 /// Where a link or image leads when its own URL is blocked. See [`Html`].
 const BLOCKED: &str = "about:blank#blocked";
 
-/// Immutable wrapper around a [`String`]. Guaranteed to be valid HTML.
+/// HTML rendered from Markdown events, in a [`String`]. It is well formed if
+/// their tags are closed and nested, as those of parsed Markdown are.
 ///
 /// Raw HTML in the Markdown is escaped, and shown as text. A link or image
 /// whose URL can run a script (`javascript:`, `vbscript:`) or reach out of the
 /// web (`file:`, or `data:` other than a PNG, GIF, JPEG or WebP image) leads to
 /// `about:blank#blocked` in its place: the schemes [`cmark`] leaves out. Any
-/// other is kept. A heading's event handlers (`onclick`) are left out.
+/// other is kept. A heading keeps its id, its classes and its `dir`, `lang`,
+/// `role` and `title`, and no other attribute.
 ///
 /// [`cmark`]: <https://github.com/commonmark/cmark#security>
 #[derive(derive_more::Display)]
@@ -48,12 +50,13 @@ fn is_blocked(url: &str) -> bool {
             .any(is))
 }
 
-/// Whether an HTML attribute holds a script to run.
-fn is_event_handler(name: &str) -> bool {
-    name.get(..2)
-        .is_some_and(|on| on.eq_ignore_ascii_case("on"))
-}
+/// The attributes a heading keeps, beside its id and classes. Not a list of the
+/// bad ones: `onclick` runs a script, but so can `a/onclick`, as HTML ends a
+/// name at the `/`; `style` loads what it names; and a page's own scripts may
+/// act on any `data-*`.
+const ATTRIBUTES: [&str; 4] = ["dir", "lang", "role", "title"];
 
+/// Each as raw HTML, and so escaped: it is shown as text.
 impl<'a> FromIterator<&'a str> for Html {
     fn from_iter<T: IntoIterator<Item = &'a str>>(iter: T) -> Self {
         let mut html = Html {
@@ -146,7 +149,7 @@ impl Html {
                     classes,
                     mut attrs,
                 }) => {
-                    attrs.retain(|(name, _)| !is_event_handler(name));
+                    attrs.retain(|(name, _)| ATTRIBUTES.contains(&&**name));
                     Event::Start(Tag::Heading {
                         level,
                         id,
@@ -209,10 +212,9 @@ impl<'a> FromIterator<pulldown_cmark::Event<'a>> for Html {
 /// that implement [`ToMarkdown`].
 ///
 /// # Note
-/// - `attrs` are always enabled for HTML rendering so this does not have to be
-///   set on the [`MarkdownOptions`].
-///
-/// [`MarkdownOptions`]: struct.MarkdownOptions.html
+/// - [`html`](Self::html) and [`html_verbose`](Self::html_verbose) enable
+///   [`attrs`](Options::attrs). [`html_custom`](Self::html_custom) leaves them
+///   as given.
 pub trait ToHtml: ToMarkdown {
     /// Render the type to an HTML string.
     fn html(&self) -> Html {
@@ -221,12 +223,13 @@ pub trait ToHtml: ToMarkdown {
         self.html_custom(opts)
     }
 
-    /// Render the type to an HTML string with maximum verbosity.
+    /// Render the type to an HTML string with [`VERBOSE_OPTIONS`].
     fn html_verbose(&self) -> Html {
         self.html_custom(VERBOSE_OPTIONS)
     }
 
-    /// Render the type to an HTML string with custom [`Options`].
+    /// Render the type to an HTML string with custom [`Options`], but for
+    /// [`verbatim`](Options::verbatim), which is ignored.
     fn html_custom(&self, options: Options) -> Html {
         // Verbatim text would pass through as raw HTML: never here
         let options = Options {
@@ -261,10 +264,7 @@ mod tests {
             "<h3 role=\"user\">User</h3>\n<p>Hello, <strong>world</strong>!</p>\n",
         );
 
-        let opts = Options {
-            attrs: true,
-            ..Default::default()
-        };
+        let opts = Options::default().with_attrs();
 
         assert_eq!(
             message.html_custom(opts).as_ref(),
@@ -527,14 +527,27 @@ mod tests {
 
     /// Nor can a heading's attributes, if the caller parses them.
     #[test]
-    fn event_handlers_are_left_out() {
+    fn heading_attributes_are_from_a_list() {
         let inner = pulldown_cmark::Options::ENABLE_HEADING_ATTRIBUTES;
-        let content: crate::prompt::message::Content =
-            "# Hi {onclick=alert(1) OnFocus=alert(2) lang=en}".into();
-        assert_eq!(
-            content.html_custom(inner.into()).as_ref(),
-            "<h1 lang=\"en\">Hi</h1>\n",
-        );
+        for attribute in [
+            "onclick=alert(1)",
+            "OnFocus=alert(1)",
+            // HTML ends a name at each of these, and the rest is another
+            "a/onclick=alert(1)",
+            "/onmouseover=alert(1)",
+            "a\u{c}onclick=alert(1)",
+            "a\"onclick=alert(1)",
+            "style=background:url(//evil.example)",
+            "data-hx-get=//evil.example",
+        ] {
+            let content: crate::prompt::message::Content =
+                format!("# Hi {{{attribute} lang=en #a .b}}").into();
+            assert_eq!(
+                content.html_custom(inner.into()).as_ref(),
+                "<h1 id=\"a\" class=\"b\" lang=\"en\">Hi</h1>\n",
+                "{attribute}"
+            );
+        }
     }
 
     #[test]
@@ -568,24 +581,22 @@ mod tests {
                 level: H3,
                 id: None,
                 classes: vec![],
-                attrs: vec![(
-                    r#"<p>badkey</p>"#.into(),
-                    Some(r#""sneaky"><script>badvalue</script>"#.into()),
-                )],
+                attrs: vec![
+                    (r#"<p>badkey</p>"#.into(), Some("value".into())),
+                    (
+                        "title".into(),
+                        Some(r#""sneaky"><script>badvalue</script>"#.into()),
+                    ),
+                ],
             }),
             Event::Text("Hello, world!".into()),
             Event::End(TagEnd::Heading(H3)),
         ];
 
         let html = Html::from_events(bad_attrs.into_iter());
-        // FIXME: This is not the correct behavior. pulldown_cmark is escaping
-        // the attributes, but not forward slashes in keys leading to a broken
-        // key. This is a bug in pulldown_cmark. Fixing this is a low priority
-        // since it only applies to cases where a third party is providing the
-        // trait and doing very silly things with attributes.
         assert_eq!(
             html.as_ref(),
-            r#"<h3 &lt;p&gt;badkey&lt;/p&gt;="&quot;sneaky&quot;&gt;&lt;script&gt;badvalue&lt;/script&gt;">Hello, world!</h3>
+            r#"<h3 title="&quot;sneaky&quot;&gt;&lt;script&gt;badvalue&lt;/script&gt;">Hello, world!</h3>
 "#
         );
     }

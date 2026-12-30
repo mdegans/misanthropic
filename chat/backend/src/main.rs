@@ -147,15 +147,14 @@ fn check_base_url(url: &str) -> Result<(String, bool), String> {
 /// Refuse to run where text would not reach the API as typed or recorded.
 /// misanthropic's `langsan` feature rewrites strings on construction and
 /// read (scripts outside its allow-list, such as Arabic, Devanagari, Hebrew
-/// and Thai, are dropped), and Cargo turns it
-/// on for this program whenever it is built beside the rest of the
-/// workspace (`cargo build` at the root, or `--all-features`).
+/// and Thai, are dropped), and Cargo turns it on for this program when it is
+/// built with `--all-features`, or beside a crate that asks for it.
 fn check_text_survives() -> Result<(), String> {
     match load::text_survives() {
         true => Ok(()),
         false => Err("this build rewrites text (misanthropic's `langsan` \
-                      feature is on, by feature unification with the rest \
-                      of the workspace): what you type, what is loaded and \
+                      feature is on, by `--all-features` or a crate built \
+                      beside it): what you type, what is loaded and \
                       what the model says would be altered silently. Build \
                       and run the backend alone: `cargo run -p chat-backend \
                       -- …`"

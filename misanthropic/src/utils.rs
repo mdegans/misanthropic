@@ -5,128 +5,54 @@ pub(crate) fn cold_path() {}
 /// What stands in for a secret where one was, in a log or in `Debug`.
 pub(crate) const REDACTED: &str = "[REDACTED]";
 
-/// `json` for a log, or to show, without its secrets. The one place that
-/// knows them: every line that logs a request or a response goes through it,
-/// and a body that an error shows. A response's line does by way of
-/// [`Sent::logged`](crate::key::Sent::logged), which also knows the credential
-/// that was sent, by any name.
-///
-/// - The value of a key that names a token or a credential: a
-///   [`FallbackCredit`], a [`ResumptionToken`], an [`McpServer`]'s
-///   `authorization_token`, what a token endpoint takes and gives.
-/// - The URL of an [`McpServer`], after its host: see
-///   [`redact_url`](crate::tool::redact_url).
-///
-/// Works on the text, so that a body logged because it does not parse, many
-/// lines of results or a pretty-printed request are all covered, as is one
-/// with stray quotes around the JSON. The value of *any* such key goes, a tool
-/// input's too: only the log is the poorer.
-///
-/// [`FallbackCredit`]: crate::prompt::FallbackCredit
-/// [`McpServer`]: crate::tool::McpServer
-/// [`ResumptionToken`]: crate::prompt::ResumptionToken
-#[cfg(any(feature = "client", feature = "log", feature = "markdown", test))]
-pub(crate) fn redact(json: &str) -> String {
-    /// The keys whose string value is a secret.
-    const SECRET: [&str; 6] = [
-        "access_token",
-        "assertion",
-        "authorization_token",
-        "fallback_credit_token",
-        "refresh_token",
-        "token",
-    ];
+mod depth;
+pub(crate) use depth::json_depth;
 
-    /// The end of the string whose opening quote is at `start`, past its
-    /// closing one; the end of `json` if it is cut off.
-    fn string_end(json: &str, start: usize) -> usize {
-        let mut escaped = false;
-        json.bytes()
-            .enumerate()
-            .skip(start + 1)
-            .find(|&(_, byte)| {
-                let closes = byte == b'"' && !escaped;
-                escaped = byte == b'\\' && !escaped;
-                closes
-            })
-            .map_or(json.len(), |(end, _)| end + 1)
-    }
+mod redact;
+pub(crate) use redact::redact;
 
-    /// What a string says, given with its quotes; `None` if it is cut off.
-    fn unquote(string: &str) -> Option<String> {
-        serde_json::from_str(string).ok()
-    }
-
-    /// How many brackets are open after `json`, which is outside a string.
-    fn brackets(open: Option<usize>, json: &str) -> Option<usize> {
-        json.bytes().fold(open, |open, byte| match (open, byte) {
-            (Some(open), b'[') => Some(open + 1),
-            (Some(open), b']') => open.checked_sub(1).filter(|&n| n > 0),
-            (open, _) => open,
-        })
-    }
-
-    let mut out = String::with_capacity(json.len());
-    let mut at = 0;
-    // How many brackets are open since a `mcp_servers`, while one is.
-    let mut servers: Option<usize> = None;
-    while let Some(start) = json[at..].find('"').map(|i| at + i) {
-        servers = brackets(servers, &json[at..start]);
-        let end = string_end(json, start);
-        let string = &json[start..end];
-        // No string has a line break in it, nor is one followed by anything
-        // but these: the first quote was a stray one. If the last is the end
-        // of the line, go on after it; else that may be where one starts.
-        let after = json[end..].trim_start();
-        let line = string.find('\n').map(|i| start + i);
-        let next = match line {
-            Some(line) => Some(line),
-            None if after.is_empty()
-                || after.starts_with([',', ':', ']', '}'])
-                || json[end..].starts_with(['\r', '\n']) =>
-            {
-                None
-            }
-            None => Some(end - 1),
-        };
-        if let Some(next) = next.filter(|&next| next > start) {
-            servers = brackets(servers, &json[start..next]);
-            out.push_str(&json[at..next]);
-            at = next;
-            continue;
-        }
-        out.push_str(&json[at..end]);
-        at = end;
-
-        // A key, if a value follows.
-        let Some(value) = after.strip_prefix(':') else {
-            continue;
-        };
-        let value = value.trim_start();
-        let key = unquote(&json[start..end]).unwrap_or_default();
-        if key == "mcp_servers" && value.starts_with('[') {
-            servers = servers.or(Some(0));
-        }
-        let is_url = key == "url" && servers.is_some();
-        if !value.starts_with('"')
-            || !(is_url || SECRET.contains(&key.as_str()))
-        {
-            continue;
-        }
-        let start = json.len() - value.len();
-        at = string_end(json, start);
-        out.push_str(&json[end..start]);
-        // The host of a URL that is cut off could be its user.
-        let shown = unquote(&json[start..at])
-            .filter(|_| is_url)
-            .map_or(REDACTED.into(), |url| crate::tool::redact_url(&url));
-        out.push('"');
-        out.push_str(&shown);
-        out.push('"');
-    }
-    out.push_str(&json[at..]);
-    out
+/// How far [`read_up_to`] got.
+#[cfg(any(feature = "client", feature = "bash-container"))]
+pub(crate) enum End {
+    /// To the end.
+    Whole,
+    /// To the limit, and there is more.
+    TooLong,
+    /// To where the connection failed.
+    Failed(reqwest::Error),
 }
+
+/// The first `limit` bytes of the body of a `response`, or as many as came, and
+/// what it ended at. The one way a body is read: a server can send any number.
+#[cfg(any(feature = "client", feature = "bash-container"))]
+pub(crate) async fn read_up_to(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> (Vec<u8>, End) {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return (bytes, End::Whole),
+            // Its URL could be one that the server redirected to.
+            Err(error) => return (bytes, End::Failed(error.without_url())),
+        };
+        let room = limit.saturating_sub(bytes.len());
+        match chunk.split_at_checked(room) {
+            Some((fits, [_, ..])) => {
+                bytes.extend_from_slice(fits);
+                return (bytes, End::TooLong);
+            }
+            _ => bytes.extend_from_slice(&chunk),
+        }
+    }
+}
+
+/// How deep the JSON of one message can be nested. [`serde_json`] reads no
+/// deeper than 127, so a prompt with more in it could be saved and never read
+/// again; and the prompt is around the message, and whatever a caller saves it
+/// in around that.
+pub(crate) const MAX_DEPTH: usize = 100;
 
 /// Assert an exact serde round-trip of a wire fixture, and return the parsed
 /// value for further assertions.
@@ -446,22 +372,25 @@ fn retry_backoff(
 #[cfg(all(test, feature = "client"))]
 mod retry_tests {
     use super::retry_transient;
-    use crate::client::{AnthropicError, Error, Result};
+    use crate::client::{AnthropicError, Error, ErrorInfo, Result};
     use std::cell::Cell;
     use std::time::Duration;
 
+    fn info(retry_after: Option<u32>) -> Box<ErrorInfo> {
+        let mut info = Box::<ErrorInfo>::default();
+        info.retry_after = retry_after;
+        info
+    }
     fn rate_limit(retry_after: Option<u32>) -> Error {
         Error::Anthropic(AnthropicError::RateLimit {
             message: "slow down".into(),
-            retry_after,
-            info: Default::default(),
+            info: info(retry_after),
         })
     }
     fn overloaded(retry_after: Option<u32>) -> Error {
         Error::Anthropic(AnthropicError::Overloaded {
             message: "busy".into(),
-            retry_after,
-            info: Default::default(),
+            info: info(retry_after),
         })
     }
     fn invalid() -> Error {
@@ -573,112 +502,5 @@ mod retry_tests {
             Err(Error::Anthropic(AnthropicError::InvalidRequest { .. }))
         ));
         assert_eq!(calls.get(), 1);
-    }
-}
-
-#[cfg(test)]
-mod redact_tests {
-    use super::redact;
-    use crate::{
-        Prompt,
-        prompt::{FallbackCredit, ResumptionToken},
-        response::{Message, ResumptionStatus, StopDetails},
-        tool::McpServer,
-    };
-
-    #[test]
-    fn no_token_of_a_request_or_response_is_logged() {
-        const SECRET: &str = "s3cr3t";
-        let strict = Prompt::user("Hi.").fallback_credit_token(SECRET);
-        let request = Prompt::user("Say \"token\": \"plum\".")
-            .fallback_credit_token(FallbackCredit::from(SECRET).best_effort())
-            .resumption(ResumptionToken::from(SECRET))
-            .add_mcp_server(
-                McpServer::new("a", "https://x.example/")
-                    .authorization_token(SECRET.to_string()),
-            );
-        let mut response: Message = serde_json::from_str(include_str!(
-            "../test/data/prewarm/resumable.response.json"
-        ))
-        .unwrap();
-        response.stop_details = Some(Box::new(
-            StopDetails::default()
-                .fallback_credit(SECRET, true)
-                .resumption(ResumptionStatus::available(SECRET)),
-        ));
-
-        for json in [
-            serde_json::to_string(&strict).unwrap(),
-            serde_json::to_string(&request).unwrap(),
-            serde_json::to_string_pretty(&request).unwrap(),
-            serde_json::to_string(&response).unwrap(),
-        ] {
-            let logged = redact(&json);
-            assert!(!logged.contains(SECRET), "{logged}");
-            assert!(logged.contains(r#""[REDACTED]""#), "{logged}");
-            // The rest is as it was, what looks like a token in a text too.
-            let shown = logged
-                .replace("x.example/[REDACTED]", "x.example/")
-                .replace("[REDACTED]", SECRET);
-            assert_eq!(shown, json);
-        }
-    }
-
-    #[test]
-    fn any_text_is_taken() {
-        for (json, logged) in [
-            ("", ""),
-            ("token", "token"),
-            (r#"{"a":"token"}"#, r#"{"a":"token"}"#),
-            (r#"["token","b"]"#, r#"["token","b"]"#),
-            (r#"{"token":null}"#, r#"{"token":null}"#),
-            (r#"{"token":"a\"b"}"#, r#"{"token":"[REDACTED]"}"#),
-            (r#"{"\u0074oken":"a"}"#, r#"{"\u0074oken":"[REDACTED]"}"#),
-            // Cut off, as a body that doesn't parse can be.
-            (r#"{"token" : "abc"#, r#"{"token" : "[REDACTED]""#),
-            // Several lines, not ASCII.
-            (
-                "{\"token\":\"é\"}\n{\"token\":\"b\",\"c\":\"ü\"}",
-                "{\"token\":\"[REDACTED]\"}\n{\"token\":\"[REDACTED]\",\"c\":\"ü\"}",
-            ),
-            // Quotes that are no JSON's, before it or in between.
-            (
-                r#"Bad request" {"mcp_servers":[{"token":"a","url":"https://a.b/c"}]}"#,
-                r#"Bad request" {"mcp_servers":[{"token":"[REDACTED]","url":"https://a.b/[REDACTED]"}]}"#,
-            ),
-            (
-                r#"5" by "6", then "{"token":"a","b":"c"}" and {"token":"b"}"#,
-                r#"5" by "6", then "{"token":"[REDACTED]","b":"c"}" and {"token":"[REDACTED]"}"#,
-            ),
-            (
-                "it said \"no\n{\"token\":\"a\"}\n\"\n{\"token\":\"b\"}",
-                "it said \"no\n{\"token\":\"[REDACTED]\"}\n\"\n{\"token\":\"[REDACTED]\"}",
-            ),
-            // The other names of one.
-            (
-                r#"{"assertion":"a","access_token":"b","refresh_token":"c"}"#,
-                r#"{"assertion":"[REDACTED]","access_token":"[REDACTED]","refresh_token":"[REDACTED]"}"#,
-            ),
-            // A URL only in an MCP server, whatever is nested in it or cut
-            // off.
-            (
-                r#"{"url":"https://a.b/c","mcp_servers":[{"x":[1,["]"]],"url":"https://a.b:8/c?d"}],"u":{"url":"https://a.b/c"}}"#,
-                r#"{"url":"https://a.b/c","mcp_servers":[{"x":[1,["]"]],"url":"https://a.b:8/[REDACTED]"}],"u":{"url":"https://a.b/c"}}"#,
-            ),
-            (
-                r#"{"mcp_servers":[{"url":"https:\/\/a.b\/c"#,
-                r#"{"mcp_servers":[{"url":"[REDACTED]""#,
-            ),
-            (
-                r#"{"mcp_servers":[],"url":"x"}"#,
-                r#"{"mcp_servers":[],"url":"x"}"#,
-            ),
-            (
-                r#"{"mcp_servers":null,"url":"x"}"#,
-                r#"{"mcp_servers":null,"url":"x"}"#,
-            ),
-        ] {
-            assert_eq!(redact(json), logged);
-        }
     }
 }

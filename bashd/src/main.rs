@@ -5,15 +5,13 @@
 //! the host reaches via a published `127.0.0.1` mapping. See [`session`] for how
 //! individual commands are executed.
 //!
-//! bashd is **unix-only** (it manages process groups and signals). On non-unix
+//! bashd is **unix-only** (it manages sessions and signals). On non-unix
 //! it compiles to a stub `main` that exits with an error, so the workspace still
 //! builds on those targets.
 
 #[cfg(not(unix))]
 fn main() {
-    eprintln!(
-        "bashd runs only on unix — it manages process groups and signals."
-    );
+    eprintln!("bashd runs only on unix — it manages sessions and signals.");
     std::process::exit(1);
 }
 
@@ -71,12 +69,13 @@ struct Args {
     #[arg(long, default_value = "/bin/bash")]
     shell: PathBuf,
 
-    /// Hard per-command output cap in bytes before output is truncated. A
-    /// safety ceiling for the daemon; the host applies model-facing limits.
+    /// Hard per-command output cap in bytes. What is past it is lost. The host
+    /// sets no limit of its own, so this is also what the model can get.
     #[arg(long, default_value_t = 10 << 20)]
     max_output_bytes: usize,
 
-    /// Seconds to wait after SIGTERM before SIGKILL on a timed-out command.
+    /// Seconds to wait after SIGTERM before SIGKILL, for a command that timed
+    /// out, was killed, or is stopped by a restart or a disconnect.
     #[arg(long, default_value_t = 5)]
     grace_secs: u64,
 }

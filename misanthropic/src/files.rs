@@ -58,10 +58,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "client")]
 use crate::{
     Client,
-    client::{
-        Repeat, Result, accepted, file_name, ok_body, parse_json, under,
-        unnamed,
-    },
+    client::{Repeat, Result, accepted, file_name, parse_json, under},
     page,
 };
 use crate::{
@@ -420,7 +417,7 @@ impl Client {
                 request.multipart(form)
             })
             .await?;
-        parse_json(&ok_body(response).await?, "files::File")
+        parse_json(&self.ok_body(response).await?, "files::File")
     }
 
     /// [Every file] in the workspace, newest first, as a stream that fetches
@@ -448,13 +445,16 @@ impl Client {
 
         futures::StreamExt::boxed(async_stream::try_stream! {
             let mut query = Some(Query::default());
+            let mut walk = page::Walk::default();
             while let Some(asked) = query {
-                let page = self.files_page(asked.clone().limit(LIMIT)).await?;
-                let next = page.next();
+                let page = self.files_page(asked.limit(LIMIT)).await?;
+                let ids = page.iter().map(|file| file.id.as_str());
+                let step = walk.step(ids, page.next_page.as_deref());
+                query = page.next();
                 for file in page {
                     yield file;
                 }
-                query = page::advance(&asked, next)?;
+                step?;
             }
         })
     }
@@ -502,6 +502,11 @@ impl Client {
     /// The API answers a `400` for a file you uploaded. A generated file is
     /// kept until [deleted](Self::delete_file).
     ///
+    /// It is held whole in memory. The largest the API keeps, 500 MB, is within
+    /// the default [`buffer_limit`](Self::buffer_limit). One over the limit is
+    /// an [`Error::TooLong`]. [`File::size`] says how large it is.
+    ///
+    /// [`Error::TooLong`]: crate::client::Error::TooLong
     /// [code execution]: crate::tool::ServerMethodDef::code_execution
     /// [`BashCodeExecutionOutput`]: crate::prompt::message::BashCodeExecutionOutput
     pub async fn download_file<F>(&self, file: F) -> Result<Vec<u8>>
@@ -510,7 +515,7 @@ impl Client {
     {
         let url = under(&self.files_url, [file.as_ref(), "content"])?;
         let response = accepted(self.get_raw(url).await?).await?;
-        Ok(response.bytes().await.map_err(unnamed)?.into())
+        self.whole(response).await
     }
 
     /// [Delete] a file, for good.

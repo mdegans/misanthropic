@@ -32,18 +32,20 @@ use crate::{
 pub trait ToolArgs:
     serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'static
 {
-    /// Method name. Must be a single namespace segment (no `__`) and unique
-    /// within its tool — [`Typed`] routes by matching this as a suffix of the
-    /// (possibly namespaced) called name.
+    /// Method name, unique within its tool. [`Typed`] routes by matching this
+    /// as a suffix of the (possibly namespaced) called name: the longest that
+    /// matches is called. The API takes ASCII letters, digits, `_` and `-`, and
+    /// at most 128 of them with the [namespace](ToolBox::SEP).
     const NAME: &'static str;
-    /// Method description shown to the model.
+    /// Method description shown to the model. Not empty:
+    /// [`definition`](Self::definition) panics if it is.
     const DESCRIPTION: &'static str;
     /// When `true`, the generated [`CustomMethodDef`] is marked
     /// [`defer_loading`](CustomMethodDef::defer_loading) so the API loads its schema
     /// only when the model discovers it through the [tool-search
     /// tool](crate::tool::ServerMethodDef::tool_search_regex). Defaults to `false`.
-    /// Set it on a `#[tool]`/`#[derive(ToolArgs)]` type with
-    /// `#[tool(defer_loading)]` (or `#[method(defer_loading)]`), or flip a whole
+    /// Set it with `#[tool(defer_loading)]` on a `#[derive(ToolArgs)]` type or
+    /// `#[method(defer_loading)]` in a `#[tool]` impl, or flip a whole
     /// toolset at assembly time with [`Prompt::defer_tools`].
     ///
     /// [`Prompt::defer_tools`]: crate::Prompt::defer_tools
@@ -59,10 +61,10 @@ pub trait ToolArgs:
 
     /// Contexts this method may be invoked from — the generated
     /// [`CustomMethodDef`]'s [`allowed_callers`](CustomMethodDef::allowed_callers). Empty
-    /// (the default) omits the field, i.e. the API's `["direct"]`. Set it on a
-    /// `#[tool]` type with `#[method(allowed_callers(code_execution_20260120))]`
-    /// (or at the `#[tool(...)]` level for every method) to opt the tool into
-    /// [programmatic tool calling].
+    /// (the default) omits the field, i.e. the API's `["direct"]`. Set it with
+    /// `#[method(allowed_callers(code_execution_20260120))]` in a `#[tool]`
+    /// impl, or the same in `#[tool(…)]` on a `#[derive(ToolArgs)]` type, to
+    /// opt the method into [programmatic tool calling].
     ///
     /// [programmatic tool calling]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling>
     const ALLOWED_CALLERS: &'static [crate::tool::AllowedCaller] = &[];
@@ -100,10 +102,11 @@ pub trait ToolArgs:
         })
     }
 
-    /// JSON Schema for `Self`, with subschemas inlined and sanitized for
-    /// Anthropic. See [`schema_for`](crate::prompt::output::schema_for) —
-    /// which explains why inlining matters under [`STRICT`](Self::STRICT) —
-    /// and [`sanitize_for_anthropic`](crate::prompt::output::sanitize_for_anthropic)
+    /// JSON Schema for `Self`, with subschemas inlined (by the default
+    /// `schema-inline` feature) and sanitized for Anthropic. See
+    /// [`schema_for`](crate::prompt::output::schema_for) — which explains why
+    /// inlining matters under [`STRICT`](Self::STRICT) — and
+    /// [`sanitize_for_anthropic`](crate::prompt::output::sanitize_for_anthropic)
     /// for the keyword rules.
     fn schema() -> serde_json::Value {
         crate::prompt::output::schema_for::<Self>()
@@ -121,8 +124,10 @@ pub trait ToolArgs:
     /// # Panics
     ///
     /// If [`MethodBuilder::build`](crate::tool::MethodBuilder::build) rejects
-    /// the schema — with `schema-order-check` (default), when `Self` declares
-    /// a required field after an optional one.
+    /// it: when [`DESCRIPTION`](Self::DESCRIPTION) is empty, as for a method
+    /// or struct with no doc comment, or [`NAME`](Self::NAME) is; and with
+    /// `schema-order-check` (default), when `Self` declares a required field
+    /// after an optional one.
     fn definition() -> CustomMethodDef {
         let schema = Self::schema();
 
@@ -146,6 +151,7 @@ pub trait ToolArgs:
             .schema(schema)
             // No `build_unchecked` hint: the fix is reordering `Self`'s fields.
             .build_checked("")
+            // Nothing at run time decides this, only how `Self` is declared.
             .unwrap_or_else(|err| {
                 panic!("tool method `{}`: {err}", Self::NAME)
             });
@@ -161,10 +167,10 @@ pub trait ToolArgs:
 /// One typed method over shared tool state `S`. Implement (or derive) this per
 /// method; the body receives already-deserialized [`Args`](Self::Args).
 ///
-/// Return `Ok` with anything `Into<Content>` (a `&str`, `String`, image
-/// [`Block`](crate::prompt::message::Block), …) for success, or `Err` for an
-/// error result — [`Typed`] attaches the `tool_use_id` and marks the
-/// error.
+/// Return `Ok` with the [`Content`] (`.into()` makes it from a `&str`,
+/// `String`, image [`Block`](crate::prompt::message::Block), …) for success, or
+/// `Err` for an error result — [`Typed`] attaches the `tool_use_id` and marks
+/// the error.
 #[async_trait::async_trait]
 pub trait Method<S: Send>: Send + Sync {
     /// The arguments this method takes.

@@ -3,7 +3,7 @@ use std::ops::Deref;
 use pulldown_cmark::HeadingLevel;
 use serde::{Deserialize, Serialize};
 
-/// Default [`Options`]
+/// Default [`Options`]: everything is off
 pub const DEFAULT_OPTIONS: Options = Options {
     inner: pulldown_cmark::Options::empty(),
     tool_use: false,
@@ -22,7 +22,9 @@ pub const DEFAULT_OPTIONS: Options = Options {
     unknown: false,
 };
 
-/// Verbose [`Options`]
+/// Verbose [`Options`]: all content (system prompt, tool uses and results,
+/// thinking, compaction summaries, unknown blocks) and attributes, but not the
+/// tool definitions or settings. For those, see [`Options::transcript`].
 pub const VERBOSE_OPTIONS: Options = Options {
     inner: pulldown_cmark::Options::empty(),
     tool_use: true,
@@ -65,15 +67,19 @@ mod serde_inner {
     }
 }
 
-/// Options for parsing, generating, and rendering [`Markdown`].
+/// Options for parsing, generating, and rendering [`Markdown`]. Start from the
+/// default, [`Options::verbose`] or [`Options::transcript`], then use the
+/// setters, which turn something on, or set the fields.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(default)]
+#[non_exhaustive]
 pub struct Options {
     /// Inner [`pulldown_cmark::Options`].
     #[serde(with = "serde_inner")]
     pub inner: pulldown_cmark::Options,
-    /// Whether to include the system prompt
+    /// Whether to include the system prompt. A system message in the
+    /// conversation is included either way.
     pub system: bool,
     /// Whether to include tool uses.
     pub tool_use: bool,
@@ -107,7 +113,8 @@ pub struct Options {
     /// [`Prompt`]: crate::prompt::Prompt
     /// [`Message`]: crate::prompt::Message
     pub attrs: bool,
-    /// Heading level to begin at (optional)
+    /// Level of the headings, such as each message's. `None` is H3 (H5 for the
+    /// `cot` types).
     pub heading_level: Option<HeadingLevel>,
     /// Pass text and thinking through exactly as given, rather than parsing
     /// them as Markdown and rendering them again (which normalizes them:
@@ -119,7 +126,8 @@ pub struct Options {
     /// and its input as pretty JSON, a result as a labelled line and its
     /// content rendered with these same options, rather than each block as
     /// JSON (where a result's text is one escaped string). Applies where
-    /// [`tool_use`] and [`tool_results`] include them.
+    /// [`tool_use`] and [`tool_results`] include them. The calls and results of
+    /// tools the API runs stay JSON.
     ///
     /// [`tool_use`]: Options::tool_use
     /// [`tool_results`]: Options::tool_results
@@ -152,9 +160,36 @@ pub struct Options {
 }
 
 impl Options {
-    /// Maximum verbosity
+    /// [`VERBOSE_OPTIONS`]
     pub fn verbose() -> Self {
         VERBOSE_OPTIONS
+    }
+
+    /// Set [`inner`], the options of the Markdown parser
+    ///
+    /// [`inner`]: Options::inner
+    pub fn with_inner(mut self, inner: pulldown_cmark::Options) -> Self {
+        self.inner = inner;
+        self
+    }
+
+    /// Set [`attrs`] to true
+    ///
+    /// [`attrs`]: Options::attrs
+    pub fn with_attrs(mut self) -> Self {
+        self.attrs = true;
+        self
+    }
+
+    /// Set the [`heading_level`]
+    ///
+    /// [`heading_level`]: Options::heading_level
+    pub fn with_heading_level(
+        mut self,
+        level: impl Into<Option<HeadingLevel>>,
+    ) -> Self {
+        self.heading_level = level.into();
+        self
     }
 
     /// Set [`tool_use`] to true
@@ -261,11 +296,14 @@ impl Options {
     ///
     /// Left out, as they have no text: how long a system message lasts
     /// ([`clear_at`]), a message that only sets the [`effort`], and where a
-    /// fallback model took over ([`Block::Fallback`]).
+    /// fallback model took over ([`Block::Fallback`]). Also left out are the
+    /// tools an MCP server listed ([`Block::McpToolListing`]) and, from the
+    /// settings, resumption and fallback credit tokens.
     ///
     /// [`clear_at`]: crate::prompt::SystemMessage::clear_at
     /// [`effort`]: crate::prompt::SystemMessage::effort
     /// [`Block::Fallback`]: crate::prompt::message::Block::Fallback
+    /// [`Block::McpToolListing`]: crate::prompt::message::Block::McpToolListing
     /// [`Block::Other`]: crate::prompt::message::Block::Other
     pub fn transcript() -> Self {
         Self {
@@ -345,14 +383,13 @@ pub enum Error {
     Write(#[from] std::fmt::Error),
 }
 
-impl From<pulldown_cmark_to_cmark::Error> for Error {
-    fn from(error: pulldown_cmark_to_cmark::Error) -> Self {
-        use pulldown_cmark_to_cmark::Error as Cmark;
+// Not `From`, which would make the writer's crate part of the API.
+fn writer_error(error: pulldown_cmark_to_cmark::Error) -> Error {
+    use pulldown_cmark_to_cmark::Error as Cmark;
 
-        match error {
-            Cmark::FormatFailed(error) => Self::Write(error),
-            Cmark::UnexpectedEvent => Self::UnexpectedEvent,
-        }
+    match error {
+        Cmark::FormatFailed(error) => Error::Write(error),
+        Cmark::UnexpectedEvent => Error::UnexpectedEvent,
     }
 }
 
@@ -363,7 +400,8 @@ impl Markdown {
         events: impl Iterator<Item = pulldown_cmark::Event<'a>>,
     ) -> Result<Self, Error> {
         let mut text = String::new();
-        pulldown_cmark_to_cmark::cmark(events, &mut text)?;
+        pulldown_cmark_to_cmark::cmark(events, &mut text)
+            .map_err(writer_error)?;
         Ok(Markdown { text })
     }
 }
@@ -439,7 +477,7 @@ pub trait ToMarkdown {
         Markdown::try_from_events(self.markdown_events_custom(options))
     }
 
-    /// Render the type to a [`Markdown`] string with maximum verbosity.
+    /// Render the type to a [`Markdown`] string with [`VERBOSE_OPTIONS`].
     fn markdown_verbose(&self) -> Result<Markdown, Error> {
         self.markdown_custom(VERBOSE_OPTIONS)
     }
@@ -491,6 +529,16 @@ impl Default for Options {
     fn default() -> Self {
         DEFAULT_OPTIONS
     }
+}
+
+/// `value` as JSON, to show: over several lines if `pretty`. A value that has
+/// no JSON says so in its place.
+pub(crate) fn json(value: &impl serde::Serialize, pretty: bool) -> String {
+    match pretty {
+        true => serde_json::to_string_pretty(value),
+        false => serde_json::to_string(value),
+    }
+    .unwrap_or_else(|error| format!("(can't be shown as JSON: {error})"))
 }
 
 #[cfg(test)]

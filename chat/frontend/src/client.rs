@@ -13,6 +13,8 @@ pub enum Error {
     #[error(transparent)]
     Reqwest(#[from] reqwest::Error),
     #[error(transparent)]
+    Events(#[from] sse::Error<reqwest::Error>),
+    #[error(transparent)]
     SerdeWasmBindgen(#[from] serde_wasm_bindgen::Error),
     #[error("JsValue error: {0:?}")]
     JsValue(wasm_bindgen::JsValue),
@@ -54,7 +56,9 @@ impl Client {
         let response =
             self.client.get(format!("{BACKEND}/events")).send().await?;
 
-        Ok(sse::events(response.bytes_stream()).map(|event| {
+        // No limit: a view has the whole conversation, from our own backend
+        let events = sse::Parser::with_limit(usize::MAX);
+        Ok(events.events(response.bytes_stream()).map(|event| {
             let event = event?;
             let val =
                 js_sys::JSON::parse(&event.data).map_err(Error::JsValue)?;

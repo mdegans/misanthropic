@@ -227,20 +227,22 @@ impl Plan {
 }
 
 impl Prompt {
-    /// Check this request's `cache_control` markers against the rules
-    /// Anthropic rejects a request for (see [`CacheError`]): one per tool
-    /// result or document, on it or on one block of its content (which counts
-    /// as its own); none on a deferred tool; at most 4, counting the
-    /// automatic slot; no 1-hour
-    /// marker after a 5-minute one, in `tools` → `system` → `messages`
-    /// order with the automatic slot last; and an automatic slot landing on
-    /// a marked block matches its TTL.
+    /// Check this request's `cache_control` markers against the rules Anthropic
+    /// rejects a request for (see [`CacheError`]): one per tool result or
+    /// document, on it or on one block of its content (which counts as its
+    /// own), and one per [tool addition], on it or in its definition; none on a
+    /// deferred tool or in a [turn-scoped] message; at most 4, counting the
+    /// automatic slot; no 1-hour marker after a 5-minute one, in `tools` →
+    /// `system` → `messages` order with the automatic slot last; and an
+    /// automatic slot landing on a marked block matches its TTL.
     ///
     /// The placement methods never build a request that fails this, but
     /// markers set by hand (or [`Block::cache_with`], or a pushed message)
     /// can; [`Chat`](crate::Chat) checks before every request.
     ///
     /// [`Block::cache_with`]: super::message::Block::cache_with
+    /// [tool addition]: super::message::Block::ToolAddition
+    /// [turn-scoped]: super::message::RoleMessage::is_turn_scoped
     pub fn check_cache(&self) -> Result<(), CacheError> {
         if let Some(error) = self.misplaced().next() {
             return Err(error);
@@ -248,7 +250,8 @@ impl Prompt {
         let marks = self.marks();
         if let Some(mark) = marks.iter().find(|mark| {
             mark.message()
-                .is_some_and(|m| self.messages[m].is_turn_scoped())
+                .and_then(|m| self.messages.get(m))
+                .is_some_and(|message| message.is_turn_scoped())
         }) {
             return Err(CacheError::TurnScoped { at: mark.at });
         }
@@ -469,6 +472,7 @@ impl Prompt {
             marks.iter().map(|mark| mark.at).collect();
         for &at in &fresh {
             let mark = Mark { at, hour };
+            // In range: `Ok` has the index of the mark it found.
             match marks.binary_search_by_key(&at, |mark| mark.at) {
                 Ok(i) => marks[i] = mark,
                 Err(i) => marks.insert(i, mark),
@@ -1236,18 +1240,18 @@ mod tests {
             for system in [0, 1, 2] {
                 let mut prompt = prompt(&vec![five(); system], &[]);
                 for turn in ["Hi.", "Hello.", "Search."] {
-                    prompt.seat((Role::User, turn), &mut vec![]).unwrap();
+                    prompt.seat((Role::User, turn)).unwrap();
                     if turn != "Search." {
                         let reply = (Role::Assistant, "Ok.");
-                        prompt.seat(reply, &mut vec![]).unwrap();
+                        prompt.seat(reply).unwrap();
                         prompt.cache_windowed(2);
                     }
                 }
-                prompt.seat(assistant(paused.clone()), &mut vec![]).unwrap();
+                prompt.seat(assistant(paused.clone())).unwrap();
                 prompt.cache_windowed(2);
                 assert!(prompt.messages[5].content.is_cached_at_end());
 
-                prompt.seat(assistant(rest.clone()), &mut vec![]).unwrap();
+                prompt.seat(assistant(rest.clone())).unwrap();
                 prompt.cache_windowed(2);
                 let turn = &prompt.messages[5].content;
                 assert_eq!(turn.len(), 3);

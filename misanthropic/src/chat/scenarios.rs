@@ -983,6 +983,112 @@ fn run_mock(row: Row) {
     }
 }
 
+/// [`Chat::fresh_container`] leaves the container once, where a user turn
+/// starts, and keeps the skills.
+#[test]
+fn a_fresh_container_starts_with_a_user_turn() {
+    let called = || {
+        let turn: Message = ptc().build().inner.into();
+        let results: Vec<Block> = turn
+            .tool_uses()
+            .map(|call| call.result("42").into())
+            .collect();
+        Prompt::user("go")
+            .add_message(turn)
+            .unwrap()
+            .add_message((Role::User, Content(results)))
+            .unwrap()
+    };
+    let done = || in_container(mock::text("ok"), "container_1");
+    let (old, new) = (Some("container_0"), Some("container_1"));
+    for (what, prompt, first, beats, want) in [
+        // Every turn after the first is in the one it got.
+        ("a beat", Prompt::default(), done(), 2, [None, new]),
+        (
+            "a seeded user turn",
+            Prompt::user("go"),
+            done(),
+            1,
+            [None, new],
+        ),
+        // The turn that isn't over keeps the old one.
+        ("a call's results", called(), ptc_done(), 1, [old, None]),
+    ] {
+        let mock = MockTransport::new().then(first).then(done());
+        let transport = Checked::new(Arc::new(mock));
+        let prompt =
+            prompt.container(Skill::anthropic("xlsx")).max_tokens(1000);
+        let mut prompt = prompt;
+        prompt.container.as_mut().unwrap().id = Some("container_0".into());
+
+        let mut left = beats;
+        let next_beat = async |_: &mut ()| {
+            let beat = Message::from((Role::User, "go on"));
+            let more = left > 0;
+            left -= usize::from(more);
+            Ok::<_, BoxError>(more.then(|| vec![beat]))
+        };
+        let chat = Chat::new(transport.clone(), prompt, ToolBox::new())
+            .fresh_container();
+        futures::executor::block_on(chat.run((), next_beat)).unwrap();
+
+        let log = transport.log();
+        let asked: Vec<_> = log
+            .sent
+            .iter()
+            .map(|sent| sent.container.as_ref().unwrap())
+            .collect();
+        let ids: Vec<_> = asked.iter().map(|c| c.id.as_deref()).collect();
+        assert_eq!(ids, want, "{what}");
+        for container in asked {
+            assert_eq!(container.skills, [Skill::anthropic("xlsx")], "{what}");
+        }
+    }
+}
+
+/// A beat merged into the results a budget hand-back made up doesn't start a
+/// turn: they answer a programmatic call, and need its container.
+#[test]
+fn a_fresh_container_waits_for_answered_calls() {
+    let turn: Message = ptc().build().inner.into();
+    let results: Vec<Block> = turn
+        .tool_uses()
+        .map(|call| call.result("42").into())
+        .collect();
+    let prompt = Prompt::user("go")
+        .add_message(turn)
+        .unwrap()
+        .add_message((Role::User, Content(results)))
+        .unwrap()
+        .container("container_0");
+    let mock = MockTransport::new()
+        .then(in_container(ptc_resumed(), "container_1"))
+        .then(ptc_done())
+        .then(mock::text("ok"));
+    let transport = Checked::new(Arc::new(mock));
+
+    let mut left = 2;
+    let next_beat = async |_: &mut ()| {
+        let more = left > 0;
+        left -= usize::from(more);
+        let beat = Message::from((Role::User, "go on"));
+        Ok::<_, BoxError>(more.then(|| vec![beat]))
+    };
+    let chat = Chat::new(transport.clone(), prompt, ToolBox::new())
+        .max_consecutive_tool_calls(0)
+        .on_budget_exhausted(BudgetPolicy::HandBack)
+        .fresh_container();
+    futures::executor::block_on(chat.run((), next_beat)).unwrap();
+
+    let log = transport.log();
+    let sent: Vec<_> = log
+        .sent
+        .iter()
+        .map(|sent| sent.container.as_ref()?.id.as_deref())
+        .collect();
+    assert_eq!(sent, [Some("container_0"), Some("container_1"), None]);
+}
+
 /// Every row passes, reported together.
 #[test]
 fn scenarios() {
@@ -1442,7 +1548,7 @@ fn rows() -> Vec<Row> {
                 assert!(sent_container(run, 2).is_some());
             }),
         // A plain pause goes on in its container, whichever was asked for,
-        // and a turn that is over leaves the prompt's alone.
+        // and so does the turn after it.
         row("pause_keeps_its_container")
             .prompt(|p| p.container("container_0"))
             .beats(["go", "next"])
@@ -1458,9 +1564,34 @@ fn rows() -> Vec<Row> {
                     [
                         Some("container_0"),
                         Some("container_1"),
-                        Some("container_1")
+                        Some("container_2")
                     ]
                 );
+            }),
+        // Code that ran in a single response: its files are there next turn.
+        row("a_finished_turn_keeps_its_container")
+            .beats(["go", "next", "and on"])
+            .reply(in_container(mock::text("done"), "container_1"))
+            .reply(mock::text("no code this time"))
+            .reply(mock::text("ok"))
+            .requests(3)
+            .roles("UAUAUA")
+            .extra(|run| {
+                let sent = [0, 1, 2].map(|n| sent_container(run, n));
+                let kept = Some("container_1");
+                assert_eq!(sent, [None, kept, kept]);
+            }),
+        // A budget's last word, too.
+        row("a_final_word_keeps_its_container")
+            .budget(0, FinalWord)
+            .beats(["go", "next"])
+            .reply(calls(&["a"]))
+            .reply(in_container(mock::text("done"), "container_1"))
+            .reply(mock::text("ok"))
+            .requests(3)
+            .roles("UAUAUA")
+            .extra(|run| {
+                assert_eq!(sent_container(run, 2), Some("container_1"));
             }),
         // A server call beside a client one waits for its result (captured):
         // the result goes back, and nothing with it.

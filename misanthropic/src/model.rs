@@ -59,14 +59,14 @@ impl Query {
 
     /// Start right after the model with this id. See
     /// [`page::Query::after`].
-    pub fn after(mut self, id: impl Into<Cow<'static, str>>) -> Self {
+    pub fn after(mut self, id: impl AsRef<str>) -> Self {
         self.page = self.page.after(id);
         self
     }
 
     /// End right before the model with this id. See
     /// [`page::Query::before`].
-    pub fn before(mut self, id: impl Into<Cow<'static, str>>) -> Self {
+    pub fn before(mut self, id: impl AsRef<str>) -> Self {
         self.page = self.page.before(id);
         self
     }
@@ -352,7 +352,7 @@ pub enum Line {
     Mythos,
     /// A line this crate doesn't know, by its wire name.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 impl Line {
@@ -364,7 +364,7 @@ impl Line {
             Self::Opus => "opus",
             Self::Fable => "fable",
             Self::Mythos => "mythos",
-            Self::Custom(name) => name,
+            Self::Other(name) => name,
         }
     }
 }
@@ -399,7 +399,7 @@ pub enum Lifecycle {
     Retired,
     /// A stage this crate doesn't know, by its wire name.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 impl Lifecycle {
@@ -409,7 +409,7 @@ impl Lifecycle {
             Self::Active => "active",
             Self::Deprecated => "deprecated",
             Self::Retired => "retired",
-            Self::Custom(name) => name,
+            Self::Other(name) => name,
         }
     }
 }
@@ -503,9 +503,10 @@ fn map_satisfies<K: Ord>(
 /// What a [`ModelInfo`] supports, from the `capabilities` field of the
 /// `/v1/models` response.
 ///
-/// Every field defaults to unsupported when absent, and unknown future
+/// Every field defaults to unsupported (or, for
+/// [`compaction`](Self::compaction), unstated) when absent, and unknown future
 /// capabilities are ignored on deserialization — mirroring the forward-compat
-/// stance of [`Model::Custom`].
+/// stance of [`Model::Other`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -649,7 +650,7 @@ impl ContextManagement {
 /// capability.
 ///
 /// The API reports a flag per level (`low`, `medium`, `high`, `xhigh`,
-/// `max`), kept as an untyped map so new levels don't break parsing.
+/// `max`), kept as a map so new levels don't break parsing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -658,7 +659,7 @@ pub struct EffortSupport {
     #[serde(default)]
     pub supported: bool,
     /// Supported levels, keyed by [`Effort`]. Levels this crate doesn't know
-    /// land in [`Effort::Custom`] rather than breaking the parse.
+    /// land in [`Effort::Other`] rather than breaking the parse.
     #[serde(flatten)]
     pub levels: BTreeMap<Effort, Capability>,
 }
@@ -736,27 +737,32 @@ impl ThinkingSupport {
 pub enum Model {
     /// Anthropic model.
     Anthropic(Id),
-    /// Custom model id.
-    Custom(Cow<'static, str>),
+    /// A model this crate has no [`Id`] for, by its name: a newer one, or one
+    /// of another server.
+    Other(Cow<'static, str>),
 }
 
 impl Model {
     /// The model's wire id — the canonical string the API expects (e.g.
     /// `claude-opus-4-8`). For a known [`Anthropic`](Self::Anthropic) model this
-    /// delegates to [`Id::name`]; for a [`Custom`](Self::Custom) model it is the
+    /// delegates to [`Id::name`]; for a [`Other`](Self::Other) model it is the
     /// caller-provided string verbatim.
     pub fn name(&self) -> &str {
         match self {
             Model::Anthropic(id) => id.name(),
-            Model::Custom(name) => name,
+            Model::Other(name) => name,
         }
     }
 
     /// Whether this model accepts a mid-conversation [`System`] turn — a
     /// [`Role::System`] message *within* the `messages` array, distinct from the
-    /// top-level [`Prompt::system`] field. Hard-gated to [`Opus48`](Id::Opus48)
-    /// and later; a [`Custom`](Self::Custom) model is treated conservatively as
-    /// unsupported.
+    /// top-level [`Prompt::system`] field. `true` only for the models seen to
+    /// honor one: [`Opus48`](Id::Opus48), [`Fable5`](Id::Fable5),
+    /// [`Mythos5`](Id::Mythos5), and Opus 5, Haiku 5.5, and the later Opus,
+    /// Sonnet and Fable models, but not Sonnet 5. It is `false` for
+    /// [`Other`](Self::Other), and for newer models that Anthropic documents
+    /// as supported but that aren't verified here yet. More models may return
+    /// `true` in a later release.
     ///
     /// Used by [`Prompt::resolve_role`](crate::Prompt::resolve_role) to seat a
     /// pushed [`Notification`](crate::tool::Notification) at a role the model
@@ -777,15 +783,28 @@ impl Model {
         // detect that, so this gate is the only thing standing between a
         // caller and an instruction that vanishes.
         //
-        // Fable/Mythos 5.2, Opus 5.5/5.6, Sonnet 5.5 and Haiku 5.5 are
-        // listed as supported by Anthropic's docs
-        // (build-with-claude/mid-conversation-system-messages, 2026-12-22)
-        // but not yet verified live, so they stay out until probed: a false
-        // `true` loses an instruction silently, a false `false` only seats
-        // it as a user turn.
+        // Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5.6, and Fable 5.1 and
+        // 5.2 verified live 2026-12-30: each honored the turn 3 times of 3,
+        // where Sonnet 5, asked the same, ignored one.
+        //
+        // Mythos 5.1 and 5.2 aren't verified, so they stay out until probed: a
+        // false `true` loses an instruction silently, a false `false` only
+        // seats it as a user turn.
         matches!(
             self,
-            Model::Anthropic(Id::Opus48 | Id::Opus5 | Id::Fable5 | Id::Mythos5)
+            Model::Anthropic(
+                Id::Opus48
+                    | Id::Opus5
+                    | Id::Opus55
+                    | Id::Opus56
+                    | Id::Sonnet55
+                    | Id::Sonnet56
+                    | Id::Haiku55
+                    | Id::Fable5
+                    | Id::Fable51
+                    | Id::Fable52
+                    | Id::Mythos5
+            )
         )
     }
 
@@ -832,7 +851,7 @@ where
         let name = name.into();
         let id: Result<Id, serde::de::value::Error> =
             Id::deserialize(name.as_ref().into_deserializer());
-        id.map_or(Model::Custom(name), Model::Anthropic)
+        id.map_or(Model::Other(name), Model::Anthropic)
     }
 }
 
@@ -846,7 +865,7 @@ impl PartialEq<Id> for Model {
     fn eq(&self, other: &Id) -> bool {
         match self {
             Model::Anthropic(model) => model == other,
-            Model::Custom(s) => s.as_ref() == other.name(),
+            Model::Other(s) => s.as_ref() == other.name(),
         }
     }
 }
@@ -858,7 +877,7 @@ where
     fn eq(&self, other: &S) -> bool {
         match self {
             Model::Anthropic(model) => model.name() == other.as_ref(),
-            Model::Custom(s) => s.as_ref() == other.as_ref(),
+            Model::Other(s) => s.as_ref() == other.as_ref(),
         }
     }
 }
@@ -895,91 +914,91 @@ pub enum Id {
     // `test/data/models/list.response.json`.
     /// Sonnet 3.7 (latest). Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-7-sonnet-latest")]
     Sonnet37,
     /// Sonnet 3.7 2025-02-19. Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-7-sonnet-20250219")]
     Sonnet37_20250219,
     /// Sonnet 3.5 (latest). Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-5-sonnet-latest")]
     Sonnet35,
     /// Sonnet 3.5 2024-06-20. Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-5-sonnet-20240620")]
     Sonnet35_20240620,
     /// Sonnet 3.5 2024-10-22. Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-5-sonnet-20241022")]
     Sonnet35_20241022,
     /// Opus 3.0 (latest). Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-opus-latest")]
     Opus30,
     /// Opus 3.0 2024-02-29. Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-opus-20240229")]
     Opus30_20240229,
     /// Haiku 3.5 (latest). Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-5-haiku-latest")]
     Haiku35,
     /// Haiku 3.5 2024-10-22. Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-3-5-haiku-20241022")]
     Haiku35_20241022,
     /// Haiku 3.0 2024-03-07. Retired.
     #[deprecated(
-        since = "1.0.0-alpha.36",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(
         rename = "claude-3-haiku-20240307",
@@ -988,24 +1007,21 @@ pub enum Id {
     Haiku30,
 
     // ── Claude 4.x ───────────────────────────────────────────────────────
-    /// Opus 4.1 2025-08-05. Retired from Anthropic's first-party API
-    /// (2026-08) — later Opus releases (and Fable) supersede it at lower
-    /// cost. Third-party hosts (Bedrock, Vertex) may still serve it under
-    /// this wire id; reach one via [`Client::base_url`](crate::Client::base_url).
+    /// Opus 4.1 2025-08-05. Retired on Anthropic's API (2026-08-05).
     #[deprecated(
-        since = "1.0.0-alpha.16",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-opus-4-1-20250805")]
     Opus41_20250805,
-    /// Opus 4.1 (latest). Retired — see [`Id::Opus41_20250805`].
+    /// Opus 4.1 (latest). Retired.
     #[deprecated(
-        since = "1.0.0-alpha.16",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-opus-4-1")]
     Opus41,
@@ -1016,31 +1032,31 @@ pub enum Id {
     #[default]
     #[serde(rename = "claude-haiku-4-5")]
     Haiku45,
-    /// Sonnet 4.5 2025-09-29. Retired from Anthropic's first-party API
-    /// (2026-11-30); Sonnet 5.5 is the recommended replacement. Third-party
-    /// hosts (Bedrock) may still serve it; reach one via
-    /// [`Client::base_url`](crate::Client::base_url).
+    /// Sonnet 4.5 2025-09-29. Retired on Anthropic's API (2026-11-30);
+    /// Anthropic recommends [`Sonnet56`](Self::Sonnet56) in its place.
     #[deprecated(
-        since = "1.0.0-alpha.27",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-sonnet-4-5-20250929")]
     Sonnet45_20250929,
-    /// Sonnet 4.5 (latest). Retired — see [`Id::Sonnet45_20250929`].
+    /// Sonnet 4.5 (latest). Retired.
     #[deprecated(
-        since = "1.0.0-alpha.27",
-        note = "retired from Anthropic's first-party API; will be removed \
-                in 2.0. Third-party hosts may still serve this id via a \
-                custom Client::base_url."
+        since = "1.0.0",
+        note = "retired on Anthropic's API. Another platform may still serve \
+                the model: pass its id there as a string, as the spelling \
+                may differ"
     )]
     #[serde(rename = "claude-sonnet-4-5")]
     Sonnet45,
-    /// Opus 4.5 2025-11-01
+    /// Opus 4.5 2025-11-01. Deprecated: Anthropic retires it on 2027-01-22,
+    /// and recommends [`Opus56`](Self::Opus56) or
+    /// [`Opus55`](Self::Opus55) in its place.
     #[serde(rename = "claude-opus-4-5-20251101")]
     Opus45_20251101,
-    /// Opus 4.5 (latest)
+    /// Opus 4.5 (latest). Deprecated, as [`Self::Opus45_20251101`] is.
     #[serde(rename = "claude-opus-4-5")]
     Opus45,
     /// Sonnet 4.6
@@ -1049,73 +1065,68 @@ pub enum Id {
     /// Opus 4.6
     #[serde(rename = "claude-opus-4-6")]
     Opus46,
-    /// Opus 4.7. Supports the 1M-token context window via the
-    /// `context-1m-2025-08-07` beta header — see `Client::beta`; there is
-    /// no separate wire id (Claude Code's `[1m]` suffix is UI notation).
+    /// Opus 4.7. 1M context, up to 128k output tokens. There is no separate
+    /// id for the context size: Claude Code's `[1m]` suffix is its own
+    /// notation.
     #[serde(rename = "claude-opus-4-7")]
     Opus47,
-    /// Opus 4.8 (latest flagship). First model to support
+    /// Opus 4.8. 1M context, up to 128k output tokens. The first model to
+    /// support
     /// [mid-conversation system messages](crate::prompt::message::Role::System).
-    /// 1M context via the `context-1m-2025-08-07` beta header.
     #[serde(rename = "claude-opus-4-8")]
     Opus48,
 
     // ── Claude 5.x ───────────────────────────────────────────────────────
-    /// Sonnet 5. 1M context default, up to 128k output tokens. Unlike the
-    /// rest of the 5.x line it does *not* support
-    /// [mid-conversation system messages](crate::prompt::message::Role::System).
+    /// Sonnet 5. 1M context, up to 128k output tokens. Unlike the rest of
+    /// the 5.x models it does *not* support
+    /// [mid-conversation system messages](crate::prompt::message::Role::System):
+    /// it ignores them, with no error.
     #[serde(rename = "claude-sonnet-5")]
     Sonnet5,
-    /// Opus 5. 1M context default, up to 128k output tokens. Supports
+    /// Opus 5. 1M context, up to 128k output tokens. Supports
     /// [mid-conversation system messages](crate::prompt::message::Role::System).
     #[serde(rename = "claude-opus-5")]
     Opus5,
     /// Fable 5 — the first Mythos-class model (above Opus in capability).
-    /// The 1M-token context window is the default (no beta header), with up
-    /// to 128k output tokens.
+    /// 1M context, up to 128k output tokens.
     #[serde(rename = "claude-fable-5")]
     Fable5,
     /// Mythos 5 — Fable 5 without the dual-use safety measures; available
-    /// only to approved organizations (account-gated). 1M context default.
+    /// only to approved organizations (account-gated). 1M context, up to 128k
+    /// output tokens.
     #[serde(rename = "claude-mythos-5")]
     Mythos5,
-    /// Opus 5.5. 1M context, up to 128k output tokens. Mid-conversation
-    /// system messages: documented, not yet verified live (see
-    /// [`Model::supports_system_role`]).
+    /// Opus 5.5. 1M context, up to 128k output tokens. Supports
+    /// [mid-conversation system messages](crate::prompt::message::Role::System).
     #[serde(rename = "claude-opus-5-5")]
     Opus55,
-    /// Sonnet 5.5. 1M context, up to 128k output tokens. Mid-conversation
-    /// system messages: documented, not yet verified live (see
-    /// [`Model::supports_system_role`]).
+    /// Sonnet 5.5. 1M context, up to 128k output tokens. Supports
+    /// [mid-conversation system messages](crate::prompt::message::Role::System).
     #[serde(rename = "claude-sonnet-5-5")]
     Sonnet55,
-    /// Haiku 5.5. 1M context, up to 128k output tokens. Mid-conversation
-    /// system messages: documented, not yet verified live (see
-    /// [`Model::supports_system_role`]).
+    /// Haiku 5.5. 1M context, up to 128k output tokens. Supports
+    /// [mid-conversation system messages](crate::prompt::message::Role::System).
     #[serde(rename = "claude-haiku-5-5")]
     Haiku55,
-    /// Fable 5.2. 1M context, up to 128k output tokens. Mid-conversation
-    /// system messages: documented, not yet verified live (see
-    /// [`Model::supports_system_role`]).
+    /// Fable 5.2. 1M context, up to 128k output tokens. Supports
+    /// [mid-conversation system messages](crate::prompt::message::Role::System).
     #[serde(rename = "claude-fable-5-2")]
     Fable52,
     /// Mythos 5.2 — Fable 5.2 for organizations verified through
-    /// Anthropic's verification programs (account-gated). 1M context.
+    /// Anthropic's verification programs (account-gated). 1M context, up to
+    /// 128k output tokens.
     #[serde(rename = "claude-mythos-5-2")]
     Mythos52,
-    /// Opus 5.6. 1M context, up to 128k output tokens. Mid-conversation
-    /// system messages: documented, not yet verified live (see
-    /// [`Model::supports_system_role`]).
+    /// Opus 5.6. 1M context, up to 128k output tokens. Supports
+    /// [mid-conversation system messages](crate::prompt::message::Role::System).
     #[serde(rename = "claude-opus-5-6")]
     Opus56,
-    /// Sonnet 5.6. 1M context, up to 128k output tokens. Mid-conversation
-    /// system messages: not yet verified live (see
-    /// [`Model::supports_system_role`]).
+    /// Sonnet 5.6. 1M context, up to 128k output tokens. Supports
+    /// [mid-conversation system messages](crate::prompt::message::Role::System).
     #[serde(rename = "claude-sonnet-5-6")]
     Sonnet56,
-    /// Fable 5.1. 1M context, up to 128k output tokens. Mid-conversation
-    /// system messages: documented, not yet verified live (see
-    /// [`Model::supports_system_role`]).
+    /// Fable 5.1. 1M context, up to 128k output tokens. Supports
+    /// [mid-conversation system messages](crate::prompt::message::Role::System).
     #[serde(rename = "claude-fable-5-1")]
     Fable51,
     /// Mythos 5.1 — Fable 5.1 for approved organizations (account-gated).
@@ -1336,8 +1347,8 @@ mod tests {
         assert_eq!(models.first_id.as_deref(), Some(models[0].id.name()));
         for info in &models {
             assert!(matches!(info.id, Model::Anthropic(_)), "{}", info.id);
-            assert!(!matches!(info.line, None | Some(Line::Custom(_))));
-            assert!(!matches!(info.lifecycle, Lifecycle::Custom(_)));
+            assert!(!matches!(info.line, None | Some(Line::Other(_))));
+            assert!(!matches!(info.lifecycle, Lifecycle::Other(_)));
         }
 
         let find = |id: Id| models.iter().find(|m| m.id == id).unwrap();
@@ -1458,12 +1469,12 @@ mod tests {
     #[test]
     fn unknown_lines_and_stages_round_trip() {
         let saga: Line = crate::utils::roundtrip(r#""saga""#);
-        assert_eq!(saga, Line::Custom("saga".into()));
+        assert_eq!(saga, Line::Other("saga".into()));
         assert_eq!(saga.to_string(), "saga");
         let opus: Line = crate::utils::roundtrip(r#""opus""#);
         assert_eq!(opus, Line::Opus);
         let stage: Lifecycle = crate::utils::roundtrip(r#""preview""#);
-        assert_eq!(stage, Lifecycle::Custom("preview".into()));
+        assert_eq!(stage, Lifecycle::Other("preview".into()));
         for stage in [
             Lifecycle::Active,
             Lifecycle::Deprecated,
@@ -1672,14 +1683,14 @@ mod tests {
 
             // PartialEq<S: AsRef<str>> for Model
             assert_eq!(anthropic, wire, "Anthropic({id:?}) == {wire:?}");
-            // PartialEq<Id> for Model, exercised via a Custom carrying the wire
-            // id — `Model::from` would normalize it, so build Custom directly.
+            // PartialEq<Id> for Model, exercised via an Other carrying the wire
+            // id — `Model::from` would normalize it, so build Other directly.
             assert_eq!(
-                Model::Custom(wire.into()),
+                Model::Other(wire.into()),
                 id,
-                "Custom({wire:?}) == {id:?}"
+                "Other({wire:?}) == {id:?}"
             );
-            // The wire string parses back to the known variant (not Custom).
+            // The wire string parses back to the known variant (not Other).
             assert_eq!(Model::from(wire), anthropic, "from({wire:?})");
         }
     }
@@ -1688,7 +1699,7 @@ mod tests {
     #[test]
     fn a_name_json_would_escape_is_kept() {
         for name in ["", "a\"b", r"a\b", r"a\n", "a\nb\0", "llama3:8b"] {
-            assert_eq!(Model::from(name), Model::Custom(name.into()));
+            assert_eq!(Model::from(name), Model::Other(name.into()));
         }
     }
 

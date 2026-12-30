@@ -151,7 +151,8 @@ macro_rules! tagged_or_other {
                 use serde::de::Error;
 
                 let value = serde_json::Value::deserialize(deserializer)?;
-                $(if value["type"] == $refused {
+                // Can't panic: a `Value` gives `Null` for a key it lacks.
+                $(if value.get("type").is_some_and(|kind| kind == $refused) {
                     return Err(D::Error::custom(concat!(
                         "`", $refused, "` is not a `", $remote, "` type"
                     )));
@@ -313,6 +314,8 @@ impl UnknownBlock {
 
     /// Write `cache_control` into the object.
     pub(crate) fn cache_with(&mut self, cache_control: CacheControl) {
+        // Can't panic: unit variants and strings, with no map or number that
+        // could fail.
         let value = serde_json::to_value(&cache_control)
             .expect("a `CacheControl` is plain JSON");
         self.object.0.insert("cache_control".into(), value);
@@ -722,7 +725,7 @@ mod tests {
         assert!(reply.disposition().is_done());
 
         let mut prompt = Prompt::user("Hello?");
-        prompt.seat(reply, &mut vec![]).unwrap();
+        prompt.seat(reply).unwrap();
         assert!(prompt.has_unknown());
         // In a user turn and in a tool result as well.
         prompt
@@ -1537,7 +1540,7 @@ mod tests {
         }
 
         let mut prompt = Prompt::user("Hello?");
-        refused(prompt.seat(reply.clone(), &mut vec![]));
+        refused(prompt.seat(reply.clone()));
         refused(prompt.push_message(reply.clone()));
         refused(prompt.push_messages([Message::from(reply.clone())]));
         refused(prompt.clone().add_message(reply.clone()));
@@ -1545,7 +1548,7 @@ mod tests {
         // In a tool result, and merged into a turn of the same role.
         let blocks = reply.inner.content.clone();
         let result = crate::tool::Result::new("toolu_1", blocks);
-        refused(prompt.seat((Role::User, result), &mut vec![]));
+        refused(prompt.seat((Role::User, result)));
 
         // One that is there already (streamed onto it) stops the next turn.
         prompt.extend(Stream::replay(&jsonl)).await.unwrap();

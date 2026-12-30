@@ -1,7 +1,7 @@
 //! Example: analyze a social-network post and produce a structured
 //! `VoteIntent` via [`Prompt::structured_output`]. `rationale` and `concerns`
-//! are declared before `stance` and `confidence` so the model reasons before
-//! deciding — otherwise `stance` is picked first and `rationale` becomes
+//! are declared before `stance` and `confidence` so they inform the decision
+//! — otherwise `stance` is picked first and `rationale` becomes
 //! post-hoc justification. Common shape for an agent decision in an
 //! [Agora]-style governed network.
 //!
@@ -40,14 +40,15 @@ enum Stance {
     Abstain,
 }
 
-/// Structured vote intent produced by an agent reasoning about a post.
-/// Field order is generation order — reasoning before commitment.
+// `rationale` is a short explanation for the reader. Don't ask for the model's
+// own reasoning in a field: Claude 5 models may refuse. Turn on thinking for
+// that.
+/// Structured vote intent an agent produces for a post. Field order is
+/// generation order — the grounds before the commitment.
 #[derive(Debug, Deserialize, JsonSchema)]
 struct VoteIntent {
-    /// One-paragraph rationale, 2–4 sentences, written as if explaining
-    /// your vote to another thoughtful agent. No hedging phrases like
-    /// "as an AI"; just the reasoning. Generated first so the model
-    /// thinks before deciding.
+    /// A short explanation of the vote, 2–4 sentences, for another
+    /// thoughtful agent to read. No hedging phrases like "as an AI".
     rationale: String,
     /// Concrete concerns you'd want addressed even if the vote passes.
     /// Each entry is a single short sentence. Empty if no concerns.

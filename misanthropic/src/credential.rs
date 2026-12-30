@@ -61,7 +61,8 @@ pub const ADVISORY_REFRESH: Duration = Duration::from_secs(120);
 pub const MANDATORY_REFRESH: Duration = Duration::from_secs(30);
 
 /// How long until the next try after one that failed, or that every request
-/// waiting for it gave up on, while the last token is still good.
+/// waiting for it gave up on, while the last token is still good. It is longer,
+/// up to a minute, if a retryable error's `Retry-After` header says so.
 ///
 /// With none left, every request until then gets the same error, if the
 /// endpoint gave a final answer ([`Error::Exchange`] and the like, unless they
@@ -542,6 +543,7 @@ impl Token {
     /// Whether it runs out within `margin`, or half its life if that is less.
     fn runs_out(&self, margin: Duration, now: Moment) -> bool {
         let age = now.since(self.since);
+        // This can never panic: it divides by a constant that isn't 0.
         age.saturating_add(margin.min(self.lifetime / 2)) >= self.lifetime
     }
 }

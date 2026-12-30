@@ -51,7 +51,7 @@ use super::{MethodDef, Tool, Use};
 #[cfg(all(feature = "bash-container", not(target_arch = "wasm32")))]
 pub mod docker;
 #[cfg(all(feature = "bash-container", not(target_arch = "wasm32")))]
-pub use docker::{DockerSandbox, HomeFs, Network};
+pub use docker::{DockerSandbox, HomeFs, Network, UnknownHomeFs};
 /// Re-exported for [`DockerSandbox::home_id`].
 #[cfg(all(feature = "bash-container", not(target_arch = "wasm32")))]
 pub use uuid::Uuid;
@@ -77,7 +77,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 ///
 /// A known/unknown union (à la [`model::Model`]/[`Caller`]): commands this crate
 /// types land in [`Known`]; anything else round-trips through
-/// [`Unknown`](Command::Unknown) rather than failing to deserialize a live
+/// [`Other`](Command::Other) rather than failing to deserialize a live
 /// response.
 ///
 /// [`model::Model`]: crate::model::Model
@@ -92,7 +92,7 @@ pub enum Command {
     #[from]
     Known(Known),
     /// An unrecognized command, kept verbatim so it round-trips.
-    Unknown {
+    Other {
         /// The raw fields of the command.
         #[serde(flatten)]
         rest: serde_json::Map<String, serde_json::Value>,
@@ -116,16 +116,19 @@ pub enum Command {
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum Known {
-    /// Reset the session: stop its background jobs and return to the default
-    /// working directory. `{"restart": true}`; a `false` is no restart, and
-    /// leaves the `command` beside it to [`Run`](Known::Run).
+    /// Reset the session: stop its background jobs and whatever else its
+    /// commands left running (but for what a command put in a session of its
+    /// own with `setsid`), and return to the default working directory.
+    /// `{"restart": true}`; a `false` is no restart, and leaves the
+    /// `command` beside it to [`Run`](Known::Run).
     Restart {
         /// Always `true`; restart the bash session.
         #[serde(deserialize_with = "only_true")]
         restart: bool,
     },
-    /// Check on a background job started with `background: true`, returning its
-    /// output so far and whether it is still running. `{"poll": <job id>}`.
+    /// Check on a background job started with `background: true`, returning
+    /// its new output since the last check and whether it is still running.
+    /// `{"poll": <job id>}`.
     Poll {
         /// The job id to poll.
         poll: u64,
@@ -144,7 +147,7 @@ pub enum Known {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         background: Option<bool>,
         /// Kill the command (and report a timeout) if it runs longer than this
-        /// many seconds. (Rich def only.)
+        /// many seconds. 0 is no limit, as is leaving it out. (Rich def only.)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
     },
@@ -182,6 +185,7 @@ impl TryFrom<serde_json::Value> for Command {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Reply {
     /// The startup handshake (no request id). Disambiguated by its `ready` key.
     Ready {
@@ -199,6 +203,7 @@ pub enum Reply {
 /// The `bashd` startup handshake — the first [`Reply`] line.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[non_exhaustive]
 pub struct Ready {
     /// The daemon's [`PROTOCOL_VERSION`]; the host refuses a mismatch.
     pub protocol: u32,
@@ -208,6 +213,24 @@ pub struct Ready {
     pub shell: String,
     /// Whether the daemon persists the working directory across commands.
     pub persist_cwd: bool,
+}
+
+impl Ready {
+    /// The handshake of a daemon or sandbox that speaks this
+    /// [`PROTOCOL_VERSION`]: its own version, the shell it drives, and whether
+    /// it keeps the working directory from one command to the next.
+    pub fn new(
+        bashd: impl Into<Cow<'static, str>>,
+        shell: impl Into<String>,
+        persist_cwd: bool,
+    ) -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            bashd: bashd.into(),
+            shell: shell.into(),
+            persist_cwd,
+        }
+    }
 }
 
 /// Which stream a [`Chunk`] of output came from.
@@ -224,6 +247,7 @@ pub enum Stream {
 /// A chunk of a command's streamed output.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[non_exhaustive]
 pub struct Chunk {
     /// The `Request::id` this output belongs to.
     pub id: u64,
@@ -234,9 +258,47 @@ pub struct Chunk {
     pub data: String,
 }
 
-/// The terminal result of a `Request`.
+impl Chunk {
+    /// Output `data` of request `id`, from `stream`.
+    pub fn new(id: u64, stream: Stream, data: impl Into<String>) -> Self {
+        Self {
+            id,
+            stream,
+            data: data.into(),
+        }
+    }
+}
+
+/// A setter per field, for who makes one: a daemon, a [`BashSandbox`], a test.
+macro_rules! setters {
+    ($of:ident { $($field:ident: $type:ty),* $(,)? }) => {
+        impl $of {
+            $(
+                #[doc = concat!(
+                    "Set [`", stringify!($field),
+                    "`](Self#structfield.", stringify!($field), ")."
+                )]
+                pub fn $field(mut self, $field: impl Into<$type>) -> Self {
+                    self.$field = $field.into();
+                    self
+                }
+            )*
+        }
+    };
+}
+
+/// The terminal result of a `Request`. Make one from the [`Default`], of no
+/// job and with nothing set, and its setters.
+///
+/// ```
+/// use misanthropic::tool::bash::Outcome;
+///
+/// let outcome = Outcome::default().job(7).running(true);
+/// assert_eq!(outcome.job, Some(7));
+/// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[non_exhaustive]
 pub struct Outcome {
     /// The `Request::id` this is the outcome of.
     pub id: u64,
@@ -266,14 +328,37 @@ pub struct Outcome {
     pub error: Option<ProtocolError>,
 }
 
+setters!(Outcome {
+    id: u64,
+    exit: Option<i32>,
+    running: bool,
+    timed_out: bool,
+    truncated: bool,
+    job: Option<u64>,
+    advice: Option<String>,
+    cursor: Option<u64>,
+    error: Option<ProtocolError>,
+});
+
 /// A `bashd` op-level failure, carried on an [`Outcome`].
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[non_exhaustive]
 pub struct ProtocolError {
     /// The kind of failure.
     pub kind: ErrorKind,
     /// A human/model-readable message.
     pub message: String,
+}
+
+impl ProtocolError {
+    /// A failure of this kind, and what to say of it.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
 }
 
 /// The kind of a [`ProtocolError`]. A known/unknown union so a newer daemon's
@@ -313,7 +398,7 @@ pub enum ErrorKind {
 // - `GET /jobs/{id}/wait` → like a poll, but the stream *follows* the job to
 //                           completion (soft `?timeout=` → terminal
 //                           `running: true`).
-// - `POST /jobs/{id}/kill`→ signal the job's group (TERM→grace→KILL).
+// - `POST /jobs/{id}/kill`→ signal the job's session (TERM→grace→KILL).
 // ---------------------------------------------------------------------------
 
 /// SSE `event:` names on the streaming endpoints. The host matches on these to
@@ -355,8 +440,18 @@ pub struct TlsServerMaterial {
 /// A host-side aggregate of one command's result: streamed [`Chunk`]s merged
 /// into `stdout`/`stderr` plus the terminal [`Outcome`]'s flags. This is what a
 /// [`BashSandbox`] hands back; [`BashTool`] renders it for the model.
+///
+/// Make one from the [`Default`], which is empty, and its setters:
+///
+/// ```
+/// use misanthropic::tool::bash::ExecResult;
+///
+/// let result = ExecResult::default().stdout("No such file\n").exit(2);
+/// assert_eq!(result.render(), "No such file\n(exit code: 2)");
+/// ```
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
+#[non_exhaustive]
 pub struct ExecResult {
     /// Merged standard output.
     pub stdout: String,
@@ -381,11 +476,27 @@ pub struct ExecResult {
     pub cursor: Option<u64>,
 }
 
+setters!(ExecResult {
+    stdout: String,
+    stderr: String,
+    exit: Option<i32>,
+    running: bool,
+    timed_out: bool,
+    truncated: bool,
+    job: Option<u64>,
+    advice: Option<String>,
+    cursor: Option<u64>,
+});
+
 impl ExecResult {
     /// Render this result as the single model-facing string a bash `tool_use`
     /// expects: stdout, then stderr, then any truncation/timeout/exit/advice
     /// notes. A [`running`](Self::running) one is the receipt of a background
-    /// job just started; for a look at one, see [`render_poll`].
+    /// job just started; for a look at one, by [`poll`](BashSandbox::poll) or
+    /// [`wait`](BashSandbox::wait), see [`render_poll`].
+    ///
+    /// Nothing is cut here: the model gets all the sandbox returned, which from
+    /// a `DockerSandbox` can be 10 MiB.
     ///
     /// [`render_poll`]: Self::render_poll
     pub fn render(&self) -> String {
@@ -408,8 +519,9 @@ impl ExecResult {
         out
     }
 
-    /// Render a look at background job `job` ([`BashSandbox::poll`]): the new
-    /// output, then whether the job is still running or how it ended.
+    /// Render a look at background job `job` ([`BashSandbox::poll`] or
+    /// [`BashSandbox::wait`]): the new output, then whether the job is still
+    /// running or how it ended.
     pub fn render_poll(&self, job: u64) -> String {
         let mut out = self.output();
         let status = match self.running {
@@ -495,14 +607,14 @@ pub enum BashError {
 /// A place to run bash commands: a session backed by some sandbox
 /// (the reference one is `DockerSandbox`, behind `bash-container`).
 ///
-/// The lifecycle methods are where **host-side** concerns live — notably the
-/// home backup: [`start`](Self::start) restores it and [`teardown`](Self::teardown)
-/// snapshots it, and because that is *here* (not in `bashd`), a daemon crash
-/// can't lose the backup.
+/// The lifecycle methods are where **host-side** concerns live. A sandbox that
+/// backs up its home restores it in [`start`](Self::start) and snapshots it in
+/// [`teardown`](Self::teardown), where a daemon crash can't lose it.
+/// `DockerSandbox` makes no backup; its `home_id` keeps the home in a volume.
 #[async_trait::async_trait]
 pub trait BashSandbox: Send {
-    /// Provision/launch the sandbox, inject and start `bashd`, restore any home
-    /// backup, and complete the [`Ready`] handshake.
+    /// Provision/launch the sandbox, start `bashd`, restore a home backup if
+    /// the sandbox keeps one, and complete the [`Ready`] handshake.
     async fn start(&mut self) -> Result<Ready, BashError>;
 
     /// Run one [`Command`] in the session, returning the aggregated result. A
@@ -518,23 +630,26 @@ pub trait BashSandbox: Send {
     async fn poll(&mut self, job: u64) -> Result<ExecResult, BashError>;
 
     /// Block until a background job finishes (or the soft `timeout` elapses,
-    /// after which it returns the output so far with `running: true`).
+    /// after which it returns with `running: true`). The output is what is new
+    /// since the host's cursor, as for [`poll`](Self::poll).
     async fn wait(
         &mut self,
         job: u64,
         timeout: Option<Duration>,
     ) -> Result<ExecResult, BashError>;
 
-    /// Signal a background job's process group (TERM→grace→KILL). An error if
+    /// Signal a background job, with all it started but what it put in a
+    /// session of its own with `setsid` (TERM→grace→KILL). An error if
     /// the job has already ended, as nothing was signalled.
     async fn kill(&mut self, job: u64) -> Result<(), BashError>;
 
-    /// Reset the session (a fresh shell). At this layer `restart` may *also*
-    /// drop a borked home volume for a clean start.
+    /// Reset the session: what its commands left running stops, and the
+    /// working directory is the default one. Files stay, unless the sandbox
+    /// chooses to start with a clean home (`DockerSandbox` doesn't).
     async fn restart(&mut self) -> Result<(), BashError>;
 
-    /// Snapshot the home backup, then tear the sandbox down. Runs host-side, so
-    /// it happens regardless of the daemon's state.
+    /// Tear the sandbox down, after a snapshot of the home if it keeps a
+    /// backup. Runs host-side, so it happens regardless of the daemon's state.
     async fn teardown(&mut self) -> Result<(), BashError>;
 
     /// A future that resolves when background `job` finishes, over an
@@ -562,6 +677,11 @@ pub trait BashSandbox: Send {
 /// Drop it into a [`ToolBox`](super::ToolBox) like any other tool: it contributes
 /// the predefined [`Bash`](crate::tool::Bash) def (routed by the bare wire name
 /// `"bash"`) and dispatches the resulting `tool_use` back to itself.
+///
+/// That def takes no description, and models know the tool as one shell that
+/// lives on from command to command. So `on_init` adds a line to the system
+/// prompt that says what persists here: files, and the working directory only
+/// with [`Ready::persist_cwd`].
 pub struct BashTool<S: BashSandbox> {
     sandbox: S,
     def: MethodDef,
@@ -583,6 +703,43 @@ impl<S: BashSandbox> BashTool<S> {
     }
 }
 
+/// What [`BashTool`] tells the model about shell state, without
+/// [`Ready::persist_cwd`] and with it.
+const STATE_NOTES: [&str; 2] = [
+    "Each `bash` command runs in a fresh shell. Shell state (variables, \
+     functions and the working directory) doesn't persist between commands, \
+     so keep state in files.",
+    "Each `bash` command runs in a fresh shell. Shell state (variables and \
+     functions, but not the working directory) doesn't persist between \
+     commands, so keep state in files.",
+];
+
+/// Have `prompt`'s system prompt say, once, what persists. A resumed prompt
+/// has the line already: left as it is, unless the sandbox now differs.
+fn note_state(prompt: &mut crate::Prompt, persist_cwd: bool) {
+    use crate::prompt::message::{Block, Content};
+
+    let [no_cwd, cwd] = STATE_NOTES;
+    let (note, other) = match persist_cwd {
+        true => (cwd, no_cwd),
+        false => (no_cwd, cwd),
+    };
+    let system = prompt.system.get_or_insert_with(|| Content(vec![]));
+    let said = system.iter_mut().find_map(|block| match block {
+        Block::Text { text, .. } if **text == *note || **text == *other => {
+            Some(text)
+        }
+        _ => None,
+    });
+    match said {
+        Some(text) if **text == *note => {}
+        Some(text) => *text = note.into(),
+        None => {
+            system.push(note);
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl<S: BashSandbox> Tool for BashTool<S> {
     fn name(&self) -> &str {
@@ -595,9 +752,10 @@ impl<S: BashSandbox> Tool for BashTool<S> {
 
     async fn on_init(
         &mut self,
-        _prompt: &mut crate::Prompt,
+        prompt: &mut crate::Prompt,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.sandbox.start().await?;
+        let ready = self.sandbox.start().await?;
+        note_state(prompt, ready.persist_cwd);
         Ok(())
     }
 
@@ -741,7 +899,7 @@ mod tests {
             "{run:?}"
         );
         let nothing = parse(r#"{"restart":false}"#);
-        assert!(matches!(nothing, Command::Unknown { .. }), "{nothing:?}");
+        assert!(matches!(nothing, Command::Other { .. }), "{nothing:?}");
     }
 
     #[test]
@@ -1024,6 +1182,32 @@ mod tests {
 
         tool.on_teardown(&mut prompt).await.unwrap();
         assert!(tool.sandbox().torn_down);
+    }
+
+    /// The predefined def has no description, so the system prompt tells the
+    /// model that shell state is lost: once, beside what it says already, and
+    /// as the sandbox is now.
+    #[tokio::test]
+    async fn the_model_is_told_what_persists() {
+        let [no_cwd, cwd] = STATE_NOTES.map(String::from);
+        let said = |prompt: &crate::Prompt| -> Vec<String> {
+            let system = prompt.system.as_ref().unwrap();
+            system.iter().map(ToString::to_string).collect()
+        };
+
+        let mut prompt = crate::Prompt::default().system("Be brief.");
+        for _ in 0..2 {
+            let mut tool = BashTool::new(MockSandbox::default());
+            tool.on_init(&mut prompt).await.unwrap();
+            assert_eq!(said(&prompt), ["Be brief.", &no_cwd]);
+        }
+        note_state(&mut prompt, true);
+        assert_eq!(said(&prompt), ["Be brief.", &cwd]);
+        assert!(cwd.contains("but not the working directory"), "{cwd}");
+
+        let mut bare = crate::Prompt::default();
+        note_state(&mut bare, false);
+        assert_eq!(said(&bare), [no_cwd]);
     }
 
     #[test]

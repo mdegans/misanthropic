@@ -8,10 +8,8 @@ what it is for.
 cargo run -p chat-backend -- --help
 ```
 
-Build and run it alone (`-p chat-backend`). Built beside the rest of the
-workspace (`cargo build` at the root, or `--all-features`), Cargo turns on
-misanthropic's `langsan`, which rewrites text, and the backend then refuses
-to start.
+Don't build it with `--all-features`: that turns on misanthropic's `langsan`,
+which rewrites text, and the backend then refuses to start.
 
 | Flag | |
 |---|---|

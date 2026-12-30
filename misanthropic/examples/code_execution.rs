@@ -54,8 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .to_string()
     });
 
-    // No `call()` to write — Anthropic runs it; needs a model with
-    // `code_execution` support (Opus / Sonnet 4.5+).
+    // No `call()` to write — Anthropic runs it, on every current model.
     let mut prompt = cli
         .common
         .configure(Prompt::default().model(Id::Sonnet46))

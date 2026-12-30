@@ -9,13 +9,21 @@
 //! # What is left out
 //!
 //! What the chat completions format has no place for is dropped: thinking,
-//! documents, search results, server tools and their results, and any block
-//! this crate doesn't know ([`Block::Other`]). [`Prompt::has_unknown`] says
-//! whether there is one.
+//! documents, search results, container uploads, server tools and their
+//! results, images by file id or in an assistant's turn, and any block this
+//! crate doesn't know ([`Block::Other`]). [`Prompt::has_unknown`] says whether
+//! there is one. A turn with nothing else, such as one that is only thinking,
+//! is left out whole.
 //!
-//! So is what it has no place for in a tool's result: [`is_error`], and
-//! anything but text. A failure is only told by what its text says, and a
-//! result that is an image arrives empty.
+//! Of the settings, only the model, `max_tokens`, `temperature`, `top_p`, the
+//! stop sequences, `stream`, custom tools and the tool choice are converted. A
+//! choice of a tool that is not among those is dropped with it.
+//! The [output format](crate::Prompt::output_config) is not, so nothing holds
+//! the reply to a schema, and [`reasoning_effort`] is left for you to set.
+//!
+//! So is anything but text in a tool's result: one that is an image arrives
+//! empty. That the call failed ([`is_error`]) has no field of its own there,
+//! so the text says it: it begins with `Error:`.
 //!
 //! # Feature
 //!
@@ -32,13 +40,14 @@
 //! [`Block::Other`]: crate::prompt::message::Block::Other
 //! [`Prompt::has_unknown`]: crate::Prompt::has_unknown
 //! [`is_error`]: crate::tool::Result::is_error()
+//! [`reasoning_effort`]: ChatCompletionRequest::reasoning_effort
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::CowStr;
 use crate::Prompt;
+use crate::Text;
 use crate::prompt::Message;
 use crate::prompt::message::{Block, Content, Image, MediaType, Role};
 use crate::tool;
@@ -340,7 +349,8 @@ impl ChatStreamAccumulator {
         Self::default()
     }
 
-    /// Process a streaming chunk, accumulating its content.
+    /// Process a streaming chunk, accumulating its content. All choices go
+    /// into the one message, so don't ask for more than one (`n`).
     pub fn process_chunk(&mut self, chunk: ChatCompletionChunk) {
         for choice in chunk.choices {
             if let Some(reason) = choice.finish_reason {
@@ -396,7 +406,7 @@ impl ChatStreamAccumulator {
 
         if has_content {
             blocks.push(Block::Text {
-                text: CowStr::from(self.content),
+                text: Text::from(self.content),
                 citations: None,
                 cache_control: None,
             });
@@ -452,28 +462,39 @@ impl From<&Prompt> for ChatCompletionRequest {
                 .map(ChatTool::from)
                 .collect::<Vec<_>>()
         });
-        // OpenAI takes no empty list, and no choice among none.
+        // OpenAI takes no empty list, and no choice among none, or of one that
+        // was left out.
         let none_left = tools.as_ref().is_some_and(Vec::is_empty);
         let tools = tools.filter(|_| !none_left);
+        let is_left = |choice: &&tool::Choice| match choice {
+            tool::Choice::Method { name, .. } => tools
+                .iter()
+                .flatten()
+                .any(|tool| tool.function.name == *name),
+            _ => !none_left,
+        };
 
         // Tool choice
-        let tool_choice = prompt
-            .tool_choice
-            .as_ref()
-            .filter(|_| !none_left)
-            .map(|choice| match choice {
-                tool::Choice::Auto { .. } => {
-                    ChatToolChoice::String("auto".to_string())
-                }
-                tool::Choice::Any { .. } => {
-                    ChatToolChoice::String("required".to_string())
-                }
-                tool::Choice::Method { name, .. } => ChatToolChoice::Object {
-                    kind: "function".to_string(),
-                    function: ChatToolChoiceFunction { name: name.clone() },
-                },
-                tool::Choice::None => {
-                    ChatToolChoice::String("none".to_string())
+        let tool_choice =
+            prompt.tool_choice.as_ref().filter(is_left).map(|choice| {
+                match choice {
+                    tool::Choice::Auto { .. } => {
+                        ChatToolChoice::String("auto".to_string())
+                    }
+                    tool::Choice::Any { .. } => {
+                        ChatToolChoice::String("required".to_string())
+                    }
+                    tool::Choice::Method { name, .. } => {
+                        ChatToolChoice::Object {
+                            kind: "function".to_string(),
+                            function: ChatToolChoiceFunction {
+                                name: name.clone(),
+                            },
+                        }
+                    }
+                    tool::Choice::None => {
+                        ChatToolChoice::String("none".to_string())
+                    }
                 }
             });
 
@@ -508,8 +529,8 @@ impl From<&tool::CustomMethodDef> for ChatTool {
     }
 }
 
-/// No arguments are an empty [`input`]. Arguments that are not JSON, as when
-/// `max_tokens` cuts them off, are kept as they came, in a
+/// No arguments are an empty [`input`]. Arguments that are not a JSON object,
+/// as when `max_tokens` cuts them off, are kept as they came, in a
 /// [`String`](serde_json::Value::String): a tool that takes an object refuses
 /// it, and it goes back to an OpenAI-compatible server unchanged. Anthropic
 /// refuses it, so replace it before sending the conversation there.
@@ -522,11 +543,13 @@ impl From<ChatToolCall> for tool::Use {
     }
 }
 
+/// If the call [failed](tool::Result::is_error), the text begins with
+/// `Error:`. Anything but text is left out.
 impl From<&tool::Result> for ChatMessage {
     fn from(result: &tool::Result) -> Self {
         ChatMessage {
             role: ChatRole::Tool,
-            content: Some(ChatContent::Text(content_to_text(&result.content))),
+            content: Some(ChatContent::Text(result_to_text(result))),
             tool_calls: None,
             tool_call_id: Some(result.tool_use_id.to_string()),
             name: None,
@@ -541,7 +564,8 @@ impl From<&tool::Result> for ChatMessage {
 impl ChatCompletionResponse {
     /// Extract the first choice's message as a misanthropic [`Message`].
     ///
-    /// Returns `None` if no choices are present.
+    /// Returns `None` if no choices are present. A choice with neither text nor
+    /// tool calls is a [`Message`] without content. Images are left out.
     pub fn into_message(self) -> Option<Message> {
         let choice = self.choices.into_iter().next()?;
         Some(chat_message_to_message(choice.message))
@@ -565,19 +589,33 @@ fn input(arguments: String) -> serde_json::Value {
     if arguments.trim().is_empty() {
         return serde_json::Map::new().into();
     }
-    serde_json::from_str(&arguments).unwrap_or_else(|_| {
-        cold_path();
-        arguments.into()
-    })
+    match serde_json::from_str::<serde_json::Map<_, _>>(&arguments) {
+        Ok(object) => object.into(),
+        Err(_) => {
+            cold_path();
+            arguments.into()
+        }
+    }
 }
 
 /// A call's `arguments` from its [`input`](tool::Use::input): the inverse of
 /// [`input`].
 fn arguments(input: &serde_json::Value) -> String {
     match input {
-        // Not JSON when it came: see `input`.
+        // Not a JSON object when it came: see `input`.
         serde_json::Value::String(raw) => raw.clone(),
         input => input.to_string(),
+    }
+}
+
+/// The text of a tool's result, which says so if the call failed: the format
+/// has no field for it.
+fn result_to_text(result: &tool::Result) -> String {
+    let text = content_to_text(&result.content);
+    if !result.is_error() || text.starts_with("Error:") {
+        text
+    } else {
+        format!("Error: {text}").trim_end().to_string()
     }
 }
 
@@ -649,15 +687,7 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
                 });
             }
             Block::ToolResult { result } => {
-                tool_results.push(ChatMessage {
-                    role: ChatRole::Tool,
-                    content: Some(ChatContent::Text(content_to_text(
-                        &result.content,
-                    ))),
-                    tool_calls: None,
-                    tool_call_id: Some(result.tool_use_id.to_string()),
-                    name: None,
-                });
+                tool_results.push(ChatMessage::from(result));
             }
             // Thought, Document, SearchResult, ContainerUpload and
             // server-tool blocks have no OpenAI chat-completions equivalent
@@ -696,6 +726,11 @@ fn message_to_chat_messages(msg: &Message) -> Vec<ChatMessage> {
 
     // Build the primary message
     if msg.role == Role::Assistant {
+        // OpenAI takes no assistant message with neither. All there was has no
+        // place there (thinking, say).
+        if text_parts.is_empty() && tool_calls.is_empty() {
+            return messages;
+        }
         // Assistant: text content + optional tool calls
         let content = if text_parts.is_empty() {
             None
@@ -753,7 +788,7 @@ fn chat_message_to_message(msg: ChatMessage) -> Message {
             ChatContent::Text(text) => {
                 if !text.is_empty() {
                     blocks.push(Block::Text {
-                        text: CowStr::from(text),
+                        text: Text::from(text),
                         citations: None,
                         cache_control: None,
                     });
@@ -764,7 +799,7 @@ fn chat_message_to_message(msg: ChatMessage) -> Message {
                     match part {
                         ChatContentPart::Text { text } => {
                             blocks.push(Block::Text {
-                                text: CowStr::from(text),
+                                text: Text::from(text),
                                 citations: None,
                                 cache_control: None,
                             });
@@ -911,8 +946,61 @@ mod tests {
         assert!(request.tool_choice.is_some());
     }
 
-    /// Arguments that are not JSON are not lost, whole or streamed, and go
-    /// back as they came.
+    /// The bug: with a custom tool left, the choice of a server tool stayed,
+    /// though the tool did not.
+    #[test]
+    fn no_choice_of_a_tool_that_is_left_out() {
+        use crate::tool::WebSearch;
+
+        let method = tool::CustomMethodDef::builder("get_weather")
+            .description("Get the weather")
+            .schema(serde_json::json!({ "type": "object" }))
+            .build()
+            .unwrap();
+        let prompt = Prompt::user("hi")
+            .add_tool(WebSearch::default())
+            .add_tool(method);
+        for (name, is_kept) in [("web_search", false), ("get_weather", true)] {
+            let choice = tool::Choice::Method {
+                name: name.into(),
+                disable_parallel_tool_use: false,
+            };
+            let request = ChatCompletionRequest::from(
+                &prompt.clone().tool_choice(choice),
+            );
+            assert_eq!(request.tools.unwrap().len(), 1);
+            assert_eq!(request.tool_choice.is_some(), is_kept, "{name}");
+        }
+    }
+
+    /// The bug: it was an assistant message with neither content nor calls,
+    /// which OpenAI refuses.
+    #[test]
+    fn a_turn_of_only_thinking_is_left_out() {
+        let thought = Message::new(
+            Role::Assistant,
+            Content(vec![Block::Thought {
+                thought: "hm".into(),
+                signature: "s".into(),
+            }]),
+        );
+        assert!(message_to_chat_messages(&thought).is_empty());
+
+        let prompt = Prompt {
+            messages: vec![
+                Message::new(Role::User, Content::text("a")),
+                thought,
+                Message::new(Role::User, Content::text("b")),
+            ],
+            ..Default::default()
+        };
+        let request = ChatCompletionRequest::from(&prompt);
+        assert_eq!(request.messages.len(), 2);
+        assert!(request.messages.iter().all(|m| m.role == ChatRole::User));
+    }
+
+    /// Arguments that are not a JSON object are not lost, whole or streamed,
+    /// and go back as they came.
     #[test]
     fn arguments_are_kept() {
         for (arguments, expected, back) in [
@@ -923,6 +1011,9 @@ mod tests {
                 serde_json::json!(r#"{"path":"/a"#),
                 r#"{"path":"/a"#,
             ),
+            ("null", serde_json::json!("null"), "null"),
+            ("[1]", serde_json::json!("[1]"), "[1]"),
+            (r#""a""#, serde_json::json!(r#""a""#), r#""a""#),
         ] {
             let call: ChatToolCall =
                 serde_json::from_value(serde_json::json!({
@@ -1042,6 +1133,32 @@ mod tests {
             assert_eq!(t, "Sunny, 22°C");
         } else {
             panic!("expected text");
+        }
+    }
+
+    /// The format has no error flag, so the text says that a call failed, in a
+    /// prompt's message as in a lone result.
+    #[test]
+    fn a_failed_result_says_so() {
+        let ok = tool::Result::new("call_1", "2 files");
+        let failed = tool::Result::new("call_1", "no such file").error();
+        let says_so = tool::Result::new("call_1", "Error: gone").error();
+        let empty = tool::Result::new("call_1", Content(vec![])).error();
+        for (result, want) in [
+            (ok, "2 files"),
+            (failed, "Error: no such file"),
+            (says_so, "Error: gone"),
+            (empty, "Error:"),
+        ] {
+            let text = |message: &ChatMessage| match &message.content {
+                Some(ChatContent::Text(text)) => text.clone(),
+                other => panic!("not text: {other:?}"),
+            };
+            assert_eq!(text(&ChatMessage::from(&result)), want);
+            let turn = Message::from((Role::User, Block::from(result)));
+            let messages = message_to_chat_messages(&turn);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(text(&messages[0]), want);
         }
     }
 

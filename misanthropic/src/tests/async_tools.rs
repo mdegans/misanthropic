@@ -444,7 +444,7 @@ fn late_results_keep_turn_order() {
 
         let mut seated = base();
         let outcome = turns.iter().cloned().try_for_each(|turn| {
-            seated.seat(turn, &mut vec![]).map(|seated| {
+            seated.seat(turn).map(|seated| {
                 assert_eq!(seated, Seated::Appended);
             })
         });
@@ -472,24 +472,19 @@ fn a_merge_does_not_separate_two_results() {
         .unwrap();
     let before = prompt.clone();
     let done = tool::Result::new(JOB, "Job 12: 228 passed.");
-    let outcome = prompt.seat(done.clone(), &mut vec![]).map(drop);
+    let outcome = prompt.seat(done.clone()).map(drop);
     assert_eq!(verdict(outcome), Breaks::Repeated);
     assert_eq!(prompt, before);
 
-    prompt.seat(wait(), &mut vec![]).unwrap();
+    prompt.seat(wait()).unwrap();
     let waited = tool::Result::new(WAIT, "A result arrived.");
-    prompt.seat(waited, &mut vec![]).unwrap();
-    assert_eq!(
-        prompt.seat(done.clone(), &mut vec![]).unwrap(),
-        Seated::Merged
-    );
+    prompt.seat(waited).unwrap();
+    assert_eq!(prompt.seat(done.clone()).unwrap(), Seated::Merged);
     prompt.check_turn_order().unwrap();
 
-    prompt
-        .seat((Role::Assistant, "Done."), &mut vec![])
-        .unwrap();
-    prompt.seat((Role::User, "Thanks."), &mut vec![]).unwrap();
-    let outcome = prompt.seat(done, &mut vec![]).map(drop);
+    prompt.seat((Role::Assistant, "Done.")).unwrap();
+    prompt.seat((Role::User, "Thanks.")).unwrap();
+    let outcome = prompt.seat(done).map(drop);
     assert_eq!(verdict(outcome), Breaks::AfterEnd);
 }
 
@@ -526,7 +521,7 @@ fn a_toolset_call_cannot_be_running() {
         .unwrap();
     for error in [
         prompt.clone().add_message(running.clone()).unwrap_err(),
-        prompt.seat(running, &mut vec![]).unwrap_err(),
+        prompt.seat(running).unwrap_err(),
     ] {
         assert!(
             matches!(error, TurnOrderError::RunningToolsetCall { .. }),

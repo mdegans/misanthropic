@@ -27,12 +27,17 @@ designing together, so:
 
 ## Project structure
 
-Cargo workspace with 4 members:
+Cargo workspace with 6 members:
 
 - `misanthropic/` — Main library crate (the API client)
+- `misanthropic-derive/` — Its proc-macros (`#[tool]`, `#[derive(ToolArgs)]`)
+- `bashd/` — The daemon in the `misan-bashd` sandbox image, which
+  `DockerSandbox` talks to
 - `chat/backend/` — Axum web chat backend (picks up a saved `Prompt`)
 - `chat/frontend/` — Dioxus web chat frontend
 - `chat/model/` — Wire types shared by the chat's two halves
+
+`misanthropic/fuzz/` is a workspace of its own (`just fuzz`, which needs nightly).
 
 ## Build & test
 
@@ -42,14 +47,18 @@ gate (`hooks/pre-commit` runs `just test` via `core.hooksPath`).
 
 ```sh
 just                # list recipes
-just test           # offline gate: fmt, clippy, all-features + no-default tests
+just test           # offline gate: fmt, clippy, docs, and the tests with all
+                    # features, the default ones and none
+just test-features  # every feature on its own, as CI does (slow)
 just test-ignored   # live-API #[ignore]d tests (needs misanthropic/api.key)
 just test-blallama <model>  # live Chat scenarios on a local blallama server
+just fuzz           # a minute for each target in misanthropic/fuzz (Linux)
+just fuzz-night     # all of them, all night, going on after a crash
 just install-hooks  # enable the pre-commit gate (once per clone)
 ```
 
 `just test` includes the `__skills` doc-tests, which compile the code blocks
-in `.claude/skills/*/SKILL.md` so the skill docs can't drift from the API. It
+in `.claude/skills/` so the skill docs can't drift from the API. It
 also runs `just doc` (`RUSTDOCFLAGS="-D warnings" cargo doc … --no-deps
 --examples`), so a broken intra-doc link or any rustdoc warning fails the gate —
 keep doc links resolving (link to public items; for a private item use a plain
@@ -72,7 +81,7 @@ table in `misanthropic/Cargo.toml`.
 ### Readability above all
 
 Code should read like Python. Prefer expressive generics and trait bounds on
-`Client` methods (e.g. `impl Into<Cow<'a, str>>`, `TryInto<Key>`) so that
+`Client` methods (e.g. `impl Into<Cow<'static, str>>`, `TryInto<Key>`) so that
 *call sites* stay clean, even when signatures get verbose.
 
 ### Functional over imperative
@@ -99,8 +108,11 @@ self-describing (`StopReason::EndTurn`).
 ### Patterns in use
 
 - **Builder-style fluent APIs** — `Prompt::default().add_tool(…).system(…)`
-- **Borrowed-by-default with `into_static()`** — most public types carry a
-  lifetime `'a`; call `.into_static()` when ownership is needed.
+- **Owned data** — public types hold `Cow<'static, str>` and carry no lifetime
+  parameter.
+- **Room to grow** — public types the API can add to are `#[non_exhaustive]`,
+  with a constructor or builder, and a value from the API that we don't know is
+  an `Other` that round-trips, not an error.
 - **`From` / `Into` blanket conversions** — e.g. `(Role, &str) -> Message`,
   keeping construction ergonomic.
 - **Feature-gated modules** — heavy or platform-specific deps hide behind
@@ -132,11 +144,12 @@ building the old shape silently.
 
 ## Key features to know about
 
-Default features: `rustls-tls`, `langsan`, `client`, `batch`, `derive`,
-`schema-order`, `schema-inline`, `schema-order-check`.
+Default features: `rustls-tls`, `client`, `batch`, `derive`, `schema-order`,
+`schema-inline`, `schema-order-check`.
 
-Notable optional features: `prompt-caching`, `markdown`, `html`,
-`dioxus`, `notepad`, `cot`.
+Notable optional features: `chat`, `mock`, `memory-fs`, `text-editor-fs`,
+`bash-container`, `computer`, `browser`, `markdown`, `html`, `dioxus`,
+`json-schema`, `langsan`.
 
 The default tool suite should stay minimal.
 

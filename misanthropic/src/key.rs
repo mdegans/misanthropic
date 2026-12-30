@@ -1,10 +1,15 @@
 //! [`Key`] is a wrapper around an Anthropic API key or access token: zeroized
 //! on drop, redacted in [`Debug`](std::fmt::Debug) output. [`Token`] is the
 //! same for a token that goes in the body of a request.
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::utils::REDACTED;
+
+mod sent;
+pub(crate) use sent::Sent;
+#[cfg(feature = "client")]
+pub(crate) use sent::{Secret, Secrets};
 
 /// The length of an Anthropic API key in bytes.
 pub const LEN: usize = 108;
@@ -51,6 +56,7 @@ pub(crate) fn is_token(bytes: &[u8]) -> bool {
 }
 
 /// Whether a run of `n` bytes of `secret` is in `text`, in any case.
+#[cfg(feature = "client")]
 pub(crate) fn shares(text: &str, secret: &[u8], n: usize) -> bool {
     let text = Zeroizing::new(text.to_ascii_lowercase());
     let secret = Zeroizing::new(secret.to_ascii_lowercase());
@@ -70,11 +76,12 @@ pub(crate) fn has_a_token(text: &str) -> bool {
     let run = |text: &str| text.chars().take_while(|c| base64url(*c)).count();
     let three = text.split(|c| !base64url(c) && c != '.').any(|dotted| {
         let parts: Vec<_> = dotted.split('.').collect();
-        parts.windows(3).any(|p| {
-            p[0].len() >= LONG
-                && p[1].len() >= LONG
-                && !p[2].is_empty()
-                && is_object(p[0])
+        parts.windows(3).any(|three| {
+            matches!(three, [head, claims, signature]
+                if head.len() >= LONG
+                    && claims.len() >= LONG
+                    && !signature.is_empty()
+                    && is_object(head))
         })
     });
     let after = |start| text.split(start).skip(1);
@@ -87,6 +94,7 @@ pub(crate) fn has_a_token(text: &str) -> bool {
 /// with dashes in it is all base64url too.
 #[cfg(feature = "client")]
 fn is_object(text: &str) -> bool {
+    // No arm can overflow: its range has at most 26 letters, or 10 digits.
     let sextet = |b: u8| match b {
         b'A'..=b'Z' => b - b'A',
         b'a'..=b'z' => b - b'a' + 26,
@@ -106,79 +114,6 @@ fn is_object(text: &str) -> bool {
         })
         .find(|byte| !b" \t\r\n".contains(byte))
         == Some(b'{')
-}
-
-/// `text` with JSON's `\\u0041` and `\\/` as what they stand for, if it has
-/// any. Any text is taken: a body that is no JSON, or is cut off.
-fn unescape(text: &str) -> Option<Zeroizing<String>> {
-    let mut rest = text;
-    let mut out = Zeroizing::new(String::with_capacity(text.len()));
-    while let Some((before, after)) = rest.split_once('\\') {
-        out.push_str(before);
-        let code = after
-            .strip_prefix('u')
-            .and_then(|code| u32::from_str_radix(code.get(..4)?, 16).ok())
-            .and_then(char::from_u32);
-        rest = match code {
-            Some(char) => {
-                out.push(char);
-                &after[5..]
-            }
-            // The escaped character stays.
-            None => after,
-        };
-    }
-    out.push_str(rest);
-    (out.len() < text.len()).then_some(out)
-}
-
-/// What a response was the answer to: the credential that was sent, so that a
-/// text which quotes it is not shown or logged. No API needs to, but a proxy
-/// that shows what it got does.
-#[derive(Clone, Default)]
-pub(crate) struct Sent(Option<Arc<Key>>);
-
-impl Sent {
-    /// What stands in for a text that quotes the credential.
-    pub(crate) const QUOTED: &str = "[left out: it quotes the credential]";
-
-    /// Whether `text` has any 8 characters in a row of the credential, but for
-    /// the public start of it (`sk-ant-api03-`), which a message may name.
-    pub(crate) fn is_in(&self, text: &str) -> bool {
-        let Some(key) = &self.0 else {
-            return false;
-        };
-        let key = key.read();
-        let start = match key.strip_prefix(b"sk-ant-") {
-            Some(rest) => {
-                let kind = rest.iter().position(|b| *b == b'-');
-                kind.map_or(0, |end| b"sk-ant-".len() + end + 1)
-            }
-            None => 0,
-        };
-        let secret = &key[start..];
-        shares(text, secret, 8)
-            || unescape(text).is_some_and(|text| shares(&text, secret, 8))
-    }
-
-    /// `text`, or [`QUOTED`](Self::QUOTED) for all of it.
-    pub(crate) fn shown<'a>(&self, text: &'a str) -> &'a str {
-        if self.is_in(text) { Self::QUOTED } else { text }
-    }
-
-    /// `text`, a body, for the log: [`shown`](Self::shown), and without the
-    /// secrets that [`redact`](crate::utils::redact) knows by their names.
-    /// Every line that logs an answer goes through this.
-    #[cfg(feature = "log")]
-    pub(crate) fn logged(&self, text: &str) -> String {
-        crate::utils::redact(self.shown(text))
-    }
-}
-
-impl From<Arc<Key>> for Sent {
-    fn from(key: Arc<Key>) -> Self {
-        Self(Some(key))
-    }
 }
 
 /// Stores an Anthropic API key securely, or an [access token](Self::bearer).
@@ -258,7 +193,10 @@ impl Key {
                 (AUTHORIZATION, HeaderValue::from_bytes(&value))
             }
         };
-        let mut value = value.unwrap();
+        // This can never panic, because no `Key` has a byte that a header can't
+        // hold: `try_from` refuses the control characters, and `bearer` takes
+        // only what `is_token` does.
+        let mut value = value.expect("a header value");
         value.set_sensitive(true);
         (name, value)
     }
@@ -311,22 +249,121 @@ impl std::fmt::Debug for Key {
 /// ([`IdentityToken`]). Like a [`Key`] it is zeroized on drop and
 /// redacted in [`Debug`]; use [`Token::read`] to get at it.
 ///
-/// Unlike a [`Key`] it is part of the request body, so it **serializes in the
-/// clear**: see [`McpServer`] before saving a [`Prompt`] that has one.
+/// It is not serialized either: [`REDACTED`](Self::REDACTED) stands in for
+/// it, so a saved [`Prompt`] says that there was one. The `Client` puts the
+/// token itself into the requests it sends: while it serializes one,
+/// everything that is serialized on that thread has the real token, a
+/// [`Serialize`] of your own that saves the prompt elsewhere on the way
+/// included. If something else has to have it,
+/// such as a transport of your own, opt in with
+/// [`serialized`](Self::serialized):
 ///
-/// [`McpServer`]: crate::tool::McpServer
+/// ```
+/// # use misanthropic::key::Token;
+/// # fn main() -> Result<(), serde_json::Error> {
+/// # let secret = String::from("not-a-token");
+/// let token = Token::new(secret);
+/// assert_eq!(serde_json::to_string(&token)?, r#""[REDACTED]""#);
+/// let token = token.serialized();
+/// assert_eq!(serde_json::to_string(&token)?, r#""not-a-token""#);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # In errors and logs
+///
+/// A server, or a proxy on the way to it, can quote the request in its answer.
+/// The `Client` leaves the secrets of a request out of the errors it makes of
+/// that, and out of its log: the credential, the tokens of MCP servers, the
+/// [fallback credit] and [resumption] tokens, and what can be a secret in the
+/// URL of an MCP server or in the query of your own
+/// [`base_url`](crate::Client). It finds them by their name in JSON, and by
+/// their value anywhere, escaped for JSON or HTML too: 8 characters of a token
+/// in a row are enough.
+///
+/// **A token shorter than 8 characters is found only by its name in JSON**, as it
+/// could be part of any word. A real token is longer.
+///
+/// In a URL these can be secrets: the user name, the password, every value of
+/// the query, and every part of the path but one of only small letters, `-`,
+/// `_` and `.`, which is taken for words (`messages-endpoint`). They are found
+/// by 16 characters in a row, and so not at all if they are shorter; the
+/// password by 8. So **a key that is short or all words belongs in the token**,
+/// not in the path. **The host is never left out**, so don't use one with a
+/// secret in its name.
+///
+/// [fallback credit]: crate::prompt::FallbackCredit
+/// [resumption]: crate::prompt::ResumptionToken
 /// [`McpServer::authorization_token`]: crate::tool::McpServer::authorization_token
 /// [`Prompt`]: crate::Prompt
 /// [`IdentityToken`]: crate::federation::IdentityToken
 /// [`Debug`]: std::fmt::Debug
 #[derive(Clone, ZeroizeOnDrop)]
-#[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
-pub struct Token(String);
+pub struct Token {
+    text: String,
+    serialized: bool,
+}
 
 impl Token {
+    /// What a token is serialized as, unless it is
+    /// [`serialized`](Self::serialized).
+    pub const REDACTED: &str = REDACTED;
+
+    /// Takes the [`String`] over without a copy. It is not a `&str`, as a
+    /// token should not be a string literal.
+    pub fn new(token: String) -> Self {
+        Self {
+            text: token,
+            serialized: false,
+        }
+    }
+
+    /// Serialize this token, and its clones, **in the clear**. One that is
+    /// deserialized has to opt in again.
+    pub fn serialized(mut self) -> Self {
+        self.serialized = true;
+        self
+    }
+
     /// Read the token. It is zeroized on drop.
     pub fn read(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    /// Whether this only stands in for a token, which was left out when it was
+    /// serialized. The `Client` refuses to send it: set the token again.
+    pub fn is_redacted(&self) -> bool {
+        self.text == Self::REDACTED
+    }
+}
+
+#[cfg(feature = "client")]
+thread_local! {
+    /// Whether what is serialized on this thread is a request to send.
+    static SENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Do `serialize` with every [`Token`] in the clear, for a request. The caller
+/// can send any type that serializes, so this can't be an argument.
+#[cfg(feature = "client")]
+pub(crate) fn sending<T>(serialize: impl FnOnce() -> T) -> T {
+    /// Puts back what was, also if `serialize` panics.
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SENDING.set(self.0);
+        }
+    }
+
+    let _reset = Reset(SENDING.replace(true));
+    serialize()
+}
+
+/// By the token alone, not by whether it is [`serialized`](Token::serialized).
+#[cfg(any(feature = "partial-eq", test))]
+impl PartialEq for Token {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
     }
 }
 
@@ -334,7 +371,7 @@ impl Token {
 /// should not be a string literal.
 impl From<String> for Token {
     fn from(token: String) -> Self {
-        Self(token)
+        Self::new(token)
     }
 }
 
@@ -346,12 +383,21 @@ impl std::fmt::Debug for Token {
 }
 
 impl Serialize for Token {
-    /// The token itself, as the API needs it.
+    /// [`REDACTED`](Self::REDACTED), but the token itself in a request the
+    /// `Client` sends or if it is [`serialized`](Self::serialized).
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
+        #[cfg(feature = "client")]
+        let sending = SENDING.get();
+        #[cfg(not(feature = "client"))]
+        let sending = false;
+
+        serializer.serialize_str(match self.serialized || sending {
+            true => &self.text,
+            false => Self::REDACTED,
+        })
     }
 }
 
@@ -359,7 +405,7 @@ impl<'de> Deserialize<'de> for Token {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self)
+        String::deserialize(deserializer).map(Self::new)
     }
 }
 
@@ -419,13 +465,41 @@ mod tests {
     };
 
     #[test]
-    fn token_debug_is_redacted_and_serde_is_not() {
+    fn a_token_is_serialized_only_by_choice() {
+        const JSON: &str = r#""not-a-real-token""#;
+        let json = |token: &Token| serde_json::to_string(token).unwrap();
+
         let token = Token::from("not-a-real-token".to_string());
-        assert_eq!(format!("{token:?}"), "Token([REDACTED])");
-        assert_eq!(format!("{token:#?}"), "Token([REDACTED])");
-        let json = serde_json::to_string(&token).unwrap();
-        assert_eq!(json, r#""not-a-real-token""#);
-        assert_eq!(serde_json::from_str::<Token>(&json).unwrap(), token);
+        assert_eq!(json(&token), r#""[REDACTED]""#);
+        assert!(!token.is_redacted());
+        let left_out: Token = serde_json::from_str(&json(&token)).unwrap();
+        assert!(left_out.is_redacted());
+
+        let chosen = token.clone().serialized();
+        assert_eq!(json(&chosen), JSON);
+        assert_eq!(json(&chosen.clone()), JSON);
+        for token in [&token, &chosen] {
+            assert_eq!(format!("{token:?}"), "Token([REDACTED])");
+            assert_eq!(format!("{token:#?}"), "Token([REDACTED])");
+        }
+
+        // Taken in the clear, but not given back so.
+        let read: Token = serde_json::from_str(JSON).unwrap();
+        assert_eq!(read, token);
+        assert_eq!(json(&read), r#""[REDACTED]""#);
+    }
+
+    /// Only while a request is serialized, and not after a panic in that.
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_request_has_the_token() {
+        let token = Token::from("not-a-real-token".to_string());
+        let json = || serde_json::to_string(&token).unwrap();
+        assert_eq!(sending(json), r#""not-a-real-token""#);
+        assert_eq!(json(), r#""[REDACTED]""#);
+        let panics = std::panic::AssertUnwindSafe(|| sending(|| panic!()));
+        std::panic::catch_unwind(panics).unwrap_err();
+        assert_eq!(json(), r#""[REDACTED]""#);
     }
 
     #[test]
@@ -472,36 +546,6 @@ mod tests {
         let key = Key::bearer(TOKEN.to_string()).unwrap();
         assert_eq!(key.read(), TOKEN.as_bytes());
         assert_eq!(format!("{key:?}"), "Key([REDACTED])");
-    }
-
-    #[test]
-    fn a_text_that_quotes_the_credential_is_known() {
-        let sent = |secret: &str| -> Sent {
-            Arc::new(Key::bearer(secret.into()).unwrap()).into()
-        };
-        let sent = sent("sk-ant-oat01-Abc_Def-Ghi123456789");
-        for quotes in [
-            "got sk-ant-oat01-Abc_Def-Ghi123456789!",
-            "sk-ant-oat01-Abc_Def-",
-            "...ABC_DEF-...",
-            r"\u0041bc_Def-",
-            r"\u0041\u0062\u0063\u005f\u0044\u0065\u0066\u002d",
-        ] {
-            assert!(sent.is_in(quotes), "{quotes}");
-            assert_eq!(sent.shown(quotes), Sent::QUOTED);
-        }
-        for other in [
-            "an access token starts with `sk-ant-oat01-`",
-            "sk-ant-oat01-Abc_Def",
-            "",
-            r"\",
-            r"\u",
-            r"\u00é",
-            r"\ud800",
-        ] {
-            assert_eq!(sent.shown(other), other);
-        }
-        assert!(!Sent::default().is_in("sk-ant-oat01-Abc_Def-"));
     }
 
     /// Refused where it is read, and without quoting it.

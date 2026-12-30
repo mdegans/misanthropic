@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 
 /// Errors returned by [`Message::json`].
 ///
-/// Distinguishes between the four non-happy outcomes of parsing
-/// structured output: the model refused, the model called a tool instead
-/// of emitting text, the message had no text block to parse, or the text
-/// block failed to deserialize.
+/// Says why there is no `T`: the model refused, called a tool instead of
+/// emitting text, never matched the schema, did not finish the turn or stopped
+/// for a reason this crate doesn't know, or the message had no text block, or
+/// one that failed to deserialize.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum JsonError {
@@ -34,6 +34,14 @@ pub enum JsonError {
     /// response is billed all the same.
     #[error("the model's output never matched the schema")]
     SchemaEnforcementFailed,
+    /// The turn is not finished: it was cut off at a limit
+    /// ([`StopReason::MaxTokens`], [`StopReason::ServerTimeout`] or
+    /// [`StopReason::ModelContextWindowExceeded`]), or stopped to go on in
+    /// another request ([`StopReason::PauseTurn`] or
+    /// [`StopReason::Compaction`]). Its text can parse all the same, as less
+    /// than the model meant to say.
+    #[error("the reply is not finished ({0:?}), so its JSON may be cut short")]
+    Unfinished(StopReason),
     /// The message contains no [`Text`] [`Block`].
     ///
     /// [`Text`]: crate::prompt::message::Block::Text
@@ -80,7 +88,8 @@ pub struct Message {
     /// [resumable](crate::Prompt::resumable) request, explicitly `null`
     /// otherwise. See [`StopDetails`].
     ///
-    /// Boxed because it is absent on the vast majority of turns, keeping [`Message`] small.
+    /// Boxed because it is absent on the vast majority of turns, keeping
+    /// [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details: Option<Box<StopDetails>>,
     /// Usage statistics for the message.
@@ -305,7 +314,11 @@ impl Message {
         self
     }
 
-    /// Apply a [`MessageDelta`] with metadata to the message.
+    /// Apply a [`MessageDelta`] with metadata to the message. What else its
+    /// [event](crate::stream::Event::MessageDelta) carries, such as the usage,
+    /// is not in it: [`FilterExt::with_message`] applies the whole event.
+    ///
+    /// [`FilterExt::with_message`]: crate::stream::FilterExt::with_message
     pub fn apply_delta(&mut self, delta: MessageDelta) {
         if let Some(stop_reason) = delta.stop_reason {
             self.stop_reason = Some(stop_reason);
@@ -403,7 +416,8 @@ impl Message {
     /// [`InputTransformation`] or its [`BindingMismatch`], a
     /// [`CacheMissReason`], a [`SkillSource`] of the container's, the
     /// [`FallbackTrigger`] of a fallback block, a [`FallbackCreditStatus`] and
-    /// its [`CreditRefusal`], and a model this crate has no name for. A *field* this crate doesn't have is not kept at all.
+    /// its [`CreditRefusal`], and a model this crate has no name for. A *field*
+    /// this crate doesn't have is not kept at all.
     ///
     /// [`BindingMismatch`]: super::BindingMismatch
     /// [`SkillSource`]: crate::prompt::SkillSource
@@ -514,7 +528,7 @@ impl Message {
             ) => Disposition::Clipped,
             Some(StopReason::SchemaEnforcementFailed) => Disposition::Discard,
             Some(StopReason::ToolUse) => Disposition::ToolUse,
-            Some(StopReason::Other(_)) => Disposition::Unknown,
+            Some(StopReason::Other(_)) => Disposition::Other,
             Some(
                 StopReason::EndTurn
                 | StopReason::StopSequence
@@ -581,9 +595,11 @@ impl Message {
     /// to: thinking, text written around a [server tool]'s calls, or, before a
     /// [`Fallback`], the unfinished JSON of a model that declined.
     ///
-    /// Returns [`JsonError::Refusal`] / [`JsonError::ToolUse`] /
-    /// [`JsonError::NoTextBlock`] for non-text outcomes so callers can
-    /// handle [`Refusal`] explicitly without inspecting [`stop_reason`].
+    /// # Errors
+    /// The [`stop_reason`] is checked before the text, so callers can handle a
+    /// [`Refusal`] and the like without inspecting it: see [`JsonError`]. A
+    /// reply that was cut off or paused is a [`JsonError::Unfinished`], even
+    /// if its text parses. One with no [`stop_reason`] is taken for finished.
     ///
     /// [`Text`]: crate::prompt::message::Block::Text
     /// [`Fallback`]: crate::prompt::message::Block::Fallback
@@ -607,7 +623,16 @@ impl Message {
             Some(StopReason::Other(reason)) => {
                 return Err(JsonError::UnknownStopReason(reason.clone()));
             }
-            _ => {}
+            // Nothing was asked for, so nothing was cut short.
+            Some(StopReason::MaxTokens) if self.is_prewarm() => {}
+            Some(
+                reason @ (StopReason::MaxTokens
+                | StopReason::ServerTimeout
+                | StopReason::ModelContextWindowExceeded
+                | StopReason::PauseTurn
+                | StopReason::Compaction),
+            ) => return Err(JsonError::Unfinished(reason.clone())),
+            Some(StopReason::EndTurn | StopReason::StopSequence) | None => {}
         }
 
         let text: &str = self
@@ -859,7 +884,7 @@ pub enum StopReason {
     Compaction,
     /// A reason this crate doesn't know, by its wire name — e.g. one
     /// Anthropic adds after this release. Never treated as a clean finish:
-    /// see [`Disposition::Unknown`].
+    /// see [`Disposition::Other`].
     #[serde(untagged)]
     Other(Cow<'static, str>),
 }
@@ -887,7 +912,7 @@ impl StopReason {
 ///
 /// # Example
 ///
-/// A minimal agent loop — `Prompt::user` to start, [`Prompt::seat`] to append:
+/// A minimal agent loop — `Prompt::user` to start, [`Prompt::seat_with`] to append:
 ///
 /// ```no_run
 /// # #[cfg(feature = "client")]
@@ -925,7 +950,7 @@ impl StopReason {
 ///         Disposition::Discard => break,
 ///         // A stop reason newer than this crate: hand back rather than
 ///         // guess.
-///         Disposition::Unknown => break,
+///         Disposition::Other => break,
 ///         // A summary (or a failed one), which only a prompt that asks for
 ///         // compaction gets: not a turn.
 ///         Disposition::Compaction => break,
@@ -949,7 +974,7 @@ impl StopReason {
 ///                 let container = prompt.container.get_or_insert_default();
 ///                 container.id = Some(ran_in.id.clone());
 ///             }
-///             prompt.seat(response, &mut pending)?;
+///             prompt.seat_with(response, &mut pending)?;
 ///             if calls.is_empty() {
 ///                 continue;
 ///             }
@@ -957,7 +982,7 @@ impl StopReason {
 ///             for call in calls {
 ///                 results.push(Block::from(toolbox.call(call).await));
 ///             }
-///             prompt.seat((Role::User, results), &mut pending)?;
+///             prompt.seat_with((Role::User, results), &mut pending)?;
 ///         }
 ///         // end_turn / stop_sequence / refusal: seat it and hand back —
 ///         // unless it's empty (the API rejects an empty turn) or cuts a call
@@ -971,7 +996,7 @@ impl StopReason {
 ///                 && turn.content.tool_uses().next().is_none()
 ///                 && turn.unfinished_server_tool_uses().next().is_none();
 ///             if usable {
-///                 prompt.seat(response, &mut pending)?;
+///                 prompt.seat_with(response, &mut pending)?;
 ///             }
 ///             break;
 ///         }
@@ -991,7 +1016,7 @@ impl StopReason {
 /// # }
 /// ```
 ///
-/// [`Prompt::seat`]: crate::Prompt::seat
+/// [`Prompt::seat_with`]: crate::Prompt::seat_with
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, derive_more::IsVariant)]
 pub enum Disposition {
     /// [`PauseTurn`](StopReason::PauseTurn): a server tool is still running.
@@ -1016,11 +1041,12 @@ pub enum Disposition {
     /// [`ModelContextWindowExceeded`](StopReason::ModelContextWindowExceeded):
     /// the turn is incomplete. A [resumable](crate::Prompt::resumable) one
     /// may go on: try [`Prompt::resume`](crate::Prompt::resume) first.
-    /// A call it clips keeps only its completed arguments — the one in progress is dropped whole, leaving valid JSON
-    /// missing arguments — and, streamed, its block never closes. Never seat
-    /// the turn or dispatch its calls. Which limit clipped it is in the
+    /// A call it clips keeps only its completed arguments — the one in
+    /// progress is dropped whole, leaving valid JSON missing arguments — and,
+    /// streamed, its block never closes. Never seat the turn or dispatch its
+    /// calls. Which limit clipped it is in the
     /// [`stop_reason`](Message::stop_reason): a higher `max_tokens` cures
-    /// the first, only a shorter input the second.
+    /// the first, only a shorter input the last.
     Clipped,
     /// [`SchemaEnforcementFailed`](StopReason::SchemaEnforcementFailed): the
     /// output never matched the schema of the output format or a strict
@@ -1032,7 +1058,7 @@ pub enum Disposition {
     /// so nothing says whether the turn is whole. Don't seat it, parse it or
     /// dispatch its calls unless you know the reason by its
     /// [`stop_reason`](Message::stop_reason).
-    Unknown,
+    Other,
     /// The API stopped at a [compaction], and the response is not a turn to
     /// go on from. Never seat it and resend, which would only compact again:
     ///
@@ -1354,9 +1380,11 @@ impl ResumptionStatus {
 /// parent response but are out of our control — so downstream code that wants
 /// cheap copyable counters should take `usage.counts` ([`TokenCounts`]).
 ///
-/// Adding (`+`) sums *separate* requests. A stream's
-/// [`MessageDelta`](crate::stream::Event::MessageDelta) usage is cumulative
-/// for the turn, so assembly replaces rather than adds.
+/// Adding (`+`) sums *separate* requests: the counts add up, the `iterations`
+/// are joined, and of the rest the right-hand value, if set, wins.
+///
+/// A stream's [`MessageDelta`](crate::stream::Event::MessageDelta) usage is
+/// cumulative for the turn, so assembly replaces rather than adds.
 #[derive(
     Clone,
     Debug,
@@ -1660,7 +1688,9 @@ impl std::ops::Add<OutputTokensDetails> for OutputTokensDetails {
 
     fn add(self, rhs: Self) -> Self::Output {
         Self {
-            thinking_tokens: self.thinking_tokens + rhs.thinking_tokens,
+            thinking_tokens: self
+                .thinking_tokens
+                .saturating_add(rhs.thinking_tokens),
         }
     }
 }
@@ -1765,17 +1795,23 @@ impl std::ops::Add<ServerToolUsage> for ServerToolUsage {
 
     fn add(self, rhs: Self) -> Self::Output {
         Self {
-            web_search_requests: self.web_search_requests
-                + rhs.web_search_requests,
-            web_fetch_requests: self.web_fetch_requests
-                + rhs.web_fetch_requests,
+            web_search_requests: self
+                .web_search_requests
+                .saturating_add(rhs.web_search_requests),
+            web_fetch_requests: self
+                .web_fetch_requests
+                .saturating_add(rhs.web_fetch_requests),
             tool_search_requests: self
                 .tool_search_requests
-                .map(|c| c + rhs.tool_search_requests.unwrap_or(0))
+                .map(|c| {
+                    c.saturating_add(rhs.tool_search_requests.unwrap_or(0))
+                })
                 .or(rhs.tool_search_requests),
             code_execution_requests: self
                 .code_execution_requests
-                .map(|c| c + rhs.code_execution_requests.unwrap_or(0))
+                .map(|c| {
+                    c.saturating_add(rhs.code_execution_requests.unwrap_or(0))
+                })
                 .or(rhs.code_execution_requests),
         }
     }
@@ -1867,7 +1903,7 @@ impl Usage {
                     ephemeral_5m_input_tokens: five,
                     ephemeral_1h_input_tokens: hour,
                 } = sum;
-                five + hour == total
+                five.checked_add(*hour) == Some(total)
             })
     }
 
@@ -1916,17 +1952,23 @@ impl std::ops::Add<Usage> for Usage {
     }
 }
 
+/// Counts are the server's word, so a sum past [`u64::MAX`] stays there: it
+/// neither panics nor wraps to a small bill.
 impl std::ops::Add<TokenCounts> for TokenCounts {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
         Self {
-            input_tokens: self.input_tokens + rhs.input_tokens,
+            input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
             input_tokens_null: !self.input_tokens_reported()
                 && !rhs.input_tokens_reported(),
             cache_creation_input_tokens: self
                 .cache_creation_input_tokens
-                .map(|c| c + rhs.cache_creation_input_tokens.unwrap_or(0))
+                .map(|c| {
+                    c.saturating_add(
+                        rhs.cache_creation_input_tokens.unwrap_or(0),
+                    )
+                })
                 .or(rhs.cache_creation_input_tokens),
             cache_creation: match (self.cache_creation, rhs.cache_creation) {
                 (Some(a), Some(b)) => Some(a + b),
@@ -1934,9 +1976,11 @@ impl std::ops::Add<TokenCounts> for TokenCounts {
             },
             cache_read_input_tokens: self
                 .cache_read_input_tokens
-                .map(|c| c + rhs.cache_read_input_tokens.unwrap_or(0))
+                .map(|c| {
+                    c.saturating_add(rhs.cache_read_input_tokens.unwrap_or(0))
+                })
                 .or(rhs.cache_read_input_tokens),
-            output_tokens: self.output_tokens + rhs.output_tokens,
+            output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
             output_tokens_details: match (
                 self.output_tokens_details,
                 rhs.output_tokens_details,
@@ -1972,10 +2016,12 @@ impl std::ops::Add<CacheCreation> for CacheCreation {
 
     fn add(self, rhs: Self) -> Self::Output {
         Self {
-            ephemeral_5m_input_tokens: self.ephemeral_5m_input_tokens
-                + rhs.ephemeral_5m_input_tokens,
-            ephemeral_1h_input_tokens: self.ephemeral_1h_input_tokens
-                + rhs.ephemeral_1h_input_tokens,
+            ephemeral_5m_input_tokens: self
+                .ephemeral_5m_input_tokens
+                .saturating_add(rhs.ephemeral_5m_input_tokens),
+            ephemeral_1h_input_tokens: self
+                .ephemeral_1h_input_tokens
+                .saturating_add(rhs.ephemeral_1h_input_tokens),
         }
     }
 }
@@ -2009,6 +2055,46 @@ mod tests {
         assert_eq!((none + usage).code_execution_requests, Some(1));
         assert_eq!((usage + usage).code_execution_requests, Some(2));
         assert_eq!(usage, none.code_execution_requests(1));
+    }
+
+    /// A server can send any number: none panics, or adds up to a small bill.
+    #[test]
+    fn absurd_counts_add_up_to_the_most() {
+        let counts = r#""input_tokens":18446744073709551615,
+            "output_tokens":18446744073709551615,
+            "cache_creation_input_tokens":18446744073709551615,
+            "cache_read_input_tokens":18446744073709551615,
+            "cache_creation":{"ephemeral_5m_input_tokens":18446744073709551615,
+                "ephemeral_1h_input_tokens":18446744073709551615},
+            "output_tokens_details":{"thinking_tokens":18446744073709551615}"#;
+        let calls: ServerToolUsage = serde_json::from_str(&format!(
+            r#"{{"web_search_requests":{0},"web_fetch_requests":{0},
+                "tool_search_requests":{0},"code_execution_requests":{0}}}"#,
+            u64::MAX
+        ))
+        .unwrap();
+        assert_eq!(calls + calls, calls);
+
+        let usage: Usage = serde_json::from_str(&format!(
+            r#"{{{counts},"iterations":[{{"type":"compaction",{counts}}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(usage.billed(), usage.counts);
+        assert_eq!((usage.clone() + usage.clone()).counts, usage.counts);
+
+        // As a stream has it: the breakdown, taken from the steps, is dropped
+        // as it doesn't add up.
+        let delta: Usage = serde_json::from_str(
+            r#"{"output_tokens":1,"cache_creation_input_tokens":1,
+                "iterations":[{"type":"message","input_tokens":1,
+                    "output_tokens":1,"cache_creation":{
+                    "ephemeral_5m_input_tokens":18446744073709551615,
+                    "ephemeral_1h_input_tokens":2}}]}"#,
+        )
+        .unwrap();
+        let mut streamed = usage;
+        streamed.apply_delta(delta);
+        assert_eq!(streamed.counts.cache_creation, None);
     }
 
     // FIXME: This is Copilot generated JSON. It should be replaced with actual
@@ -2498,6 +2584,33 @@ mod tests {
         assert_eq!(ids(&message), ["a", "b"]);
     }
 
+    /// Text that parses proves nothing: `[1, 2` cut after `[1]` would.
+    #[test]
+    fn json_refuses_a_reply_that_is_not_finished() {
+        use strum::IntoEnumIterator;
+
+        let json = RESPONSE_JSON.replace("Hi! My name is Claude.", "[1]");
+        let mut message: Message = serde_json::from_str(&json).unwrap();
+        for reason in StopReason::iter().map(Some).chain([None]) {
+            message.stop_reason = reason.clone();
+            let parsed = message.json::<Vec<u8>>();
+            match message.stop_reason.as_ref().map(|_| message.disposition()) {
+                None | Some(Disposition::Done)
+                    if reason != Some(StopReason::Refusal) =>
+                {
+                    assert_eq!(parsed.unwrap(), [1], "{reason:?}");
+                }
+                Some(Disposition::Clipped | Disposition::Paused) => {
+                    let Err(JsonError::Unfinished(why)) = parsed else {
+                        panic!("{reason:?}: {parsed:?}");
+                    };
+                    assert_eq!(Some(why), reason);
+                }
+                _ => assert!(parsed.is_err(), "{reason:?}"),
+            }
+        }
+    }
+
     /// The two stop reasons added to the docs after the first six, by their
     /// wire names (platform.claude.com, "Handling stop reasons", read
     /// 2026-12-22). A `schema_enforcement_failed` turn is an error to
@@ -2550,7 +2663,7 @@ mod tests {
         let mut message: Message = crate::utils::roundtrip(&json);
         let reason = StopReason::Other("a_new_reason".into());
         assert_eq!(message.stop_reason, Some(reason));
-        assert_eq!(message.disposition(), Disposition::Unknown);
+        assert_eq!(message.disposition(), Disposition::Other);
         assert!(matches!(
             message.json::<serde_json::Value>(),
             Err(JsonError::UnknownStopReason(reason))
@@ -2560,7 +2673,7 @@ mod tests {
             crate::tool::Use::new("name", serde_json::json!({})).with_id("id"),
         );
         assert_eq!(message.tool_uses().count(), 0);
-        assert_eq!(message.disposition(), Disposition::Unknown);
+        assert_eq!(message.disposition(), Disposition::Other);
     }
 
     #[test]
@@ -2589,7 +2702,7 @@ mod tests {
                 }
                 StopReason::SchemaEnforcementFailed => Disposition::Discard,
                 StopReason::ToolUse => Disposition::ToolUse,
-                StopReason::Other(_) => Disposition::Unknown,
+                StopReason::Other(_) => Disposition::Other,
                 StopReason::EndTurn
                 | StopReason::StopSequence
                 | StopReason::Refusal => Disposition::Done,

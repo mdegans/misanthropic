@@ -50,7 +50,7 @@ use super::{MethodDef, ServerMethodDef, Tool, Use, fs};
 /// A known/unknown union (à la [`model::Model`]/[`Caller`]): commands this crate
 /// has typed support for land in [`Known`]; anything else (e.g. the `undo_edit`
 /// of an older tool version, dropped from `text_editor_20250728`) round-trips
-/// through [`Unknown`](Command::Unknown) rather than failing to deserialize a
+/// through [`Other`](Command::Other) rather than failing to deserialize a
 /// live response.
 ///
 /// [`model::Model`]: crate::model::Model
@@ -64,7 +64,7 @@ pub enum Command {
     Known(Known),
     /// An unrecognized command, kept verbatim so it round-trips. Handle it
     /// yourself or return an error to the model.
-    Unknown {
+    Other {
         /// The raw `command` discriminant.
         command: Cow<'static, str>,
         /// The command's remaining fields.
@@ -140,6 +140,8 @@ impl TryFrom<serde_json::Value> for Command {
 pub enum EditorError {
     /// A path escaped the working directory (traversal / absolute).
     Traversal(String),
+    /// A path is a symbolic link, or goes through one, below the root.
+    Symlink(String),
     /// The path does not exist.
     NotFound(String),
     /// `old_str` did not appear in the file.
@@ -184,6 +186,11 @@ impl std::fmt::Display for EditorError {
                 f,
                 "Error: the path {p} is outside the working directory."
             ),
+            Self::Symlink(p) => write!(
+                f,
+                "Error: the path {p} is a symbolic link, or goes through one. \
+                 Links are not followed. Use another path."
+            ),
             Self::NotFound(p) => write!(f, "Error: File {p} not found"),
             Self::NoMatch { old_str, path } => write!(
                 f,
@@ -192,11 +199,7 @@ impl std::fmt::Display for EditorError {
             ),
             Self::MultipleMatches { old_str, lines } => {
                 let count = lines.len();
-                let lines = lines
-                    .iter()
-                    .map(|l| l.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let lines = super::list_lines(lines);
                 write!(
                     f,
                     "Error: Found {count} matches for `{old_str}` (lines: \
@@ -244,12 +247,12 @@ impl From<std::io::Error> for EditorError {
 
 /// A filesystem-backed [text editor tool] executor, jailed to a single working
 /// directory. Implements [`Tool`] so an editor `tool_use` dispatches through
-/// [`Tool::call`] exactly like a custom tool — it just contributes no
-/// [`definitions`](Tool::definitions) schema of its own, since the definition
-/// is added with [`TextEditor::latest`](crate::tool::TextEditor::latest).
+/// [`Tool::call`] exactly like a custom tool.
 ///
 /// Drop it into a [`ToolBox`](crate::tool::ToolBox) like any other tool, or
-/// **use it directly** by calling [`Tool::call`] with the editor `tool_use`.
+/// **use it directly**: add the definition to the prompt with
+/// [`TextEditor::latest`](crate::tool::TextEditor::latest), and call
+/// [`Tool::call`] with the editor `tool_use`.
 /// Like [`FsMemoryBackend`], it contributes a [`Server`](crate::tool::MethodDef)
 /// def (via [`definitions`](Tool::definitions)) routed by its fixed bare wire
 /// name `"str_replace_based_edit_tool"` rather than namespaced — so a `ToolBox`
@@ -259,6 +262,14 @@ impl From<std::io::Error> for EditorError {
 /// Every path the model sends is taken as root-relative and validated to stay
 /// within [`root`] (no `..` or absolute escapes). Unlike the memory backend
 /// there is no extension allowlist — the editor edits files of any type.
+///
+/// **No symbolic link below the root is followed**, wherever it leads: a path
+/// that is one, or goes through one, is refused, and a listing shows it as what
+/// it is. The root itself can be one. This is looked up just before the file is
+/// used, so it holds against the model, which can't make a link with this tool,
+/// but not against another program that swaps a directory for a link at that
+/// very moment. Don't let one you don't trust, such as a shell you give the
+/// model, write to the same directory. Hard links can't be told from files.
 ///
 /// [text editor tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool>
 /// [`FsMemoryBackend`]: crate::tool::memory::FsMemoryBackend
@@ -300,10 +311,22 @@ impl FsEditorBackend {
     }
 
     /// Map a model-supplied (root-relative) path onto [`root`](Self::root),
-    /// rejecting anything that would escape it. See [`fs::resolve_jailed`].
+    /// rejecting anything that would escape it. See [`fs::resolve_jailed`]. By
+    /// its text alone: use [`locate`](Self::locate) for a path to do something
+    /// with.
     fn resolve(&self, path: &str) -> Result<PathBuf, EditorError> {
         fs::resolve_jailed(&self.root, path, None)
             .ok_or_else(|| EditorError::Traversal(path.to_string()))
+    }
+
+    /// [`resolve`](Self::resolve) a path, rejecting one that is a symbolic
+    /// link or goes through one.
+    async fn locate(&self, path: &str) -> Result<PathBuf, EditorError> {
+        let resolved = self.resolve(path)?;
+        match fs::symlink_below(&self.root, &resolved).await? {
+            Some(_) => Err(EditorError::Symlink(path.to_string())),
+            None => Ok(resolved),
+        }
     }
 
     /// Run one [`Command`], returning the canonical model-facing string.
@@ -325,7 +348,7 @@ impl FsEditorBackend {
                 insert_line,
                 insert_text,
             }) => self.insert(&path, insert_line, &insert_text).await,
-            Command::Unknown { command, rest } => {
+            Command::Other { command, rest } => {
                 let error = fs::malformed::<Known>(&KNOWN, &command, rest);
                 let command = command.into_owned();
                 Err(match error {
@@ -349,7 +372,7 @@ impl FsEditorBackend {
         path: &str,
         range: Option<[i64; 2]>,
     ) -> Result<String, EditorError> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.locate(path).await?;
         match tokio::fs::metadata(&resolved).await {
             Ok(meta) if meta.is_dir() => self.list_dir(&resolved).await,
             Ok(meta) if meta.is_file() => {
@@ -369,19 +392,22 @@ impl FsEditorBackend {
     }
 
     /// A plain, sorted directory listing (one level), directories suffixed with
-    /// `/` — enough for the model to navigate without the memory tool's richer
-    /// JSON-with-mtime shape.
+    /// `/` and symbolic links marked — enough for the model to navigate without
+    /// the memory tool's richer JSON-with-mtime shape.
     async fn list_dir(&self, real: &Path) -> Result<String, EditorError> {
         let mut read_dir = tokio::fs::read_dir(real).await?;
         let mut names = Vec::new();
         while let Some(entry) = read_dir.next_entry().await? {
-            let is_dir =
-                entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
-            let mut name = entry.file_name().to_string_lossy().into_owned();
-            if is_dir {
-                name.push('/');
-            }
-            names.push(name);
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Of the entry itself, not of what a link leads to.
+            names.push(match entry.file_type().await {
+                Ok(kind) if kind.is_dir() => format!("{name}/"),
+                Ok(kind) if kind.is_symlink() => {
+                    format!("{name} (symbolic link, not followed)")
+                }
+                _ => name.into_owned(),
+            });
         }
         names.sort();
         Ok(names.join("\n"))
@@ -392,7 +418,7 @@ impl FsEditorBackend {
         path: &str,
         file_text: &str,
     ) -> Result<String, EditorError> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.locate(path).await?;
         if let Some(parent) = resolved.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -406,7 +432,7 @@ impl FsEditorBackend {
         old_str: &str,
         new_str: &str,
     ) -> Result<String, EditorError> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.locate(path).await?;
         if !self.is_file(&resolved).await {
             return Err(EditorError::NotFound(path.to_string()));
         }
@@ -436,7 +462,7 @@ impl FsEditorBackend {
         insert_line: u64,
         insert_text: &str,
     ) -> Result<String, EditorError> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.locate(path).await?;
         if !self.is_file(&resolved).await {
             return Err(EditorError::NotFound(path.to_string()));
         }
@@ -525,15 +551,15 @@ mod tests {
     #[test]
     fn command_unknown_is_caught_not_dropped() {
         // `undo_edit` was removed in text_editor_20250728; it must round-trip
-        // through `Unknown` rather than fail to deserialize.
+        // through `Other` rather than fail to deserialize.
         let raw = r#"{"command":"undo_edit","path":"a.py"}"#;
         let cmd: Command = serde_json::from_str(raw).unwrap();
         match cmd {
-            Command::Unknown { command, rest } => {
+            Command::Other { command, rest } => {
                 assert_eq!(command, "undo_edit");
                 assert_eq!(rest["path"], "a.py");
             }
-            other => panic!("expected Unknown, got {other:?}"),
+            other => panic!("expected Other, got {other:?}"),
         }
     }
 
@@ -548,6 +574,81 @@ mod tests {
                 Err(EditorError::Traversal(_))
             ));
         }
+    }
+
+    /// The bug: only the text of a path was looked at, so a link below the root
+    /// led out of it, one to nothing too.
+    #[cfg(all(feature = "text-editor-fs", unix))]
+    #[tokio::test]
+    async fn a_symlink_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.py");
+        std::fs::write(&secret, "TOPSECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        symlink(outside.path(), real.join("link")).unwrap();
+        symlink(&secret, real.join("secret.py")).unwrap();
+        symlink(outside.path().join("new.py"), real.join("new.py")).unwrap();
+        // The root itself may be a link.
+        let root = dir.path().join("root");
+        symlink(&real, &root).unwrap();
+        let backend = FsEditorBackend::new(&root).await.unwrap();
+
+        for path in [
+            "link",
+            "link/secret.py",
+            "link/new.py",
+            "secret.py",
+            "new.py",
+        ] {
+            for command in [
+                Known::View {
+                    path: path.into(),
+                    view_range: None,
+                },
+                Known::Create {
+                    path: path.into(),
+                    file_text: "x".into(),
+                },
+                Known::StrReplace {
+                    path: path.into(),
+                    old_str: "TOPSECRET".into(),
+                    new_str: "x".into(),
+                },
+                Known::Insert {
+                    path: path.into(),
+                    insert_line: 0,
+                    insert_text: "x".into(),
+                },
+            ] {
+                let case = format!("{command:?}");
+                let error = backend.run(command.into()).await.unwrap_err();
+                assert!(
+                    matches!(&error, EditorError::Symlink(p) if p == path),
+                    "{case}: {error}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOPSECRET");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+
+        let listing = backend
+            .run(Command::Known(Known::View {
+                path: "".into(),
+                view_range: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            listing,
+            "link (symbolic link, not followed)\n\
+             new.py (symbolic link, not followed)\n\
+             secret.py (symbolic link, not followed)\n\
+             sub/"
+        );
     }
 
     #[cfg(feature = "text-editor-fs")]

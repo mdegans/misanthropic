@@ -75,8 +75,8 @@ impl<T> Page<T> {
 
     /// [`Self::next`], for what walks a whole list: the query for the page
     /// after this one, which `asked` got, with the same limit. An error where
-    /// the walk would never end or would stop short: the page says there is
-    /// more, but is empty or doesn't say after what, or names itself.
+    /// the walk would stop short: the page says there is more, but is empty or
+    /// doesn't say after what. See [`Walk`] for where it would never end.
     #[cfg(feature = "client")]
     pub(crate) fn following(
         &self,
@@ -93,7 +93,7 @@ impl<T> Page<T> {
                           names no last one",
             })?
             .limit(asked.limit);
-        advance(asked, Some(next))
+        Ok(Some(next))
     }
 
     /// Add the page after this one to its end, making one page of both.
@@ -152,14 +152,14 @@ impl Query {
     }
 
     /// Start right after the item with this id. Replaces any other cursor.
-    pub fn after(mut self, id: impl Into<Cow<'static, str>>) -> Self {
-        self.cursor = Some(Cursor::After(id.into()));
+    pub fn after(mut self, id: impl AsRef<str>) -> Self {
+        self.cursor = Some(Cursor::After(id.as_ref().to_owned().into()));
         self
     }
 
     /// End right before the item with this id. Replaces any other cursor.
-    pub fn before(mut self, id: impl Into<Cow<'static, str>>) -> Self {
-        self.cursor = Some(Cursor::Before(id.into()));
+    pub fn before(mut self, id: impl AsRef<str>) -> Self {
+        self.cursor = Some(Cursor::Before(id.as_ref().to_owned().into()));
         self
     }
 
@@ -318,20 +318,58 @@ impl<T> From<Vec<T>> for TokenPage<T> {
     }
 }
 
-/// `next`, the query for the page after the one `asked` for. An error if they
-/// are the same, which would fetch that page forever. For the streams that
-/// walk a whole list.
+/// What a walk of a whole list has seen of it, to end one that gets nowhere: a
+/// server can always name a next page. One whose every page has something new
+/// goes on for as long as the server does.
 #[cfg(feature = "client")]
-pub(crate) fn advance<Q: PartialEq>(
-    asked: &Q,
-    next: Option<Q>,
-) -> crate::client::Result<Option<Q>> {
-    if next.as_ref() == Some(asked) {
-        return Err(crate::client::Error::UnexpectedResponse {
-            message: "the next page of a list is the page just fetched",
-        });
+#[derive(Default)]
+pub(crate) struct Walk {
+    /// The ids of the items so far.
+    items: std::collections::HashSet<String>,
+    /// The cursors of the pages so far.
+    cursors: std::collections::HashSet<String>,
+    /// How many empty pages came in a row.
+    empty: usize,
+}
+
+#[cfg(feature = "client")]
+impl Walk {
+    /// The most empty pages in a row. One is no error, where a page is named by
+    /// a token: the items it was of may be deleted, or filtered out.
+    const EMPTY: usize = 100;
+
+    /// Go past a page with items of these `ids`, to the one after it at the
+    /// `cursor`, if there is one. An error if the page has only items that came
+    /// before, if the next is one that was already fetched, or after too many
+    /// [empty](Self::EMPTY) ones.
+    pub(crate) fn step<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a str>,
+        cursor: Option<&str>,
+    ) -> crate::client::Result<()> {
+        // Whether each is new.
+        let ids: Vec<bool> = ids
+            .into_iter()
+            .map(|id| self.items.insert(id.into()))
+            .collect();
+        self.empty = match ids.is_empty() {
+            true => self.empty.saturating_add(1),
+            false => 0,
+        };
+        let Some(cursor) = cursor else {
+            return Ok(());
+        };
+        let message = if self.empty >= Self::EMPTY {
+            "a list says that it goes on, but its last 100 pages were empty"
+        } else if !ids.is_empty() && !ids.contains(&true) {
+            "a list says that it goes on, but its page has nothing new"
+        } else if !self.cursors.insert(cursor.into()) {
+            "the next page of a list is one that was already fetched"
+        } else {
+            return Ok(());
+        };
+        Err(crate::client::Error::UnexpectedResponse { message })
     }
-    Ok(next)
 }
 
 /// What the two kinds of page share as lists of their `data`.

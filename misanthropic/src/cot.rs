@@ -1,6 +1,9 @@
 //! Basic support for parsing chain of thought within XML tags. Nested tags are
 //! not supported. Bring the [`Thinkable`] trait into scope to use the methods
 //! provided by this module.
+//!
+//! This is for tags in text. The API's own thinking blocks
+//! ([`Block::Thought`]) are not looked at, here or by [`Thinkable`].
 use std::borrow::Cow;
 
 use derive_more::derive::Deref;
@@ -69,6 +72,18 @@ pub enum ThoughtOrSpeech {
 }
 
 impl ThoughtOrSpeech {
+    fn thought(text: &str) -> Self {
+        Self::Thought(Thought {
+            text: text.to_owned().into(),
+        })
+    }
+
+    fn speech(text: &str) -> Self {
+        Self::Speech(Speech {
+            text: text.to_owned().into(),
+        })
+    }
+
     /// Consumes the [`ThoughtOrSpeech`] and returns the [`Thought`] if it is a
     /// [`Thought`].
     pub fn into_thought(self) -> Option<Thought> {
@@ -89,15 +104,19 @@ impl ThoughtOrSpeech {
 }
 
 /// An iterator over [`ThoughtOrSpeech`]es.
+///
+/// So as not to leak a thought, a start tag that is never closed makes all
+/// after it a [`Thought`], and an end tag that was never opened all before it,
+/// back to the last tag.
+///
+/// It reads the text once for each tag, however many of them there are.
 pub struct ThoughtsAndSpeech<'a> {
-    /// The text being iterated over.
-    text: &'a str,
+    /// The text still to come.
+    rest: &'a str,
     /// The start tags for thoughts.
-    start_tags: &'static [&'static str],
+    start_tags: Tags,
     /// The end tags for thoughts.
-    end_tags: &'static [&'static str],
-    /// The current index in the text.
-    index: usize,
+    end_tags: Tags,
 }
 
 impl<'a> ThoughtsAndSpeech<'a> {
@@ -106,127 +125,137 @@ impl<'a> ThoughtsAndSpeech<'a> {
         Self::new_custom(text, DEFAULT_START_TAGS, DEFAULT_END_TAGS)
     }
 
-    /// Create a new [`ThoughtsAndSpeech`] iterator with custom start and end tags.
-    ///
-    /// # Panics
-    /// - In debug builds if the length of `start_tags` and `end_tags` are not
-    ///   equal.
+    /// Create a new [`ThoughtsAndSpeech`] iterator with custom start and end
+    /// tags. A start tag goes with the end tag at the same place in the other
+    /// list; one that has none ends at any end tag. An empty tag is never
+    /// found.
     pub fn new_custom(
         text: &'a str,
         start_tags: &'static [&'static str],
         end_tags: &'static [&'static str],
     ) -> Self {
-        debug_assert_eq!(start_tags.len(), end_tags.len());
         Self {
-            text,
-            start_tags,
-            end_tags,
-            index: 0,
+            rest: text,
+            start_tags: Tags::new(start_tags),
+            end_tags: Tags::new(end_tags),
         }
+    }
+}
+
+/// Tags to look for in a text that only gets shorter, from its start. Where
+/// each was found is kept until the text is past it, so that no part of the
+/// text is searched twice for the same tag.
+struct Tags(Vec<Tag>);
+
+struct Tag {
+    text: &'static str,
+    /// Where it is next, as the length of the text from there on: that stays
+    /// the same as the text gets shorter. `None` if there is no more of it.
+    next: Option<usize>,
+}
+
+impl Tags {
+    fn new(tags: &[&'static str]) -> Self {
+        let tag = |text: &&'static str| Tag {
+            text,
+            // Longer than any text: not yet looked for.
+            next: Some(usize::MAX),
+        };
+        Self(tags.iter().map(tag).collect())
+    }
+
+    /// `text` around the first of the tags in it: what comes before the tag,
+    /// which one it is, and what comes after.
+    fn split<'a>(
+        &mut self,
+        text: &'a str,
+    ) -> Option<(&'a str, usize, &'a str)> {
+        self.0
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, tag)| {
+                let (before, after) = tag.split(text)?;
+                Some((before, i, after))
+            })
+            .min_by_key(|(before, ..)| before.len())
+    }
+
+    /// `text` around the first of the tag at place `i` in the list.
+    fn split_at<'a>(
+        &mut self,
+        i: usize,
+        text: &'a str,
+    ) -> Option<(&'a str, &'a str)> {
+        self.0.get_mut(i)?.split(text)
+    }
+}
+
+impl Tag {
+    fn split<'a>(&mut self, text: &'a str) -> Option<(&'a str, &'a str)> {
+        if self.next? > text.len() {
+            self.next = text
+                .split_once(self.text)
+                // Found everywhere, an empty one would never let the text end.
+                .filter(|_| !self.text.is_empty())
+                .and_then(|(before, _)| text.len().checked_sub(before.len()));
+        }
+        let before = text.len().checked_sub(self.next?)?;
+        let (before, found) = text.split_at_checked(before)?;
+        Some((before, found.strip_prefix(self.text)?))
     }
 }
 
 impl<'a> Iterator for ThoughtsAndSpeech<'a> {
     type Item = ThoughtOrSpeech;
 
-    #[allow(clippy::needless_return)] // becuase it's harder to read without it
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.text.len() {
+        let rest = self.rest;
+        if rest.is_empty() {
             return None;
         }
 
-        let rest = &self.text[self.index..];
-        // The next of `tags`: where it is, and which.
-        let next = |tags: &[&'static str]| {
-            tags.iter()
-                .enumerate()
-                .filter_map(|(i, &tag)| rest.find(tag).map(|at| (at, i, tag)))
-                .min_by_key(|(at, ..)| *at)
-        };
-
-        let start = next(self.start_tags);
-        // A thought ends with its own kind of end tag. If the agent closed it
-        // with another kind, the next one will do.
-        let own_end =
-            start.filter(|(at, ..)| *at == 0).and_then(|(_, i, _)| {
-                let tag = *self.end_tags.get(i)?;
-                rest.find(tag).map(|at| (at, tag))
-            });
-        let end_pair = own_end
-            .or_else(|| next(self.end_tags).map(|(at, _, tag)| (at, tag)));
+        let end = self.end_tags.split(rest);
         // An end tag that comes before the next start tag lost its own.
-        let start_pair = start
-            .map(|(at, _, tag)| (at, tag))
-            .filter(|(at, _)| end_pair.is_none_or(|(end, _)| *at < end));
+        let start = self.start_tags.split(rest).filter(|(before, ..)| {
+            end.is_none_or(|(thought, ..)| before.len() <= thought.len())
+        });
 
-        if let Some((start, _)) = &start_pair
-            && *start != 0
-        {
-            // There is speech before the start tag. Return it.
-            let speech = Some(ThoughtOrSpeech::Speech(Speech {
-                text: self.text[self.index..self.index + *start]
-                    .to_owned()
-                    .into(),
-            }));
-            self.index += start;
-            return speech;
-        }
-
-        match (start_pair, end_pair) {
-            (Some((start, start_tag)), Some((end, end_tag))) => {
-                // We have a pair of tags. We need to return everything between
-                // the start and end tags as a thought.
-                let thought_start = self.index + start + start_tag.len();
-                let thought_end = self.index + end;
-                let thought = Some(ThoughtOrSpeech::Thought(Thought {
-                    text: self.text[thought_start..thought_end]
-                        .to_owned()
-                        .into(),
-                }));
-
-                // And then set the index to the end of the end tag.
-                self.index = thought_end + end_tag.len();
-                return thought;
+        let (item, rest) = match (start, end) {
+            (Some(("", i, after)), _) => {
+                // A thought ends with its own kind of end tag. If the agent
+                // closed it with another kind, the next one will do. If it
+                // forgot to, the rest is a thought: we don't want to leak one.
+                let (thought, after) = self
+                    .end_tags
+                    .split_at(i, after)
+                    .or_else(|| {
+                        let (thought, _, after) = self.end_tags.split(after)?;
+                        Some((thought, after))
+                    })
+                    .unwrap_or((after, ""));
+                (ThoughtOrSpeech::thought(thought), after)
             }
-            (Some((start, start_tag)), None) => {
-                // We have a start tag, but no end tag. The rest of the text is
-                // a thought (because if the agent forgot, we don't want to leak
-                // thoughts).
-                let thought_start = self.index + start + start_tag.len();
-                let thought_end = self.text.len();
-                let thought = Some(ThoughtOrSpeech::Thought(Thought {
-                    text: self.text[thought_start..thought_end]
-                        .to_owned()
-                        .into(),
-                }));
-
-                self.index = thought_end;
-                return thought;
+            // Speech up to a start tag, which is next. It is a prefix of the
+            // text, so the default is never used.
+            (Some((speech, ..)), _) => (
+                ThoughtOrSpeech::speech(speech),
+                rest.strip_prefix(speech).unwrap_or_default(),
+            ),
+            // An end tag, but no start tag. Everything up to it is a thought
+            // (same rationale as above).
+            (_, Some((thought, _, after))) => {
+                (ThoughtOrSpeech::thought(thought), after)
             }
-            (None, Some((end, end_tag))) => {
-                // We have an end tag, but no start tag. Everything up to the
-                // end tag is a thought (same rationale as above).
-                let thought = Some(ThoughtOrSpeech::Thought(Thought {
-                    text: self.text[self.index..self.index + end]
-                        .to_owned()
-                        .into(),
-                }));
-                self.index += end + end_tag.len();
-                return thought;
-            }
-            (None, None) => {
-                // There are no tags. The entire text is speech.
-                let speech = Some(ThoughtOrSpeech::Speech(Speech {
-                    text: self.text[self.index..].to_owned().into(),
-                }));
-                self.index = self.text.len();
-                return speech;
-            }
-        }
+            // No tags. The entire text is speech.
+            (_, None) => (ThoughtOrSpeech::speech(rest), ""),
+        };
+        self.rest = rest;
+        Some(item)
     }
 }
 
-/// A trait for types containing [`Thought`]s and [`Speech`].
+/// A trait for types containing [`Thought`]s and [`Speech`], in their
+/// [`Block::Text`]s. Other blocks have neither.
 pub trait Thinkable {
     /// Return an iterator of [`ThoughtOrSpeech`] with custom start and end
     /// tags.
@@ -280,9 +309,6 @@ pub trait Thinkable {
 impl Thinkable for Block {
     /// Get an iterator over the thoughts and speech in the block with custom
     /// start and end tags.
-    ///
-    /// # Panics
-    /// - If the length of `start_tags` and `end_tags` are not equal.
     fn thoughts_and_speech_custom(
         &self,
         start_tags: &'static [&'static str],
@@ -300,9 +326,6 @@ impl Thinkable for Block {
 impl Thinkable for Content {
     /// Get an iterator over the thoughts and speech in the content with custom
     /// start and end tags.
-    ///
-    /// # Panics
-    /// - If the length of `start_tags` and `end_tags` are not equal.
     fn thoughts_and_speech_custom(
         &self,
         start_tags: &'static [&'static str],
@@ -317,9 +340,6 @@ impl Thinkable for Content {
 impl Thinkable for Message {
     /// Get an iterator over the thoughts and speech in the message with custom
     /// start and end tags.
-    ///
-    /// # Panics
-    /// - If the length of `start_tags` and `end_tags` are not equal.
     fn thoughts_and_speech_custom(
         &self,
         start_tags: &'static [&'static str],
@@ -458,6 +478,209 @@ mod tests {
             assert_eq!(texts, thoughts, "{text}");
             let texts: Vec<_> =
                 message.speech().map(|s| s.text.into_owned()).collect();
+            assert_eq!(texts, speech, "{text}");
+        }
+    }
+
+    /// How it was done with indices before 1.0, which panicked for some tags a
+    /// caller can choose, but not for the default ones.
+    fn with_indices(text: &str) -> Vec<(bool, String)> {
+        let mut found = vec![];
+        let mut index = 0;
+        while index < text.len() {
+            let rest = &text[index..];
+            let next = |tags: &[&'static str]| {
+                tags.iter()
+                    .enumerate()
+                    .filter_map(|(i, &tag)| {
+                        rest.find(tag).map(|at| (at, i, tag))
+                    })
+                    .min_by_key(|(at, ..)| *at)
+            };
+            let start = next(DEFAULT_START_TAGS);
+            let own =
+                start.filter(|(at, ..)| *at == 0).and_then(|(_, i, _)| {
+                    let tag = DEFAULT_END_TAGS[i];
+                    rest.find(tag).map(|at| (at, tag))
+                });
+            let end = own.or_else(|| {
+                next(DEFAULT_END_TAGS).map(|(at, _, tag)| (at, tag))
+            });
+            let start = start
+                .map(|(at, _, tag)| (at, tag))
+                .filter(|(at, _)| end.is_none_or(|(end, _)| *at < end));
+            let (is_thought, range, len) = match (start, end) {
+                (Some((at @ 1.., _)), _) => (false, 0..at, at),
+                (Some((_, tag)), Some((end, end_tag))) => {
+                    (true, tag.len()..end, end + end_tag.len())
+                }
+                (Some((_, tag)), None) => {
+                    (true, tag.len()..rest.len(), rest.len())
+                }
+                (None, Some((end, tag))) => (true, 0..end, end + tag.len()),
+                (None, None) => (false, 0..rest.len(), rest.len()),
+            };
+            found.push((is_thought, rest[range].to_owned()));
+            index += len;
+        }
+        found
+    }
+
+    /// Every text of up to `n` of the `parts`.
+    fn texts(parts: &[&str], n: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut longest = all.clone();
+        for _ in 0..n {
+            longest = longest
+                .iter()
+                .flat_map(|text| parts.iter().map(move |p| text.clone() + p))
+                .collect();
+            all.extend(longest.iter().cloned());
+        }
+        all
+    }
+
+    #[test]
+    fn the_default_tags_split_as_with_indices() {
+        let mut parts = vec!["a", "é ", "<", "</think"];
+        parts.extend(&DEFAULT_START_TAGS[..3]);
+        parts.extend(&DEFAULT_END_TAGS[..3]);
+        for text in texts(&parts, 5) {
+            let split: Vec<_> = ThoughtsAndSpeech::new(&text)
+                .map(|item| match item {
+                    ThoughtOrSpeech::Thought(t) => (true, t.text.into_owned()),
+                    ThoughtOrSpeech::Speech(s) => (false, s.text.into_owned()),
+                })
+                .collect();
+            assert_eq!(split, with_indices(&text), "{text:?}");
+        }
+    }
+
+    /// How it was done with a search of all the rest, for every tag, for every
+    /// item.
+    fn searching_anew(
+        mut rest: &str,
+        starts: &[&str],
+        ends: &[&str],
+    ) -> Vec<(bool, String)> {
+        fn first<'a>(
+            text: &'a str,
+            tags: &[&str],
+        ) -> Option<(&'a str, usize, &'a str)> {
+            tags.iter()
+                .enumerate()
+                .filter(|(_, tag)| !tag.is_empty())
+                .filter_map(|(i, tag)| {
+                    let (before, after) = text.split_once(tag)?;
+                    Some((before, i, after))
+                })
+                .min_by_key(|(before, ..)| before.len())
+        }
+
+        let mut found = vec![];
+        while !rest.is_empty() {
+            let end = first(rest, ends);
+            let start = first(rest, starts).filter(|(before, ..)| {
+                end.is_none_or(|(end, ..)| before.len() <= end.len())
+            });
+            let (is_thought, text, after) = match (start, end) {
+                (Some(("", i, after)), _) => ends
+                    .get(i)
+                    .and_then(|tag| first(after, &[tag]))
+                    .or_else(|| first(after, ends))
+                    .map_or((true, after, ""), |(text, _, after)| {
+                        (true, text, after)
+                    }),
+                (Some((text, ..)), _) => (false, text, &rest[text.len()..]),
+                (_, Some((text, _, after))) => (true, text, after),
+                (_, None) => (false, rest, ""),
+            };
+            found.push((is_thought, text.to_owned()));
+            rest = after;
+        }
+        found
+    }
+
+    /// The bug: every item searched all of the rest for every tag, so this,
+    /// three megabytes that a model can write, took minutes.
+    #[test]
+    fn many_tags_take_one_pass() {
+        let n = 200_000;
+        // In the second, its own end tag never comes.
+        for part in ["<think></think>", "<think></thought>", "a</think>"] {
+            let (done, finished) = std::sync::mpsc::channel();
+            // In a thread, to not wait for the bug.
+            std::thread::spawn(move || {
+                let text = part.repeat(n);
+                done.send(ThoughtsAndSpeech::new(&text).count()).unwrap();
+            });
+            let count =
+                finished.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(count.expect("in time"), n, "{part}");
+        }
+    }
+
+    /// Empty tags, tags that overlap or are the same, that split a character's
+    /// neighbours, and lists of different lengths.
+    #[test]
+    fn any_tags_do() {
+        type Tags = &'static [&'static str];
+        let lists: [Tags; 9] = [
+            &[],
+            &[""],
+            &["a"],
+            &["aa", "a"],
+            &["", "ab"],
+            &["ba", "é"],
+            &["aba"],
+            &["é", "éa", ""],
+            &["b", "", "bé"],
+        ];
+        for text in texts(&["a", "b", "é"], 6) {
+            for (start, end) in
+                lists.iter().flat_map(|s| lists.iter().map(move |e| (s, e)))
+            {
+                let case = format!("{text:?} {start:?} {end:?}");
+                // Each takes some of the text, so there can't be more.
+                let most = text.len() + 1;
+                let items: Vec<_> =
+                    ThoughtsAndSpeech::new_custom(&text, start, end)
+                        .take(most)
+                        .collect();
+                assert!(items.len() < most, "{case}");
+                let items: Vec<_> = items
+                    .into_iter()
+                    .map(|item| match item {
+                        ThoughtOrSpeech::Thought(t) => (true, t.to_string()),
+                        ThoughtOrSpeech::Speech(s) => (false, s.to_string()),
+                    })
+                    .collect();
+                assert_eq!(items, searching_anew(&text, start, end), "{case}");
+            }
+        }
+    }
+
+    /// Where the old indices would have been out of order, and a tag that both
+    /// starts and ends.
+    #[test]
+    fn tags_that_overlap_split_in_order() {
+        for (text, start, end, thoughts, speech) in [
+            ("<<a b<a c", "<<a", "<a", &[" b"][..], &[" c"][..]),
+            ("hi|a|bye", "|", "|", &["a"], &["hi", "bye"]),
+            ("hi", "", "", &[], &["hi"]),
+        ] {
+            let message: prompt::Message = (Role::Assistant, text).into();
+            let (start, end): (&[_], &[_]) =
+                (vec![start].leak(), vec![end].leak());
+            let texts: Vec<_> = message
+                .thoughts_custom(start, end)
+                .map(|t| t.text.into_owned())
+                .collect();
+            assert_eq!(texts, thoughts, "{text}");
+            let texts: Vec<_> = message
+                .speech_custom(start, end)
+                .map(|s| s.text.into_owned())
+                .collect();
             assert_eq!(texts, speech, "{text}");
         }
     }

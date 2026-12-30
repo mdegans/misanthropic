@@ -6,7 +6,7 @@
 //! mailbox; the `Chat` driver races the notification [`Stream`] against user
 //! input and seats turns append-only. [`Notification::preferred_roles`] is a
 //! preference (`[System, User]`); the driver resolves it per model via
-//! [`Prompt::resolve_role`] — Haiku lands as user, Opus 4.8+ as system.
+//! [`Prompt::resolve_role`] — Haiku 4.5 gets it as user, Opus 5 as system.
 //!
 //! ```sh
 //! cargo run --features client --example reminder

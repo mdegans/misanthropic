@@ -11,10 +11,12 @@ use misanthropic::{
     batch::{Batch, BatchResult, Id, Meta, Pending, Stats, Status},
     client::{AnthropicError, Error},
     files::{self, Upload},
+    key::Token,
     page::{Query, TokenQuery},
     prompt::{SkillSource, message::Role},
     skills::{self, Files},
     stream::FilterExt,
+    tool::McpServer,
 };
 use serde_json::{Value, json};
 use wiremock::{
@@ -328,6 +330,36 @@ async fn request_follows_the_prompts_stream_flag() {
     ));
 }
 
+/// An event over the limit ends the stream in an error that names it, for
+/// whatever reads the stream, and in that error only.
+#[tokio::test]
+async fn an_event_over_the_limit_ends_the_stream() {
+    use misanthropic::stream::Error;
+
+    const LIMIT: usize = 1024;
+    let (server, client) = setup().await;
+    let (start, _) = THINKING_SSE.split_once("\n\n").unwrap();
+    let body = format!("{start}\n\ndata: {}", "x".repeat(LIMIT));
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let client = client.buffer_limit(LIMIT);
+
+    let events: Vec<_> = client.stream(prompt()).await.unwrap().collect().await;
+    let [Ok(_), Err(error @ Error::TooLong { error: long })] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(long.limit, LIMIT);
+    let says = "limit of 1024 bytes, which `Client::buffer_limit` sets";
+    assert!(error.to_string().contains(says), "{error}");
+
+    let text = client.stream(prompt()).await.unwrap().text();
+    let text: Result<String, _> = text.try_collect().await;
+    assert!(matches!(text, Err(Error::TooLong { .. })), "{text:?}");
+}
+
 #[tokio::test]
 async fn rate_limit_carries_retry_after() {
     let (server, client) = setup().await;
@@ -366,11 +398,9 @@ async fn overloaded_without_retry_after() {
 
     assert!(matches!(
         err,
-        Error::Anthropic(AnthropicError::Overloaded {
-            retry_after: None,
-            ..
-        })
+        Error::Anthropic(AnthropicError::Overloaded { .. })
     ));
+    assert_eq!(err.retry_after(), None);
 }
 
 #[tokio::test]
@@ -699,6 +729,78 @@ async fn count_tokens_reports_a_bad_body() {
     ));
 }
 
+/// An MCP server's token is in every request the client sends, though not in
+/// a prompt that anything else serializes.
+#[tokio::test]
+async fn every_request_has_the_mcp_token() {
+    const TOKEN: &str = "not-a-real-token";
+
+    let (server, client) = setup().await;
+    // Any answer will do.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let url = format!("{}/raw", server.uri());
+
+    let send = async |prompt: Prompt| {
+        let batch = client.tagged_batch([("a", prompt.clone())]).await;
+        [
+            client.message(&prompt).await.err(),
+            client
+                .message(CachedPrompt::from(prompt.clone()))
+                .await
+                .err(),
+            client.stream(&prompt).await.err(),
+            client.request(&prompt).await.err(),
+            client.request_custom(&prompt, &url).await.err(),
+            // As a `Chat` does.
+            Transport::send(&client, &prompt).await.err(),
+            client.count_tokens(&prompt).await.err(),
+            client.batch([prompt.clone(), prompt.clone()]).await.err(),
+            batch.err(),
+            client.post(&url, &prompt).await.err(),
+            client.post_raw(&url, &prompt).await.err(),
+        ]
+    };
+    let wiki = || McpServer::new("wiki", "https://mcp.example.com/mcp");
+    let with = |token: Token| {
+        prompt().add_mcp_server(wiki().authorization_token(token))
+    };
+
+    let prompt = with(Token::new(TOKEN.into()));
+    let sends = send(prompt.clone()).await.len();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), sends);
+    for request in requests {
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(body.contains(TOKEN), "{}: {body}", request.url);
+        assert!(!body.contains(Token::REDACTED), "{}: {body}", request.url);
+    }
+
+    // Saved and loaded, it has lost the token, and says so.
+    let saved = serde_json::to_string(&prompt).unwrap();
+    assert!(!saved.contains(TOKEN));
+    let loaded: Prompt = serde_json::from_str(&saved).unwrap();
+    // So does one that was serialized by the caller.
+    let json = client.message(serde_json::to_value(&prompt).unwrap()).await;
+    for error in send(loaded).await.into_iter().chain([json.err()]) {
+        let Some(Error::McpTokenLeftOut { server }) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(server, "wiki");
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), sends, "nothing more was sent");
+
+    // Unless it was to be kept.
+    let kept = with(Token::new(TOKEN.into()).serialized());
+    let kept = serde_json::to_string(&kept).unwrap();
+    let loaded: Prompt = serde_json::from_str(&kept).unwrap();
+    client.message(&loaded).await.unwrap_err();
+    assert!(sent(&server, sends).await.to_string().contains(TOKEN));
+}
+
 #[tokio::test]
 async fn batch_submit_poll_and_collect() {
     let (server, client) = setup().await;
@@ -739,6 +841,9 @@ async fn batch_submit_poll_and_collect() {
         .up_to_n_times(1)
         .mount(&server)
         .await;
+    // Saved, and loaded by another process.
+    let saved = serde_json::to_string(&pending).unwrap();
+    let pending: Pending<Prompt> = serde_json::from_str(&saved).unwrap();
     let Ok(Batch::Pending(pending)) = client.batch_poll(pending).await else {
         panic!("expected the batch to still be pending");
     };
@@ -829,7 +934,7 @@ async fn batch_poll_failure_hands_the_batch_back() {
     };
     let (err, pending) = err.decompose();
     assert!(matches!(err, Error::Parse(_)));
-    assert_eq!(pending.meta().id, BATCH_ID);
+    assert_eq!(pending.meta().id.as_str(), BATCH_ID);
 }
 
 #[tokio::test]
@@ -884,7 +989,10 @@ async fn batches_streams_every_page() {
         .await;
 
     let mut batches = client.batches();
-    assert_eq!(batches.try_next().await.unwrap().unwrap().id, BATCH_A);
+    assert_eq!(
+        batches.try_next().await.unwrap().unwrap().id.as_str(),
+        BATCH_A
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     assert!(batches.try_next().await.unwrap().is_none());
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -928,7 +1036,7 @@ async fn batches_page_pages_both_ways() {
 
     let query = Query::default().limit(1).before(BATCH_A);
     let page = client.batches_page(query).await.unwrap();
-    assert_eq!(page[0].id, BATCH_B);
+    assert_eq!(page[0].id.as_str(), BATCH_B);
     assert!(page.previous().is_none());
 }
 
@@ -988,7 +1096,10 @@ async fn batch_cancel_retrieve_results_and_delete() {
     assert!(results.values().all(BatchResult::is_canceled));
 
     // …or a bare id.
-    assert_eq!(client.batch_delete(BATCH_A).await.unwrap().id, BATCH_A);
+    assert_eq!(
+        client.batch_delete(BATCH_A).await.unwrap().id.as_str(),
+        BATCH_A
+    );
 }
 
 /// What the API says to each at the wrong time, and to `batch_results` a
@@ -1054,7 +1165,8 @@ async fn a_batch_with_a_bad_id_is_not_sent() {
         let Err(error) = tagged.await else {
             panic!("{ids:?} was sent");
         };
-        assert!(matches!(error, Error::BatchId(_)), "{error}");
+        assert!(matches!(error, Error::PromptId(_)), "{error}");
+        assert_eq!(serde_json::to_value(&error).unwrap()["type"], "prompt_id");
     }
     // A prompt's id is never part of a URL; the batch's own is, and has other
     // rules: `..` would name another endpoint, a space is only escaped.
@@ -1116,7 +1228,7 @@ async fn an_ended_batch_without_results_is_an_error() {
     };
     assert!(matches!(
         &error.client_error,
-        Error::NoBatchResults { id } if id == BATCH_ID
+        Error::NoBatchResults { id } if id.as_str() == BATCH_ID
     ));
     let pending = error.into_pending();
     assert!(pending.is_done());
@@ -2074,13 +2186,9 @@ async fn a_redirect_never_takes_the_key_to_another_host() {
         .mount(&server)
         .await;
 
-    for client in [
-        client.clone(),
-        Client {
-            credential: Key::bearer("not-a-token".into()).unwrap().into(),
-            ..client.clone()
-        },
-    ] {
+    let mut bearer = client.clone();
+    bearer.credential = Key::bearer("not-a-token".into()).unwrap().into();
+    for client in [client.clone(), bearer] {
         for error in [
             client.count_tokens(prompt()).await.unwrap_err(),
             client.models().await.unwrap_err(),
@@ -2095,6 +2203,38 @@ async fn a_redirect_never_takes_the_key_to_another_host() {
     assert!(elsewhere.received_requests().await.unwrap().is_empty());
 
     client.message(prompt()).await.unwrap();
+}
+
+/// The endpoints are public fields, so any URL can be in one.
+#[tokio::test]
+async fn an_endpoint_that_can_have_no_path_is_an_error() {
+    let mut client = Client::new(key()).unwrap();
+    client.models_url =
+        std::sync::Arc::new(reqwest::Url::parse("data:x").unwrap());
+    let error = client.model("claude-opus-5-6").await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+}
+
+/// Nor does a caller's own HTTP client, made with the crate's builder, which
+/// has the crate's headers too.
+#[tokio::test]
+async fn http_builder_keeps_the_settings_of_the_client() {
+    let (server, _) = setup().await;
+    let (elsewhere, _) = setup().await;
+    let away = elsewhere.uri();
+    Mock::given(header("user-agent", Client::USER_AGENT))
+        .and(header("content-type", "application/json"))
+        .respond_with(
+            ResponseTemplate::new(307).insert_header("location", away.as_str()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let http = Client::http_builder().no_proxy().build().unwrap();
+    let error = http.get(server.uri()).send().await.unwrap_err();
+    assert!(error.is_redirect(), "{error:?}");
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
 }
 
 /// Nor does the URL that an ended batch gives for its results, whatever kind
@@ -2289,6 +2429,22 @@ async fn a_failure_whose_body_is_cut_off_keeps_its_status() {
         error,
         Error::Anthropic(AnthropicError::Overloaded { .. })
     ));
+}
+
+/// The bug: it was not, so the loop in `batch::Error`'s docs gave up on a batch
+/// whose download was cut off.
+#[tokio::test]
+async fn an_answer_that_breaks_off_is_retryable() {
+    let base = raw("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+         content-length: 500\r\n\r\n{\"id\":");
+    let client = Client::new(key()).unwrap().base_url(base).unwrap();
+    for error in [
+        client.message(prompt()).await.map(drop).unwrap_err(),
+        client.batch_results(BATCH_ID).await.map(drop).unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::HTTP(_)), "{error:?}");
+        assert!(error.is_retryable(), "{error:?}");
+    }
 }
 
 /// Whatever the status, the kind and the body: the API's docs have
@@ -2489,6 +2645,522 @@ async fn an_error_does_not_show_a_named_secret() {
     assert!(!shown.contains("MCPSECRET"), "{shown}");
     assert!(shown.contains("[REDACTED]"), "{shown}");
     assert!(shown.contains("rejected"), "{shown}");
+}
+
+/// The bug: only the client's own credential was left out of what a server
+/// quotes, and other secrets only by their name in JSON.
+#[tokio::test]
+async fn an_error_does_not_quote_a_secret_of_the_request() {
+    const SECRETS: [&str; 4] = [
+        "mcp/S3cret+9f8e7d6c==",
+        "path-0123456789abcdef",
+        "credit_ABCDEFGH/ijkl==",
+        "resume_ZYXWVUTS/rqpo==",
+    ];
+    let [token, path, credit, resumption] = SECRETS;
+    let prompt = prompt()
+        .add_mcp_server(
+            McpServer::new("a", format!("https://mcp.example.com/{path}/mcp"))
+                .authorization_token(token.to_string()),
+        )
+        .fallback_credit_token(credit)
+        .resumption(misanthropic::prompt::ResumptionToken::from(resumption));
+
+    // As the server gets it.
+    let (server, client) = setup().await;
+    client.message(&prompt).await.unwrap_err();
+    let request = sent(&server, 0).await;
+    let text = request.to_string();
+    for secret in SECRETS {
+        assert!(text.contains(secret), "{secret} in {text}");
+    }
+    let html = text.replace('&', "&amp;").replace('"', "&quot;");
+    let quotes = [
+        text.clone(),
+        text.replace('/', r"\/"),
+        text.replace('"', "'"),
+        html.replace('/', "&#x2F;").replace('=', "&#61;"),
+        html,
+        serde_json::to_string(&text).unwrap(),
+    ];
+
+    for quote in quotes {
+        let error = error_body("api_error", &format!("upstream: {quote}"));
+        let mut detailed = error_body("api_error", "upstream");
+        detailed["error"]["details"] = json!({
+            "error_code": "x", "said": quote, "request": request,
+        });
+        let odd = json!({"type": "message_start", "message": quote, "é": 1});
+        for (body, stays) in [
+            (error.to_string(), "upstream"),
+            (detailed.to_string(), "error_code"),
+            (odd.to_string(), "e"),
+            (format!("<pre>upstream: {quote}</pre>"), "upstream"),
+            (json!(quote).to_string(), "model"),
+        ] {
+            let mut errors = vec![];
+            for status in [200, 400] {
+                let (server, client) = setup().await;
+                Mock::given(method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .set_body_string(body.as_str()),
+                    )
+                    .mount(&server)
+                    .await;
+                let error = client.message(&prompt).await.unwrap_err();
+                errors.push((
+                    format!("{error}\n{error:?}"),
+                    serde_json::to_string(&error).unwrap(),
+                ));
+                if status == 200 {
+                    continue;
+                }
+                // The same in a batch.
+                let error = client.batch([&prompt]).await.unwrap_err();
+                errors.push((
+                    format!("{error}\n{error:?}"),
+                    serde_json::to_string(&error).unwrap(),
+                ));
+            }
+            let (server, client) = setup().await;
+            let event = format!("event: error\ndata: {body}\n\n");
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(event, "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+            let mut stream = client.stream(&prompt).await.unwrap();
+            let error = stream.next().await.unwrap().unwrap_err();
+            errors.push((
+                format!("{error}\n{error:?}"),
+                serde_json::to_string(&error).unwrap(),
+            ));
+
+            for (shown, json) in errors {
+                let shown = format!("{shown}\n{json}");
+                // Escaped or not, some of these is in each.
+                for part in
+                    ["S3cret", "9f8e7d", "0123456789", "ABCDEFGH", "ZYXWVUTS"]
+                {
+                    assert!(!shown.contains(part), "{part} in {shown}");
+                }
+                // This one says only what it expected.
+                let says = shown.contains(stays)
+                    || shown.starts_with("Parse error: expected value");
+                assert!(says, "{stays} not in {shown}");
+            }
+        }
+    }
+}
+
+/// The bug: 8 letters of a path were enough to take a word out of an error.
+#[tokio::test]
+async fn an_error_keeps_the_words_an_mcp_url_has_too() {
+    for (url, message) in [
+        (
+            "https://mcp.example.com/messages-endpoint-v1",
+            "messages.3.content.0: tool_use ids must be unique",
+        ),
+        (
+            "https://gitmcp.io/modelcontextprotocol/x",
+            "unsupported modelcontextprotocol version",
+        ),
+        (
+            "https://MCP.Example-Requests.com/mcp",
+            "mcp.example-requests.com failed: too many requests",
+        ),
+    ] {
+        let (server, client) = setup().await;
+        let body = error_body("invalid_request_error", message);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(body))
+            .mount(&server)
+            .await;
+        let prompt = prompt().add_mcp_server(McpServer::new("a", url));
+        let Error::Anthropic(error) = client.message(prompt).await.unwrap_err()
+        else {
+            panic!("not an API error");
+        };
+        assert_eq!(error.message(), message);
+    }
+}
+
+/// A gateway can take its key in the query, which a page that echoes the
+/// request shows, and so did the error of a connection that failed.
+#[tokio::test]
+async fn an_error_does_not_quote_the_query_of_the_base_url() {
+    const SECRET: &str = "SUPERSECRETVALUE123";
+    let (server, _) = setup().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(|request: &Request| {
+            let url = &request.url;
+            let query = url.query().unwrap_or_default();
+            ResponseTemplate::new(404).set_body_string(format!(
+                "<pre>Cannot serve {}?{query}</pre>",
+                url.path()
+            ))
+        })
+        .mount(&server)
+        .await;
+    // Nothing listens on the first port.
+    for (base, says) in [
+        (server.uri(), "Cannot serve"),
+        ("http://127.0.0.1:1".into(), "http://127.0.0.1:1/gw/v1/"),
+    ] {
+        let base = format!("{base}/gw?code={SECRET}");
+        let client = Client::new(key()).unwrap().base_url(&base).unwrap();
+        for error in [
+            client.message(prompt()).await.unwrap_err(),
+            client.models().await.unwrap_err(),
+            client.file("file_1").await.unwrap_err(),
+            client.batch_cancel("b").await.unwrap_err(),
+            client.upload_file(("a", "b")).await.unwrap_err(),
+            // The caller's own URL.
+            Client::new(key())
+                .unwrap()
+                .request_custom(prompt(), base.replace('?', "/v1/x?"))
+                .await
+                .err()
+                .unwrap(),
+        ] {
+            let json = serde_json::to_string(&error).unwrap();
+            let shown = format!("{error} {error:?} {json}");
+            assert!(!shown.contains(SECRET), "{shown}");
+            assert!(shown.contains(says), "{shown}");
+        }
+    }
+    // What we ask with is no secret.
+    let client = Client::new(key()).unwrap().base_url(server.uri()).unwrap();
+    let query = Query::default().after("msgbatch_0123456789");
+    let error = client.batches_page(query).await.unwrap_err();
+    assert!(error.to_string().contains("msgbatch_0123456789"), "{error}");
+}
+
+/// The bug: an empty page ended a list in an error, though it named the next.
+#[tokio::test]
+async fn an_empty_page_is_not_the_end() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn walk(
+        empty: usize,
+    ) -> [(Result<usize, Error>, Result<usize, Error>); 3] {
+        let (server, client) = setup().await;
+        let n = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .respond_with(move |request: &Request| {
+                let item = match request.url.path() {
+                    "/v1/files" => FILE,
+                    "/v1/skills" => SKILL,
+                    _ => SKILL_VERSION,
+                };
+                let item: Value = serde_json::from_str(item).unwrap();
+                // An item, the empty pages, and the same number again before
+                // the last item, which is another.
+                let first = !request.url.as_str().contains("page=");
+                if first {
+                    n.store(0, Ordering::SeqCst);
+                }
+                let at = n.fetch_add(1, Ordering::SeqCst);
+                let page = match at {
+                    _ if at == empty => {
+                        json!({ "data": [item], "next_page": "item" })
+                    }
+                    _ if at <= 2 * empty => {
+                        json!({ "data": [], "next_page": format!("p{at}") })
+                    }
+                    _ => json!({ "data": [], "next_page": null }),
+                };
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .mount(&server)
+            .await;
+        macro_rules! ends {
+            ($stream:expr) => {{
+                let count =
+                    $stream.try_fold(0, |n, _| async move { Ok(n + 1) });
+                let all = count.await;
+                let first = $stream.next().await.unwrap().map(|_| 1);
+                (all, first)
+            }};
+        }
+        [
+            ends!(client.files()),
+            ends!(client.skills()),
+            ends!(client.skill_versions("skill_1")),
+        ]
+    }
+
+    for empty in [1, 99] {
+        for (all, first) in walk(empty).await {
+            assert_eq!((all.unwrap(), first.unwrap()), (1, 1), "{empty}");
+        }
+    }
+    for (all, first) in walk(100).await {
+        for error in [all.unwrap_err(), first.unwrap_err()] {
+            let says = "its last 100 pages were empty";
+            assert!(error.to_string().contains(says), "{error}");
+        }
+    }
+}
+
+/// A token too short to look for goes by its name, in an error of the API's as
+/// in any other.
+#[tokio::test]
+async fn an_error_does_not_quote_a_short_secret_by_name() {
+    let (server, client) = setup().await;
+    let prompt = prompt().add_mcp_server(
+        McpServer::new("a", "https://mcp.example.com/mcp")
+            .authorization_token("ab".to_string()),
+    );
+    let quoted = json!({"authorization_token": "ab", "name": "about"});
+    let mut body = error_body("api_error", &format!("about: {quoted}"));
+    body["error"]["details"] = json!({"error_code": "x", "input": quoted});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(body))
+        .mount(&server)
+        .await;
+    let error = client.message(prompt).await.unwrap_err();
+    let Error::Anthropic(error) = error else {
+        panic!("{error:?}");
+    };
+    let shown = r#"{"authorization_token":"[REDACTED]","name":"about"}"#;
+    assert_eq!(error.message(), format!("about: {shown}"));
+    let details = error.info().details.as_ref().unwrap();
+    assert_eq!(details.other["input"].to_string(), shown);
+    assert_eq!(error.error_code(), Some(&"x".into()));
+}
+
+/// The bug: only an event of a stream had a limit, and any other answer was
+/// read for as long as it came.
+#[tokio::test]
+async fn an_answer_over_the_limit_is_an_error() {
+    let limit = MESSAGE.len();
+    let answer = |body: String| async {
+        let (server, client) = setup().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        (server, client.buffer_limit(limit))
+    };
+    // As long as the limit is not longer.
+    let (_server, client) = answer(MESSAGE.into()).await;
+    client.message(prompt()).await.unwrap();
+    assert_eq!(client.download_file("f").await.unwrap().len(), limit);
+
+    let (_server, client) = answer(format!("{MESSAGE} ")).await;
+    for error in [
+        client.message(prompt()).await.unwrap_err(),
+        client.count_tokens(prompt()).await.unwrap_err(),
+        client.models().await.unwrap_err(),
+        client.batch([prompt()]).await.unwrap_err(),
+        client.batch_cancel("b").await.unwrap_err(),
+        client.delete_file("f").await.unwrap_err(),
+        client.upload_file(("a", "b")).await.unwrap_err(),
+        client.download_file("f").await.unwrap_err(),
+        client.download_skill_version("s", "v").await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, Error::TooLong { limit: l, .. } if l == limit),
+            "{error:?}"
+        );
+        assert!(!error.is_retryable());
+        let text = error.to_string();
+        assert!(text.contains(&format!("limit of {limit} bytes")), "{text}");
+        assert!(text.contains("`Client::buffer_limit` sets"), "{text}");
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["type"], "too_long");
+        assert_eq!(json["limit"], limit);
+    }
+}
+
+/// The limit is for each result of a batch: all of them can be far longer, and
+/// one that is too long is named, without the others being lost.
+#[tokio::test]
+async fn a_batch_result_over_the_limit_is_named() {
+    let line = |id: &str, text: &str| {
+        let mut message: Value = serde_json::from_str(MESSAGE).unwrap();
+        message["content"] = json!([{ "type": "text", "text": text }]);
+        // The id first, as the API has it; `json!` would sort them.
+        format!(
+            r#"{{"custom_id":"{id}","result":{{"type":"succeeded","message":{message}}}}}"#
+        )
+    };
+    let id = |n: usize| format!("prompt-{n:03}");
+    let limit = line(&id(0), "short").len();
+    let poll = |body: String, prompts: usize| async move {
+        let (server, client) = setup().await;
+        let results = format!("/v1/messages/batches/{BATCH_ID}/results");
+        Mock::given(path(results.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let url = format!("{}{results}", server.uri());
+        Mock::given(path(format!("/v1/messages/batches/{BATCH_ID}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(batch_meta("ended", Some(url))),
+            )
+            .mount(&server)
+            .await;
+        // The metadata has to fit too.
+        let client = client.buffer_limit(limit);
+        let all = client.batch_results(BATCH_ID).await;
+        let ids = (0..prompts).map(|n| id(n).parse::<Id>().unwrap());
+        let pending = Pending::new(
+            ids.map(|id| (id, prompt())),
+            Meta::new(BATCH_ID).status(Status::Ended),
+        );
+        let Ok(Batch::Ready(ready)) = client.batch_poll(pending).await else {
+            panic!("expected the batch to be ready");
+        };
+        (ready, all)
+    };
+
+    // Each is as long as may be, and the last has no line break.
+    let lines: Vec<_> = (0..100).map(|n| line(&id(n), "short")).collect();
+    assert!(lines.concat().len() > 50 * limit);
+    let (ready, all) = poll(lines.join("\n"), 100).await;
+    assert_eq!(ready.iter_ok().count(), 100);
+    assert_eq!(ready.iter_missing().count(), 0);
+    assert_eq!(all.unwrap().len(), 100);
+
+    let long = line(&id(1), &"x".repeat(10 * limit));
+    let body = [&line(&id(0), "short"), &long, &line(&id(2), "ok")]
+        .map(|line| format!("{line}\n"));
+    let (ready, all) = poll(body.concat(), 3).await;
+    assert_eq!(ready.iter_ok().count(), 2);
+    let missing: Vec<_> =
+        ready.iter_missing().map(|(id, _)| id.to_string()).collect();
+    assert_eq!(missing, [id(1)]);
+    for result in [
+        ready.get_result(id(1).parse().unwrap()),
+        all.unwrap().get(&id(1).parse().unwrap()),
+    ] {
+        let result = result.unwrap();
+        assert!(
+            matches!(result, BatchResult::TooLong { limit: l, .. } if *l == limit),
+            "{result:?}"
+        );
+    }
+
+    // One that doesn't say whose it is first: nothing can name it but an error,
+    // or its being missing.
+    let anonymous = format!(r#"{{"result":"{}"}}"#, "x".repeat(limit));
+    let body = [line(&id(0), "short"), anonymous].join("\n");
+    let (ready, all) = poll(body, 2).await;
+    assert_eq!(ready.iter_ok().count(), 1);
+    assert_eq!(ready.iter_missing().count(), 1);
+    assert!(matches!(all, Err(Error::TooLong { limit: l, .. }) if l == limit));
+}
+
+/// Of a failed answer only what may be shown is read, whatever the limit is,
+/// and the error says so.
+#[tokio::test]
+async fn a_long_error_body_is_not_read_whole() {
+    const READ: usize = 64 * 1024;
+    let error = |body: String| async {
+        let (server, client) = setup().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(502).set_body_string(body))
+            .mount(&server)
+            .await;
+        let client = client.buffer_limit(10);
+        client.message(prompt()).await.unwrap_err()
+    };
+    let Error::NonJsonResponse { status, body, .. } =
+        error("x".repeat(READ + 1)).await
+    else {
+        panic!("not a NonJsonResponse");
+    };
+    assert_eq!(status, 502);
+    let says = "x... [63488 more bytes]... [not read past 65536 bytes]";
+    assert!(body.ends_with(says), "{body}");
+
+    let Error::NonJsonResponse { body, .. } = error("x".repeat(READ)).await
+    else {
+        panic!("not a NonJsonResponse");
+    };
+    assert!(body.ends_with("x... [63488 more bytes]"), "{body}");
+
+    let long = "é".repeat(READ / 2 - 100);
+    let whole = error(error_body("api_error", &long).to_string()).await;
+    assert!(matches!(whole, Error::Anthropic(e) if e.message() == long));
+}
+
+/// The bug: a list was followed for as long as the server named a next page
+/// that was not the one just fetched. It ends in an error, after what came.
+#[tokio::test]
+async fn a_list_that_goes_in_circles_ends() {
+    /// Pages of one item each, with ids and cursors from these.
+    async fn all(pages: fn(usize) -> (String, String)) -> Vec<(usize, Error)> {
+        let (server, client) = setup().await;
+        let item = |id: &str| {
+            let mut file: Value = serde_json::from_str(FILE).unwrap();
+            file["id"] = id.into();
+            file
+        };
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .respond_with(move |request: &Request| {
+                // Each list starts anew.
+                let query = request.url.query().unwrap_or_default();
+                if !(query.contains("after_id=") || query.contains("page=")) {
+                    n.store(0, std::sync::atomic::Ordering::SeqCst);
+                }
+                let n = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(n < 10, "it goes on");
+                let (id, cursor) = pages(n);
+                let page = match request.url.path() {
+                    "/v1/files" => json!({
+                        "data": [item(&id)], "next_page": cursor,
+                    }),
+                    "/v1/models" => json!({
+                        "data": [{
+                            "type": "model", "id": id, "display_name": "M",
+                            "created_at": "2025-02-19T00:00:00Z",
+                        }],
+                        "has_more": true, "last_id": cursor,
+                    }),
+                    _ => {
+                        let mut meta = batch_meta("ended", None);
+                        meta["id"] = id.into();
+                        json!({
+                            "data": [meta], "has_more": true, "last_id": cursor,
+                        })
+                    }
+                };
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .mount(&server)
+            .await;
+
+        let files: Vec<_> = client.files().collect().await;
+        let batches: Vec<_> = client.batches().collect().await;
+        let models = client.models().await.unwrap_err();
+        let ended = |n: usize, last: Option<Error>| (n, last.unwrap());
+        vec![
+            ended(files.len() - 1, files.into_iter().find_map(Result::err)),
+            ended(batches.len() - 1, batches.into_iter().find_map(Result::err)),
+            (3, models),
+        ]
+    }
+
+    for (n, error) in
+        all(|n| (format!("id{n}"), format!("cursor{}", n % 2))).await
+    {
+        assert_eq!(n, 3, "{error}");
+        assert!(error.to_string().contains("already fetched"), "{error}");
+    }
+    for (n, error) in
+        all(|n| (format!("id{}", n % 2), format!("cursor{n}"))).await
+    {
+        assert_eq!(n, 3, "{error}");
+        assert!(error.to_string().contains("nothing new"), "{error}");
+    }
 }
 
 /// An `f32` made an `f64` has digits no one set.
