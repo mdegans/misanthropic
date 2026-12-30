@@ -9,7 +9,7 @@
 //! them from there (`misanthropic::tool::ToolArgs`) rather than depending on
 //! this crate directly. Generated code names `misanthropic` items by absolute
 //! path (`::misanthropic::…`), so this crate intentionally does **not** depend
-//! on `misanthropic` (which would be a cycle).
+//! on `misanthropic` (which would be a cycle), but for its doc-tests.
 //!
 //! [`misanthropic`]: https://docs.rs/misanthropic
 #![forbid(unsafe_code)]
@@ -39,14 +39,19 @@ mod util;
 /// With `misanthropic`'s default `schema-order-check` feature, a required
 /// field declared after an optional one (`Option<…>` or serde `default`) is a
 /// compile error. Required-first is the one layout every engine generates in
-/// the same order, and field order changes what the model generates (reason
-/// before you answer) — subtly, and more so on smaller models.
+/// the same order, and field order changes what the model generates (an
+/// explanation belongs before the decision) — subtly, and more so on smaller
+/// models.
 ///
-/// ```ignore
-/// #[derive(serde::Deserialize, schemars::JsonSchema, ToolArgs)]
+/// ```
+/// use misanthropic::tool::ToolArgs;
+///
 /// /// Append a note.
+/// #[derive(serde::Deserialize, schemars::JsonSchema, ToolArgs)]
 /// struct Push { note: String }
-/// // → impl ToolArgs for Push { NAME = "Push"; DESCRIPTION = "Append a note."; }
+///
+/// assert_eq!(Push::NAME, "Push");
+/// assert_eq!(Push::DESCRIPTION, "Append a note.");
 /// ```
 #[proc_macro_derive(ToolArgs, attributes(tool))]
 pub fn derive_tool_args(input: TokenStream) -> TokenStream {
@@ -93,19 +98,40 @@ pub fn derive_tool_args(input: TokenStream) -> TokenStream {
 /// `#[allow(unnameable_test_items)]` on the enclosing fn, or move the impl to
 /// module level so it runs.
 ///
-/// ```ignore
+/// ```
+/// use std::borrow::Cow;
+/// use misanthropic::{prompt::message::Content, tool::{Tool, tool}};
+///
+/// #[derive(serde::Deserialize, schemars::JsonSchema)]
+/// struct Push { note: String }
+///
+/// #[derive(serde::Deserialize, schemars::JsonSchema)]
+/// struct Index {}
+///
+/// struct Notes(Vec<String>);
+///
 /// #[tool(name = "Notepad")]
-/// impl<'a> Notepad<'a> {
+/// impl Notes {
 ///     /// Take a note.
 ///     #[method]
-///     async fn push(&mut self, args: Push)
-///         -> Result<Content, Content> { /* … */ }
+///     async fn push(&mut self, args: Push) -> Result<Content, Content> {
+///         self.0.push(args.note);
+///         Ok("Noted.".into())
+///     }
 ///
 ///     /// Index the notes in the background.
 ///     #[method]
-///     async fn index(&mut self, args: Index, #[call_id] id: Cow<'static, str>)
-///         -> Result<Content, Content> { /* … */ }
+///     async fn index(
+///         &mut self,
+///         _args: Index,
+///         #[call_id] id: Cow<'static, str>,
+///     ) -> Result<Content, Content> {
+///         // Start the work here, and report it later under this `id`.
+///         Ok(format!("Indexing, as {id}.").into())
+///     }
 /// }
+///
+/// assert_eq!(Notes(vec![]).definitions().len(), 2);
 /// ```
 #[proc_macro_attribute]
 pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {

@@ -469,6 +469,14 @@ mod tests {
         }
     }
 
+    /// The entities that no character of [`TOKEN`] needs.
+    #[test]
+    fn a_secret_is_found_in_escaped_html() {
+        let sent = sent(&["a<b>c'd&e0123"]);
+        let html = "x a&lt;b&gt;c&apos;d&amp;e0123 y";
+        assert_eq!(sent.shown(html), "x [REDACTED] y");
+    }
+
     /// A short one would take much of the text with it, so it goes only by its
     /// name.
     #[test]

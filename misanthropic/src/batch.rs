@@ -1095,10 +1095,7 @@ impl<P> Ready<P> {
                 #[cfg(feature = "log")]
                 if !known {
                     // Not the id, which could quote the credential.
-                    log::warn!(
-                        "Received a result for an unknown id: see \
-                         `Ready::iter_unknown`."
-                    );
+                    log::warn!("Dropped a result whose id is not in the batch");
                 }
                 known
             })

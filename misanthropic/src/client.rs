@@ -5856,4 +5856,43 @@ mod tests {
         assert_eq!(error.kind(), "invalid_request_error");
         assert!(error.request_id().unwrap().starts_with("req_"));
     }
+
+    /// What was refused here, before anything was sent, in JSON.
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_refused_request_serializes() {
+        let error = Arc::new(credential::Error::TimedOut);
+        let host = String::from("a.example");
+        for (error, kind, field, value) in [
+            (
+                Error::McpTokenLeftOut {
+                    server: "wiki".into(),
+                },
+                "mcp_token_left_out",
+                "server",
+                "wiki",
+            ),
+            (
+                Error::TokenRefused {
+                    request_id: Some("req_1".into()),
+                    error,
+                },
+                "token_refused",
+                "request_id",
+                "req_1",
+            ),
+            (
+                Error::InsecureUrl { host: host.clone() },
+                "insecure_url",
+                "host",
+                "a.example",
+            ),
+            (Error::UrlLogin { host }, "url_login", "host", "a.example"),
+        ] {
+            let json = serde_json::to_value(&error).unwrap();
+            assert_eq!(json["type"], kind);
+            assert_eq!(json[field], value);
+            assert_eq!(json["message"], error.to_string());
+        }
+    }
 }
