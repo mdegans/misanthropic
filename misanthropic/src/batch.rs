@@ -1737,7 +1737,7 @@ mod tests {
     {
       "custom_id": "00000000-0000-0000-0000-000000000000",
       "params": {
-        "model": "claude-haiku-4-5",
+        "model": "claude-haiku-5-5",
         "messages": [],
         "max_tokens": 4096
       }

@@ -82,8 +82,8 @@ use utils::{BoxError, BudgetPolicy, Printer};
 
 /// The boss's address — the agent whose `Chat` loop is your readline seat.
 const BOSS: &str = "boss";
-/// The most a worker's `max_tokens` grows to when its turns clip — the output
-/// ceiling of Haiku 4.5, the default model.
+/// The most a worker's `max_tokens` grows to when its turns clip. Haiku 5.5, the
+/// default model, could do twice that.
 const WORKER_CEILING: u32 = 64_000;
 /// How many unusable turns (a refusal that still called tools) a worker
 /// resumes past before it gives up.

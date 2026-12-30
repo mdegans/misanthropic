@@ -86,10 +86,15 @@ const MAX_CACHE_CONTROLS_PER_REQUEST: usize = 4;
 /// (a missing one is a `missing field` error); every other field defaults.
 /// [`Prompt::default`] still fills all three for builder use.
 ///
+/// `#[non_exhaustive]`, as the API keeps adding fields: start from
+/// [`Prompt::default`] or [`Prompt::user`]. Every field has a builder method,
+/// and is public, so one of a `mut` prompt can be set too.
+///
 /// [Anthropic Messages API]: <https://docs.anthropic.com/en/api/messages>
 #[derive(Serialize, Deserialize, Clone)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct Prompt {
     /// [`Model`](model::Model) to use for inference.
     pub model: model::Model,
@@ -190,10 +195,11 @@ pub struct Prompt {
         serialize_with = "as_set"
     )]
     pub top_p: Option<f32>,
-    /// Extended thinking support, for Anthropic's built-in chain-of-thought on
-    /// Sonnet 3.7 and later. Use [`Thinking::adaptive`] on current models. The
-    /// `cot` feature works with all models instead, provided the system prompt
-    /// instructs the Assistant to use `<thinking>` tags.
+    /// Extended thinking, on Sonnet 3.7 and later. Use [`Thinking::adaptive`]
+    /// on current models. Don't ask for reasoning in the reply instead, in
+    /// `<thinking>` tags say: current models may decline that, with the
+    /// [`Refusal`](crate::response::StopReason::Refusal) category
+    /// `reasoning_extraction`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Thinking>,
     /// Structured output, [`Effort`] and [`TaskBudget`]. With an
@@ -283,7 +289,7 @@ pub struct Prompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Compaction>,
     /// Keep the conversation on the server as a [message thread]. Rather
-    /// than set this by hand, get the request from [`Self::on_thread`].
+    /// than set this, get the request from [`Self::on_thread`].
     ///
     /// [message thread]: <https://platform.claude.com/docs/en/build-with-claude/message-threads>
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3820,6 +3826,111 @@ mod tests {
         assert!(dbg.contains("inference_geo"), "inference_geo hidden: {dbg}");
     }
 
+    /// Outside the crate, `Prompt` can't be written as a struct expression. No
+    /// `..` below, so a new field doesn't compile until it is here, and then
+    /// fails until a builder method sets it.
+    #[test]
+    fn every_field_has_a_builder() {
+        let Prompt {
+            model,
+            messages,
+            max_tokens,
+            metadata,
+            stop_sequences,
+            stream,
+            system,
+            temperature,
+            tool_choice,
+            tools,
+            mcp_servers,
+            top_k,
+            top_p,
+            thinking,
+            output_config,
+            service_tier,
+            inference_geo,
+            billing_policy,
+            container,
+            speed,
+            diagnostics,
+            cache_control,
+            fallbacks,
+            fallback_credit_token,
+            resumption,
+            server_timeout_minutes,
+            context_management,
+            compaction,
+            thread,
+        } = Prompt::default()
+            .model(Id::Opus56)
+            .messages([(Role::User, "Hello")])
+            .unwrap()
+            .max_tokens(1)
+            .metadata([("user_id", "1")])
+            .unwrap()
+            .stop_sequences(["stop"])
+            .stream()
+            .system("Be brief.")
+            .temperature(0.5)
+            .tool_choice(tool::Choice::default())
+            .tools([CustomMethodDef::simple("f", "F.")])
+            .mcp_servers([tool::McpServer::new("w", "https://example.com")])
+            .top_k(NonZeroU16::MIN)
+            .top_p(0.5)
+            .thinking(Thinking::adaptive())
+            .output_config(Effort::Low)
+            .service_tier(ServiceTier::Auto)
+            .inference_geo(InferenceGeo::Us)
+            .billing_policy(BillTo::UserProfile)
+            .container("container_1")
+            .speed(Speed::Fast)
+            .diagnostics(Diagnostics::default())
+            .auto_cache()
+            .unwrap()
+            .fallbacks([Id::Opus5])
+            .fallback_credit_token("token")
+            .resumption(Resumption::enabled())
+            .server_timeout_minutes(15)
+            .context_management(ClearToolUses::default())
+            .compaction(Compaction::default())
+            .thread(Thread::Create);
+
+        assert_eq!(model, Id::Opus56);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(max_tokens, 1);
+        assert_eq!(metadata.len(), 1);
+        let set = [
+            ("stop_sequences", stop_sequences.is_some()),
+            ("stream", stream.is_some()),
+            ("system", system.is_some()),
+            ("temperature", temperature.is_some()),
+            ("tool_choice", tool_choice.is_some()),
+            ("tools", tools.is_some()),
+            ("mcp_servers", mcp_servers.is_some()),
+            ("top_k", top_k.is_some()),
+            ("top_p", top_p.is_some()),
+            ("thinking", thinking.is_some()),
+            ("output_config", output_config.is_some()),
+            ("service_tier", service_tier.is_some()),
+            ("inference_geo", inference_geo.is_some()),
+            ("billing_policy", billing_policy.is_some()),
+            ("container", container.is_some()),
+            ("speed", speed.is_some()),
+            ("diagnostics", diagnostics.is_some()),
+            ("cache_control", cache_control.is_some()),
+            ("fallbacks", fallbacks.is_some()),
+            ("fallback_credit_token", fallback_credit_token.is_some()),
+            ("resumption", resumption.is_some()),
+            ("server_timeout_minutes", server_timeout_minutes.is_some()),
+            ("context_management", context_management.is_some()),
+            ("compaction", compaction.is_some()),
+            ("thread", thread.is_some()),
+        ];
+        for (field, set) in set {
+            assert!(set, "no builder method set {field}");
+        }
+    }
+
     // Credit to GitHub Copilot for the following tests.
 
     #[test]
@@ -5138,7 +5249,9 @@ mod tests {
     #[test]
     fn prewarm() {
         let json = |p: &Prompt| serde_json::to_value(p).unwrap();
-        let shared = Prompt::default().system("A long manual.");
+        let shared = Prompt::default()
+            .model(Id::Haiku45)
+            .system("A long manual.");
 
         // The body the capture in `test/data/prewarm` answered, but for its
         // longer manual.

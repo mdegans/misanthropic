@@ -2,8 +2,21 @@
 //! not supported. Bring the [`Thinkable`] trait into scope to use the methods
 //! provided by this module.
 //!
-//! This is for tags in text. The API's own thinking blocks
-//! ([`Block::Thought`]) are not looked at, here or by [`Thinkable`].
+//! <div class="warning">
+//!
+//! **Don't use this with Anthropic's models.** It is from before they had
+//! thinking of their own. A prompt that asks Claude to write its reasoning in
+//! the reply, in tags or not, can be declined by a safety classifier
+//! ([`RefusalCategory::ReasoningExtraction`]). Use [`Prompt::thinking`].
+//!
+//! </div>
+//!
+//! It is for the text of models on other servers, some of which write their
+//! thoughts in it. The API's own thinking blocks ([`Block::Thought`]) are not
+//! looked at, here or by [`Thinkable`].
+//!
+//! [`RefusalCategory::ReasoningExtraction`]: crate::response::RefusalCategory::ReasoningExtraction
+//! [`Prompt::thinking`]: crate::Prompt::thinking
 use std::borrow::Cow;
 
 use derive_more::derive::Deref;

@@ -94,8 +94,9 @@ audit:
     cargo audit
 
 # Live-API #[ignore]d tests (needs misanthropic/api.key); not in the pre-commit hook.
+# Not the doc-tests, as in CI: an `ignore`d one is a sketch that doesn't compile.
 test-ignored:
-    cargo test -p misanthropic --all-features -- --ignored
+    cargo test -p misanthropic --all-features --lib --tests -- --ignored
 
 # The local blallama (drama_llama) the live recipes drive: `BLALLAMA_URL`, or
 # port 11436 (VS Code's port forwarding can squat blallama's own 11435).

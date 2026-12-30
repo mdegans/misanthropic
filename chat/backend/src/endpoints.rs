@@ -1488,10 +1488,7 @@ mod tests {
         let addr = serve().await;
         let host = format!("127.0.0.1:{}", addr.port());
         let long = "x".repeat(3 << 20);
-        let prompt = Prompt {
-            system: Some(long.clone().into()),
-            ..transcript()
-        };
+        let prompt = transcript().system(long.clone());
         for (path, body) in [
             ("/load", serde_json::to_string(&prompt).unwrap()),
             (

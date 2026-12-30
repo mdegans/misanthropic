@@ -136,8 +136,9 @@ assert_eq!(prompt.messages.last().unwrap().role, Role::System);
 ## What to do with a turn — `response.disposition()`
 
 `response.disposition()` classifies a turn by what the loop must do next — the
-pause / clip / dispatch lore in one exhaustive `match` (a new `Disposition`
-breaks the build here, not silently in a driver). `response.tool_uses()`
+pause / clip / dispatch lore in one `match`. `Disposition` is
+`#[non_exhaustive]`: name every case, and in the `_` arm hand back without
+seating or dispatching, as for `Other`. `response.tool_uses()`
 iterates **every** client `tool::Use` in the turn (unlike `tool_use()`, which
 returns only a trailing one) — but, like `tool_use()`, only on a `tool_use`
 stop; the content's own `tool_uses()` (`response.inner.content`) is the raw
@@ -215,6 +216,8 @@ for _ in 0..8 { // round budget: a model that calls tools forever still stops
             }
             break;
         }
+        // A disposition newer than this code: as for `Other`.
+        _ => break,
     }
 }
 // A paused turn left in flight admits only its continuation: pop it (one

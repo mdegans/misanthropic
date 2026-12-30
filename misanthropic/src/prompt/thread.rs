@@ -120,6 +120,15 @@ impl From<ThreadId> for Thread {
 }
 
 impl Prompt {
+    /// Set the [`Thread`] as it is, to start one or, with a [`ThreadId`], to
+    /// continue it. Changes nothing else, so to continue a thread leave out
+    /// `system`, `tools` and the messages it has. To get such a request from
+    /// the whole conversation, use [`Self::on_thread`].
+    pub fn thread(mut self, thread: impl Into<Thread>) -> Self {
+        self.thread = Some(thread.into());
+        self
+    }
+
     /// The request to send for this conversation on a [message thread]: with
     /// the `latest` reply's id, only the messages after that reply; with
     /// `None`, all of it, starting a new thread. `self` stays the full
