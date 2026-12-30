@@ -33,7 +33,7 @@ use crate::{
 use crate::batch::{self, IdentifiedBatchResult, Line, Lines, Prompts};
 
 #[cfg(feature = "client")]
-use crate::utils::{End, read_up_to, redact};
+use crate::utils::{End, name, read_up_to, redact};
 
 mod error_code;
 pub use error_code::ErrorCode;
@@ -1327,7 +1327,7 @@ impl Client {
         if pending.is_done() {
             return Err(batch::Error {
                 client_error: Error::NoBatchResults {
-                    id: pending.meta.id.clone(),
+                    id: name(pending.meta.id.as_str()).into_owned().into(),
                 },
                 pending,
             });
@@ -1463,7 +1463,14 @@ impl Client {
                     #[cfg(feature = "log")]
                     log::debug!("RECV:{}", sent.redacted(&line));
                     IdentifiedBatchResult::parse(&line)
-                        .map(|line| (line.id, line.result))
+                        .map(|mut line| {
+                            if let batch::BatchResult::Error(error) =
+                                &mut line.result
+                            {
+                                error.leave_out(&sent);
+                            }
+                            (line.id, line.result)
+                        })
                         .map_err(|e| {
                             #[cfg(feature = "log")]
                             log::error!(
@@ -1912,7 +1919,7 @@ where
         {
             return Err(Error::InvalidInput {
                 what: "id",
-                value: segment.into(),
+                value: name(segment).into_owned(),
             });
         }
         path.push(segment);

@@ -148,8 +148,8 @@ pub enum BudgetPolicy {
 }
 
 /// Why [`Chat::run`] stopped early — the [`kind`](Error::kind) of an
-/// [`Error`].
-#[derive(Debug, thiserror::Error)]
+/// [`Error`]. Its text and `Debug` don't show what is in the response.
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum Stop {
     /// A [`Clipped`](Disposition::Clipped) turn: `max_tokens`, the model's
@@ -165,10 +165,10 @@ pub enum Stop {
     /// where it stopped: call [`Prompt::resume`] on the handed-back prompt
     /// with this response, and [`resume`](Error::resume) the run.
     #[error(
-        "the model's turn was clipped ({:?}); nothing was seated (raise \
+        "the model's turn was clipped ({}); nothing was seated (raise \
          max_tokens for a max_tokens clip, shorten the prompt for a \
          context-window one, and resume)",
-        .0.stop_reason
+        stop_reason(.0)
     )]
     Clipped(Box<response::Message>),
     /// A [`Discard`](Disposition::Discard) turn
@@ -186,9 +186,9 @@ pub enum Stop {
     /// know. Nothing was seated or run, and the whole turn is dropped (with
     /// any paused turn it continued), as nothing says whether it is whole.
     #[error(
-        "the model stopped for a reason this crate doesn't know ({:?}); \
+        "the model stopped for a reason this crate doesn't know ({}); \
          nothing was seated or run",
-        .0.stop_reason
+        stop_reason(.0)
     )]
     UnknownStopReason(Box<response::Message>),
     /// A turn that holds something this crate doesn't know. Nothing was seated
@@ -209,7 +209,7 @@ pub enum Stop {
     #[error(
         "the model's turn holds something this crate doesn't know{}; nothing \
          was seated or run",
-        .0.unknown().map(|e| format!(" ({e})")).unwrap_or_default()
+        .0.unknown().map(|e| format!(" ({})", e.shown())).unwrap_or_default()
     )]
     UnknownContent(Box<response::Message>),
     /// A [`Compaction`](Disposition::Compaction), not a turn: the summary a
@@ -235,9 +235,9 @@ pub enum Stop {
     /// [`Compact`]: crate::prompt::Compact
     /// [`compaction_summary`]: Content::compaction_summary
     #[error(
-        "the API answered with a compaction ({:?}), not a turn; nothing was \
+        "the API answered with a compaction ({}), not a turn; nothing was \
          seated",
-        .0.stop_reason
+        stop_reason(.0)
     )]
     Compaction(Box<response::Message>),
     /// The answer to a [pre-warm]: the prompt's
@@ -258,9 +258,9 @@ pub enum Stop {
     /// [`Message::resumption_token`]: response::Message::resumption_token
     /// [the response has no token]: <https://platform.claude.com/docs/en/build-with-claude/resumption-troubleshooting#the-response-has-no-token>
     #[error(
-        "the turn paused ({:?}) without a resumption token, so it can't be \
+        "the turn paused ({}) without a resumption token, so it can't be \
          continued; it was dropped",
-        .0.stop_reason
+        stop_reason(.0)
     )]
     NoResumptionToken(Box<response::Message>),
     /// A finished ([`Done`](Disposition::Done)) turn — a `refusal` or a
@@ -273,9 +273,9 @@ pub enum Stop {
     /// stripping could strand a `server_tool_use`. Inspect its
     /// [`stop_reason`](response::Message::stop_reason) and resume.
     #[error(
-        "the model finished its turn ({:?}) with a tool call unanswerable; \
+        "the model finished its turn ({}) with a tool call unanswerable; \
          nothing ran",
-        .0.stop_reason
+        stop_reason(.0)
     )]
     Unusable(Box<response::Message>),
     /// [`Transport::send`] failed; the prompt is as sent.
@@ -317,6 +317,50 @@ pub enum Stop {
     /// results — stay, for the caller to fix before resuming.
     #[error(transparent)]
     Cache(#[from] CacheError),
+}
+
+impl std::fmt::Debug for Stop {
+    /// Which it is and what it says, or the error it is of. What is in the
+    /// response, a server's words, is not shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Clipped(_) => "Clipped",
+            Self::SchemaEnforcementFailed(_) => "SchemaEnforcementFailed",
+            Self::UnknownStopReason(_) => "UnknownStopReason",
+            Self::UnknownContent(_) => "UnknownContent",
+            Self::Compaction(_) => "Compaction",
+            Self::Prewarm(_) => "Prewarm",
+            Self::NoResumptionToken(_) => "NoResumptionToken",
+            Self::Unusable(_) => "Unusable",
+            Self::Transport(error) => {
+                return f.debug_tuple("Transport").field(error).finish();
+            }
+            Self::Beat(error) => {
+                return f.debug_tuple("Beat").field(error).finish();
+            }
+            Self::Tool(error) => {
+                return f.debug_tuple("Tool").field(error).finish();
+            }
+            Self::TurnOrder(error) => {
+                return f.debug_tuple("TurnOrder").field(error).finish();
+            }
+            Self::Cache(error) => {
+                return f.debug_tuple("Cache").field(error).finish();
+            }
+        };
+        f.debug_tuple(kind).field(&self.to_string()).finish()
+    }
+}
+
+/// The `stop_reason` of a `response`, for a [`Stop`]. An unknown one is what
+/// the server says.
+fn stop_reason(response: &response::Message) -> String {
+    match &response.stop_reason {
+        Some(StopReason::Other(kind)) => {
+            format!("Some(Other({:?}))", crate::utils::name(kind))
+        }
+        known => format!("{known:?}"),
+    }
 }
 
 /// A [`Chat`] without its transport — what [`run`](Chat::run) hands back
@@ -1867,6 +1911,33 @@ mod tests {
         response::Message::builder("test-model", inner)
             .stop_reason(StopReason::EndTurn)
             .build()
+    }
+
+    /// A stop has the response, but doesn't show what is in it.
+    #[test]
+    fn a_stop_does_not_show_the_response() {
+        // Made up.
+        const KEY: &str = "sk-ant-api03-Zq7Xw2Vb9Nm4Kj6Hg8Fd3Sa5Po1Iu0Yt";
+        let response = || {
+            let mut response = text_response(KEY);
+            response.stop_reason = Some(StopReason::Other(KEY.into()));
+            Box::new(response)
+        };
+        for stop in [
+            Stop::Clipped(response()),
+            Stop::SchemaEnforcementFailed(response()),
+            Stop::UnknownStopReason(response()),
+            Stop::UnknownContent(response()),
+            Stop::Compaction(response()),
+            Stop::Prewarm(response()),
+            Stop::NoResumptionToken(response()),
+            Stop::Unusable(response()),
+        ] {
+            let shown = format!("{stop} {stop:?}");
+            assert!(!shown.contains("Zq7Xw2Vb"), "{shown}");
+        }
+        let known = Stop::Unusable(Box::new(text_response("Hi.")));
+        assert!(known.to_string().contains("(Some(EndTurn))"), "{known}");
     }
 
     fn tool_response(call_id: &str) -> response::Message {

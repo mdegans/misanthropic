@@ -3506,21 +3506,18 @@ impl Block {
                 use serde_json::Value::Object;
                 // Parse the partial json as an object and merge it into the
                 // input.
-                let refused = |input: &_, why: &dyn std::fmt::Display| {
-                    DeltaError::Parse {
-                        error: format!(
-                            "Could not merge partial json `{partial_json}` \
-                             into `{input}` because {why}"
-                        ),
-                    }
+                let refused = |why: &str| DeltaError::Parse {
+                    error: format!(
+                        "Could not merge {} bytes of partial JSON into the \
+                         input because {why}",
+                        partial_json.len()
+                    ),
                 };
                 let new = serde_json::from_str(&partial_json)
-                    .map_err(|e| refused(input, &e))?;
+                    .map_err(|e| refused(&crate::utils::json_error(&e)))?;
                 match (new, input) {
                     (Object(new), Object(old)) => old.extend(new),
-                    (_, input) => {
-                        return Err(refused(input, &"both must be objects"));
-                    }
+                    _ => return Err(refused("both must be objects")),
                 }
             }
             (
@@ -6871,7 +6868,7 @@ pub(crate) mod tests {
         let err = block.merge_deltas(deltas).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cannot apply delta because deserialization failed because: Could not merge partial json `blabla` into `{\"key\":\"value\"}` because expected value at line 1 column 1"
+            "Cannot apply delta because deserialization failed because: Could not merge 6 bytes of partial JSON into the input because expected value at line 1 column 1"
         );
 
         // content mismatch
@@ -6887,7 +6884,7 @@ pub(crate) mod tests {
         let err = block.merge_deltas(deltas).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cannot apply delta because: `Delta::Json { partial_json: \"blabla\" }` canot be applied to `Block::Text`."
+            "Cannot apply delta because: `Delta::Json` cannot be applied to `Block::Text`."
         );
     }
 

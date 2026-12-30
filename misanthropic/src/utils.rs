@@ -8,6 +8,9 @@ pub(crate) const REDACTED: &str = "[REDACTED]";
 mod depth;
 pub(crate) use depth::json_depth;
 
+mod shown;
+pub(crate) use shown::{debug_by_display, json_error, name, names};
+
 mod redact;
 pub(crate) use redact::redact;
 

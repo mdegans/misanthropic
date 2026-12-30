@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 /// Says why there is no `T`: the model refused, called a tool instead of
 /// emitting text, never matched the schema, did not finish the turn or stopped
 /// for a reason this crate doesn't know, or the message had no text block, or
-/// one that failed to deserialize.
-#[derive(Debug, thiserror::Error)]
+/// one that failed to deserialize. It doesn't show what is in the text.
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum JsonError {
     /// The response has [`StopReason::Refusal`]: the model declined to
@@ -53,9 +53,14 @@ pub enum JsonError {
     Json(#[from] serde_json::Error),
     /// The response has a [`StopReason::Other`]: nothing says the output is
     /// complete or valid.
-    #[error("the model stopped for an unknown reason: {0}")]
+    #[error(
+        "the model stopped for an unknown reason: {}",
+        crate::utils::name(.0)
+    )]
     UnknownStopReason(Cow<'static, str>),
 }
+
+crate::utils::debug_by_display!(JsonError);
 
 /// A [`prompt::Message`] with additional response metadata.
 #[derive(Clone, Debug, Serialize, Deserialize, derive_more::Display)]
@@ -453,7 +458,7 @@ impl Message {
     /// [`FilterExt::deny_unknown`]: crate::stream::FilterExt::deny_unknown
     pub fn deny_unknown(self) -> Result<Self, UnknownError> {
         match self.unknown() {
-            Some(error) => Err(error),
+            Some(error) => Err(error.shown()),
             None => Ok(self),
         }
     }
@@ -647,7 +652,14 @@ impl Message {
             })
             .ok_or(JsonError::NoTextBlock)?;
 
-        Ok(serde_json::from_str(text)?)
+        serde_json::from_str(text).map_err(|error| {
+            let shown = crate::utils::json_error(&error);
+            JsonError::Json(match shown == error.to_string() {
+                true => error,
+                // It keeps the line and column.
+                false => serde::de::Error::custom(shown),
+            })
+        })
     }
 
     /// Remove an incomplete thought from the message. If after removal, the
@@ -2881,6 +2893,34 @@ mod tests {
         let message = message_with(Some(StopReason::EndTurn), content);
         let err = message.json::<VoteIntent>().unwrap_err();
         assert!(matches!(err, JsonError::NoTextBlock));
+    }
+
+    #[test]
+    fn json_errors_do_not_show_the_text() {
+        // Made up.
+        const KEY: &str = "sk-ant-api03-Zq7Xw2Vb9Nm4Kj6Hg8Fd3Sa5Po1Iu0Yt";
+        let inner: prompt::AssistantMessage =
+            serde_json::from_value(serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": format!("\"{KEY}\"")}],
+            }))
+            .unwrap();
+        let mut message = Message::builder("m", inner).build();
+        let error = message.json::<u8>().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "failed to deserialize structured output: invalid type: string \
+             \"[45 bytes]\", expected u8 at line 1 column 47"
+        );
+        message.stop_reason = Some(StopReason::Other(KEY.into()));
+        for error in [error, message.json::<u8>().unwrap_err()] {
+            let source = std::error::Error::source(&error)
+                .map(|source| format!("{source} {source:?}"));
+            let shown = format!("{error} {error:?} {source:?}");
+            assert!(!shown.contains("Zq7Xw2Vb"), "{shown}");
+        }
+        let error = message.deny_unknown().unwrap_err();
+        assert_eq!(error.to_string(), "unknown stop reason `[45 bytes]`");
     }
 
     #[test]
