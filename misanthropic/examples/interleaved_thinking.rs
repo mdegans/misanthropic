@@ -1,11 +1,11 @@
 //! Example: *adaptive* extended thinking with *interleaved* thinking around
 //! client-side tool use ([`Thinking::adaptive`], [`Block::Thought`],
-//! [`Prompt`]). Adaptive thinking is the recommended mode on Claude 4 and the
-//! only mode Opus 4.7+ accepts; with it the model thinks *between* tool calls
+//! [`Prompt`]). Adaptive is the thinking mode of Claude 4.6 and later, and the
+//! only one from Opus 4.7 on; with it the model thinks *between* tool calls
 //! automatically. Thought blocks carry signatures and must round-trip back
 //! unmodified — pushing the whole assistant message into [`Prompt`] handles
-//! this. Pass `--effort` to control thinking depth. Requires Sonnet 4.6+ or
-//! Opus 4.6+.
+//! this. Pass `--effort` to control thinking depth. Claude Haiku 4.5
+//! doesn't have it.
 //!
 //! ```sh
 //! cargo run --features client,derive --example interleaved_thinking
@@ -21,7 +21,7 @@ use clap::{Parser, ValueEnum};
 use misanthropic::{
     Client, Id, Prompt,
     prompt::{
-        Effort, Thinking,
+        Effort, Thinking, ThinkingDisplay,
         message::{Block, Content, Role, UserMessage},
     },
     tool::{Tool, tool},
@@ -48,7 +48,7 @@ struct Args {
     prompt: String,
     /// How hard the model works — text, tool calls, and thinking depth. The
     /// recommended thinking-depth control when paired with adaptive thinking.
-    /// Omit to use the API default (`high`).
+    /// Omit to use the model's default.
     #[arg(long)]
     effort: Option<EffortArg>,
     /// Stop after this many assistant turns, in case the loop never settles.
@@ -125,7 +125,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .model(Id::Sonnet46)
                 // Adaptive: model decides depth; interleaves with tool use
                 // automatically. No `budget_tokens` to set.
-                .thinking(Thinking::adaptive())
+                // Newer models leave out the summary we print unless asked.
+                .thinking(
+                    Thinking::adaptive().display(ThinkingDisplay::Summarized),
+                )
                 .system(
                     "You are a careful calculator's assistant. You cannot do \
                  arithmetic reliably in your head, so use the `compute` tool \
@@ -144,8 +147,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         chat = chat.effort(effort.into());
     }
 
-    // On Sonnet 4.6 the default `display` is summarized, so the thought we
-    // print is the model's own summary.
     for _ in 0..args.max_turns {
         let message = client.message(&chat).await?;
 

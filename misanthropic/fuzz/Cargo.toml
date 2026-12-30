@@ -11,10 +11,44 @@ cargo-fuzz = true
 
 [dependencies]
 futures = "0.3"
-libfuzzer-sys = "0.4"
-misanthropic = { path = ".." }
+# An HTML reader that does what browsers do, to look at the rendered HTML with
+html5gum = "0.8"
+# The `files` target runs what a model could write: the kernel keeps it to its
+# own directory, whatever the code under test does
+landlock = "0.4"
+libfuzzer-sys = "0.4.13"
+log = "0.4"
+reqwest = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: or a float can change when it is read back, which says
+# nothing about this crate
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # A second reader of the same format, to compare with
 sse-core = { version = "0.3", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "net"] }
+url = "2"
+
+[dependencies.misanthropic]
+path = ".."
+# Not `langsan`, which rewrites text: what goes in is not what comes out
+default-features = false
+features = [
+    "batch",
+    "bash",
+    "browser",
+    "client",
+    "computer",
+    "cot",
+    "html",
+    "log",
+    "markdown",
+    "memory-fs",
+    "openai",
+    "partial-eq",
+    "schema-order",
+    "text-editor-fs",
+]
 
 [[bin]]
 name = "sse"
@@ -29,5 +63,80 @@ path = "fuzz_targets/stream.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "events"
+path = "fuzz_targets/events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "items"
+path = "fuzz_targets/items.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response"
+path = "fuzz_targets/response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prompt"
+path = "fuzz_targets/prompt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openai"
+path = "fuzz_targets/openai.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cot"
+path = "fuzz_targets/cot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "render"
+path = "fuzz_targets/render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "commands"
+path = "fuzz_targets/commands.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "files"
+path = "fuzz_targets/files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client"
+path = "fuzz_targets/client.rs"
+test = false
+doc = false
+bench = false
+
+# cargo-fuzz builds `release`, which would let an overflow pass unseen
+[profile.release]
+debug-assertions = true
+overflow-checks = true
 
 [workspace]

@@ -72,7 +72,7 @@ pub enum WaitVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 impl Wait {

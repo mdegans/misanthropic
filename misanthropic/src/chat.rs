@@ -18,11 +18,14 @@
 //! everything back (the [`Prompt`], the tools, the configuration, the
 //! `State`), so the caller can adjust and [resume](Error::resume):
 //!
-//! - [`Clipped`](Stop::Clipped) (`max_tokens`): its tool calls can be valid
-//!   JSON missing arguments the model never emitted.
+//! - [`Clipped`](Stop::Clipped) (cut off at a limit, such as `max_tokens`):
+//!   its tool calls can be valid JSON missing arguments the model never
+//!   emitted.
 //! - [`SchemaEnforcementFailed`](Stop::SchemaEnforcementFailed): the output
 //!   never matched the output format's or a strict tool's schema. The whole
 //!   turn is discarded.
+//! - [`UnknownStopReason`](Stop::UnknownStopReason): nothing says whether the
+//!   turn is whole.
 //! - [`Compaction`](Stop::Compaction): a summary, not a turn.
 //! - [`Prewarm`](Stop::Prewarm): no turn, as the prompt asked for no output.
 //! - [`NoResumptionToken`](Stop::NoResumptionToken): a paused turn of a
@@ -55,7 +58,7 @@
 //!
 //! Operator ([`System`](Role::System)) content — from a tool-pushed
 //! [`Notification`] or an [`on_assistant`](Chat::on_assistant) return — is
-//! seated through [`Prompt::seat`], the crate's wire-legality kernel. It places
+//! seated through [`Prompt::seat_with`], the crate's wire-legality kernel. It places
 //! the note the moment the tail permits a system turn (after a user turn, or an
 //! assistant turn
 //! [ending in a server-tool result](Message::ends_in_server_tool_result) — the
@@ -87,7 +90,7 @@
 //! [auto caching]: <https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching>
 //! [`Client`]: crate::Client
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
 
@@ -126,6 +129,9 @@ const WINDOW: usize = 2;
 /// way, every dangling tool call is answered with a synthetic `is_error`
 /// result explaining the situation, so the prompt stays legal and the model
 /// learns *why* nothing ran.
+///
+/// A turn with a server tool still in flight can't be left so: it is dropped
+/// whole, with its calls, and control is handed back under either policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BudgetPolicy {
@@ -136,7 +142,8 @@ pub enum BudgetPolicy {
     /// Make exactly one more call, with `tool_choice: none`, so the
     /// assistant wraps up in words. If that turn calls tools anyway (a
     /// backend that ignores `tool_choice`), those are synthetic-errored too
-    /// and control is handed back unconditionally.
+    /// and control is handed back unconditionally. A wrap-up that pauses is
+    /// not seated; one the driver can't use is a [`Stop`], as ever.
     FinalWord,
 }
 
@@ -145,9 +152,10 @@ pub enum BudgetPolicy {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Stop {
-    /// A [`Clipped`](Disposition::Clipped) turn: `max_tokens`, or the model's
-    /// context window (`model_context_window_exceeded`). Its tool calls
-    /// may be missing arguments the model never emitted, so nothing was
+    /// A [`Clipped`](Disposition::Clipped) turn: `max_tokens`, the model's
+    /// context window (`model_context_window_exceeded`) or, for a
+    /// [`resumable`](Prompt::resumable) prompt, the `server_timeout`. Its tool
+    /// calls may be missing arguments the model never emitted, so nothing was
     /// seated or run: the prompt is exactly as sent. For `max_tokens`, raise
     /// [`max_tokens`](Prompt::max_tokens) (or ask for brevity) and resume;
     /// for the context window, shorten the prompt. The response's
@@ -173,7 +181,7 @@ pub enum Stop {
          (schema_enforcement_failed); nothing was seated or run"
     )]
     SchemaEnforcementFailed(Box<response::Message>),
-    /// An [`Unknown`](Disposition::Unknown) turn: a
+    /// An [`Other`](Disposition::Other) turn: a
     /// [`stop_reason`](response::Message::stop_reason) this crate doesn't
     /// know. Nothing was seated or run, and the whole turn is dropped (with
     /// any paused turn it continued), as nothing says whether it is whole.
@@ -495,7 +503,7 @@ enum Turn {
 pub struct Chat<State, T: Transport> {
     transport: T,
     prompt: Prompt,
-    /// Pending-system buffer threaded into [`Prompt::seat`] — see the
+    /// Pending-system buffer threaded into [`Prompt::seat_with`] — see the
     /// module-level notes on system messages.
     pending_system: Vec<SystemMessage>,
     toolbox: ToolBox,
@@ -518,6 +526,9 @@ struct Config<State> {
     on_assistant: Option<Hook<State>>,
     /// Stop at anything unknown — see [`Chat::deny_unknown`].
     deny_unknown: bool,
+    /// Leave the container before the next user turn, once — see
+    /// [`Chat::fresh_container`].
+    fresh_container: bool,
     /// Cumulative token-usage sink — see [`track_usage`](Chat::track_usage).
     usage: Option<Arc<Mutex<TokenCounts>>>,
 }
@@ -530,6 +541,7 @@ impl<State> Default for Config<State> {
             cache: None,
             on_assistant: None,
             deny_unknown: false,
+            fresh_container: false,
             usage: None,
         }
     }
@@ -573,7 +585,9 @@ impl<State, T: Transport> Chat<State, T> {
 
     /// Cap consecutive model rounds within one user beat (default
     /// [`DEFAULT_MAX_TOOL_CALLS`]). Hitting the cap triggers the
-    /// [`BudgetPolicy`].
+    /// [`BudgetPolicy`]. The model is called once more than this, as the calls
+    /// of the last reply are the ones not run, and
+    /// [`FinalWord`](BudgetPolicy::FinalWord) adds another.
     pub fn max_consecutive_tool_calls(mut self, max: usize) -> Self {
         self.config.max_tool_calls = max;
         self
@@ -590,7 +604,7 @@ impl<State, T: Transport> Chat<State, T> {
 
     /// Let the driver own `cache_control` placement, quirk-aware — see the
     /// module-level notes on caching. Without this the driver stays out of
-    /// caching (the prior behavior: callers pre-configure the prompt).
+    /// caching, and sends the markers already on the prompt.
     pub fn cache(mut self, cache_control: CacheControl) -> Self {
         self.config.cache = Some(cache_control);
         self
@@ -598,10 +612,32 @@ impl<State, T: Transport> Chat<State, T> {
 
     /// Stop with [`Stop::UnknownContent`] at any response that
     /// [`has_unknown`](response::Message::has_unknown) things, before it is
-    /// seated. Without this, only a turn that calls tools stops so, and
-    /// another is seated with a warning.
+    /// seated. Without this, only a turn that calls tools, or holds a block
+    /// that arrived in pieces, stops so, and another is seated with a warning.
     pub fn deny_unknown(mut self) -> Self {
         self.config.deny_unknown = true;
+        self
+    }
+
+    /// Start the next user turn in a fresh code execution container, rather
+    /// than the one the turns so far ran in. The skills asked for stay. A turn
+    /// that isn't over (a resume after an [`Error`], say) ends in the
+    /// container it began in: the API refuses the results of a [programmatic
+    /// call] without it.
+    ///
+    /// In the middle of a conversation, end the run (`next_beat` returns
+    /// `None`) and go on from its [`Parts`]:
+    ///
+    /// ```
+    /// # use misanthropic::{Transport, chat::{Chat, Parts}};
+    /// # fn go_on<T: Transport>(transport: T, parts: Parts) -> Chat<(), T> {
+    /// Chat::from_parts(transport, parts).fresh_container()
+    /// # }
+    /// ```
+    ///
+    /// [programmatic call]: crate::tool::Use::caller
+    pub fn fresh_container(mut self) -> Self {
+        self.config.fresh_container = true;
         self
     }
 
@@ -628,13 +664,14 @@ impl<State, T: Transport> Chat<State, T> {
     /// whatever client tool calls are in the **seated** assistant turns,
     /// regardless of provenance. (A turn the driver can't use — see [`Stop`]
     /// — never reaches the hook.) A returned [`System`](Role::System) message
-    /// goes through [`Prompt::seat`] like any other — seated when the tail
+    /// goes through [`Prompt::seat_with`] like any other — seated when the tail
     /// permits, otherwise buffered — never re-attributed to the user role.
     ///
     /// Return a paused turn of a [`resumable`](Prompt::resumable) prompt
     /// unchanged: the API refuses to continue one that was edited.
     ///
-    /// Without a hook the response is seated unchanged.
+    /// Without a hook the response is seated unchanged. A message without
+    /// content is never seated, as the API rejects one.
     pub fn on_assistant<I>(
         mut self,
         mut hook: impl FnMut(&mut State, AssistantMessage) -> I + Send + 'static,
@@ -670,18 +707,26 @@ impl<State, T: Transport> Chat<State, T> {
     /// `next_beat` cancel-safe (await a channel `recv`, don't hold
     /// non-restartable state across the await) — the canonical stdin reader is.
     ///
-    /// A turn that goes on (paused, or with calls to answer) does so in the
-    /// [container] its code ran in, which [`Prompt::container`] then names:
-    /// later turns reuse it too, until you clear or replace it.
+    /// The [container] a turn's code ran in is kept for every later turn, in
+    /// [`Prompt::container`], so the files made there stay within reach. The
+    /// API forgets one 30 days after its creation, and refuses a request that
+    /// asks for it. For a new one, see
+    /// [`fresh_container`](Self::fresh_container).
     ///
     /// [container]: crate::response::Message::container
     ///
     /// The [`ToolBox`] is prepared at the start of every run and torn down at
     /// the end, whatever the outcome: async teardown can't ride `Drop`, so a
-    /// caller that gives up on an [`Error`] leaks nothing.
+    /// caller that gives up on an [`Error`] leaks nothing. A teardown that
+    /// fails is only logged.
     ///
     /// # Errors
     /// An [`Error`] handing everything back for a resume — see [`Stop`].
+    ///
+    /// # Panics
+    /// If a tool pushes a [`Notification`] whose only preferred role is
+    /// [`System`](Role::System) and the prompt's model
+    /// [has no such role](crate::Model::supports_system_role).
     // The `Err` arm is large because it hands the `Parts` back — as the `Ok`
     // arm does.
     #[allow(clippy::result_large_err)]
@@ -811,6 +856,7 @@ impl<State, T: Transport> Chat<State, T> {
                 .map_err(Stop::Tool)?;
 
             if std::mem::take(&mut resume) {
+                self.leave_container();
                 self.quiesce(state).await?;
                 continue;
             }
@@ -873,7 +919,18 @@ impl<State, T: Transport> Chat<State, T> {
                 return Err(error.into());
             }
 
+            self.leave_container();
             self.quiesce(state).await?;
+        }
+    }
+
+    /// Let the turn that starts here have a new container, if
+    /// [asked to](Self::fresh_container). If none starts here, the next one.
+    fn leave_container(&mut self) {
+        if !mid_turn(&self.prompt)
+            && std::mem::take(&mut self.config.fresh_container)
+        {
+            self.prompt.leave_container();
         }
     }
 
@@ -883,7 +940,7 @@ impl<State, T: Transport> Chat<State, T> {
     /// A note that reaches the prompt drives a model round, as a beat does —
     /// a [`User`](Role::User)-resolved note always (a job completion, a
     /// letter: `swarm`'s workers run on nothing else). A
-    /// [`System`](Role::System) note goes through [`Prompt::seat`]: seated as
+    /// [`System`](Role::System) note goes through [`Prompt::seat_with`]: seated as
     /// soon as the tail permits (and then it drives a round too), otherwise
     /// buffered — never on the user channel — to ride the next beat's request
     /// without a round of its own. After an assistant turn, that's the
@@ -975,7 +1032,7 @@ impl<State, T: Transport> Chat<State, T> {
                 Disposition::Discard => {
                     return Err(self.discard(response, paused_at));
                 }
-                Disposition::Unknown => {
+                Disposition::Other => {
                     return Err(self.unknown(response, paused_at));
                 }
                 Disposition::Compaction => {
@@ -1032,12 +1089,10 @@ impl<State, T: Transport> Chat<State, T> {
                 Some(token) => self.prompt.continue_with(token, container),
                 None => {
                     self.prompt.forget_resumption_token();
-                    // The turn goes on, in the container it began in: the API
-                    // refuses a programmatic call's result without it, and
-                    // files made earlier in the turn would be lost.
-                    if paused || !calls.is_empty() {
-                        self.prompt.reuse_container(container);
-                    }
+                    // What follows runs in the same container, in this turn
+                    // and later ones: the API refuses a programmatic call's
+                    // result without it, and files made there would be lost.
+                    self.prompt.reuse_container(container);
                 }
             }
             if resumable {
@@ -1149,10 +1204,12 @@ impl<State, T: Transport> Chat<State, T> {
             .iter()
             .rposition(|m| m.role == Role::User)
             .map_or(0, |at| at + 1);
-        messages[after_user..]
+        messages
             .iter()
-            .position(|m| m.role == Role::Assistant)
-            .map(|at| after_user + at)
+            .enumerate()
+            .skip(after_user)
+            .find(|(_, m)| m.role == Role::Assistant)
+            .map(|(at, _)| at)
     }
 
     /// One model call, its usage recorded. (`&mut self`: a `&self` held
@@ -1191,7 +1248,9 @@ impl<State, T: Transport> Chat<State, T> {
     /// sink, if one is installed.
     fn record_usage(&self, response: &response::Message) {
         if let Some(sink) = &self.config.usage {
-            *sink.lock().expect("usage sink poisoned") +=
+            // A panic elsewhere with the lock held is no reason for one here,
+            // which would lose the response: counts are never half-written.
+            *sink.lock().unwrap_or_else(PoisonError::into_inner) +=
                 response.usage.billed();
         }
     }
@@ -1331,7 +1390,7 @@ impl<State, T: Transport> Chat<State, T> {
     }
 
     /// A turn that stopped for a reason this crate doesn't know
-    /// ([`Disposition::Unknown`]): nothing runs, and the whole turn goes, as
+    /// ([`Disposition::Other`]): nothing runs, and the whole turn goes, as
     /// for [`Self::unusable`].
     fn unknown(
         &mut self,
@@ -1390,7 +1449,7 @@ impl<State, T: Transport> Chat<State, T> {
     ///   model call) are taken off too: only an assistant turn may follow
     ///   one, so the next user beat would be a [`BadTransition`].
     ///
-    /// Both go back to the front of `pending_system`, and [`Prompt::seat`]
+    /// Both go back to the front of `pending_system`, and [`Prompt::seat_with`]
     /// re-places them after the next beat — the same buffering any note gets
     /// while the tail forbids it.
     ///
@@ -1616,7 +1675,7 @@ impl<State, T: Transport> Chat<State, T> {
                 Err(Stop::Clipped(Box::new(response)))
             }
             Disposition::Discard => Err(self.discard(response, None)),
-            Disposition::Unknown => Err(self.unknown(response, None)),
+            Disposition::Other => Err(self.unknown(response, None)),
             Disposition::Compaction => {
                 Err(Stop::Compaction(Box::new(response)))
             }
@@ -1636,7 +1695,9 @@ impl<State, T: Transport> Chat<State, T> {
                 Ok(())
             }
             Disposition::ToolUse | Disposition::Done => {
+                let container = response.container.map(|c| c.id);
                 let again = self.seat_assistant(state, response.inner)?;
+                self.prompt.reuse_container(container);
                 self.synthesize_results(&again)
             }
         }
@@ -1666,7 +1727,7 @@ impl<State, T: Transport> Chat<State, T> {
         self.seat((Role::User, Content(results))).map(drop)
     }
 
-    /// Append `message` through [`Prompt::seat`] — the crate's wire-legality
+    /// Append `message` through [`Prompt::seat_with`] — the crate's wire-legality
     /// kernel. Same-role tails concatenate (portable to strict-alternation
     /// backends); [`System`](Role::System) content seats the moment the tail
     /// permits and otherwise buffers in `pending_system` (never downgraded to
@@ -1675,7 +1736,7 @@ impl<State, T: Transport> Chat<State, T> {
     /// placement, is a [`Stop::TurnOrder`] — a programming error in the
     /// caller's beat or hook.
     fn seat(&mut self, message: impl Into<Message>) -> Result<Seated, Stop> {
-        Ok(self.prompt.seat(message, &mut self.pending_system)?)
+        Ok(self.prompt.seat_with(message, &mut self.pending_system)?)
     }
 }
 
@@ -1701,6 +1762,16 @@ fn awaits_model(prompt: &Prompt) -> bool {
             tail.role != Role::Assistant
                 || tail.unfinished_server_tool_uses().next().is_some()
                 || tail.paused_on_compaction()
+        })
+}
+
+/// Whether a prompt that [awaits the model](awaits_model) does so in the middle
+/// of a turn: a paused one, or one whose calls were just answered. A beat may
+/// be merged into the answers, as after a budget hand-back.
+fn mid_turn(prompt: &Prompt) -> bool {
+    prompt.resumption_token().is_some()
+        || prompt.last_turn().is_some_and(|tail| {
+            tail.role == Role::Assistant || tail.tool_results().next().is_some()
         })
 }
 
@@ -1858,6 +1929,26 @@ mod tests {
         assert_eq!(prompt.messages.len(), 2);
         assert_eq!(prompt.messages[0].role, Role::User);
         assert_eq!(prompt.messages[1].role, Role::Assistant);
+    }
+
+    /// A panic elsewhere while the sink was locked costs no response.
+    #[test]
+    fn a_poisoned_usage_sink_still_counts() {
+        let sink = Arc::new(Mutex::new(TokenCounts::default()));
+        let held = Arc::clone(&sink);
+        std::thread::spawn(move || {
+            let _held = held.lock().unwrap();
+            panic!("poisons the sink");
+        })
+        .join()
+        .unwrap_err();
+
+        let script = Script::new([text_response("hello")]);
+        let chat = Chat::new(script, Prompt::default(), ToolBox::new())
+            .track_usage(Arc::clone(&sink));
+        futures::executor::block_on(chat.run((), beats(vec![user("hi")])))
+            .unwrap();
+        assert!(sink.is_poisoned());
     }
 
     #[test]

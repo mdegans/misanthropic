@@ -4,18 +4,18 @@
 //! Anthropic is the source of truth for which flags exist and which an
 //! organization may use: a flag the API does not accept is answered with a
 //! `400`. So nothing here is added to a request on the caller's behalf, and
-//! any id can be sent as [`Beta::Custom`].
+//! any id can be sent as [`Beta::Other`].
 
 #[cfg(any(feature = "client", test))]
 use std::collections::BTreeSet;
 use std::{borrow::Cow, cmp::Ordering};
 
 /// One `anthropic-beta` feature flag. A known flag is a variant; any other
-/// id is [`Custom`](Self::Custom), and a string converts to whichever it
+/// id is [`Other`](Self::Other), and a string converts to whichever it
 /// names (as [`Model`](crate::Model) does for model ids).
 ///
-/// Two flags are equal, and ordered, by their [`name`](Self::name), so a
-/// [`Custom`](Self::Custom) spelling of a known flag is the same flag.
+/// Two flags are equal, and ordered, by their [`name`](Self::name), so an
+/// [`Other`](Self::Other) spelling of a known flag is the same flag.
 ///
 /// A name without a date is always the feature's current flag, so what it sends
 /// can change from one release of the crate to the next. An older flag that is
@@ -201,11 +201,11 @@ pub enum Beta {
     /// [`UserProfileId`]: crate::UserProfileId
     UserProfilesBilling,
     /// Any other flag, by its exact id.
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 impl Beta {
-    /// Every known flag (all variants but [`Custom`](Self::Custom)).
+    /// Every known flag (all variants but [`Other`](Self::Other)).
     pub const KNOWN: &'static [Self] = &[
         Self::InterleavedThinking,
         Self::FastMode,
@@ -280,7 +280,7 @@ impl Beta {
             Self::ComputerUse20251124 => "computer-use-2025-11-24",
             Self::ComputerUse20250124 => "computer-use-2025-01-24",
             Self::UserProfilesBilling => "user-profiles-billing-2026-10-01",
-            Self::Custom(name) => name,
+            Self::Other(name) => name,
         }
     }
 }
@@ -301,7 +301,7 @@ where
             .iter()
             .find(|known| known.name() == name)
             .cloned()
-            .unwrap_or(Self::Custom(name))
+            .unwrap_or(Self::Other(name))
     }
 }
 
@@ -366,14 +366,14 @@ mod tests {
         ));
         assert!(matches!(
             Beta::from(String::from("some-feature-2026-01-01")),
-            Beta::Custom(name) if name == "some-feature-2026-01-01"
+            Beta::Other(name) if name == "some-feature-2026-01-01"
         ));
     }
 
     #[test]
     fn every_known_flag_round_trips_through_its_name() {
         for known in Beta::KNOWN {
-            assert!(!matches!(known, Beta::Custom(_)));
+            assert!(!matches!(known, Beta::Other(_)));
             assert_eq!(&Beta::from(known.name().to_owned()), known);
             assert_eq!(known.to_string(), known.name());
         }
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_custom_spelling_of_a_known_flag_is_the_same_flag() {
-        let custom = Beta::Custom("interleaved-thinking-2025-05-14".into());
+        let custom = Beta::Other("interleaved-thinking-2025-05-14".into());
         assert_eq!(custom, Beta::InterleavedThinking);
         let set: BTreeSet<Beta> =
             [custom, Beta::InterleavedThinking].into_iter().collect();

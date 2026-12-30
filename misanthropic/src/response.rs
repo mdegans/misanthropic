@@ -42,7 +42,7 @@ pub use message::{
 
 use crate::prompt;
 
-/// Sucessful API response from the [Anthropic Messages API].
+/// Successful API response from the [Anthropic Messages API].
 ///
 /// [Anthropic Messages API]: <https://docs.anthropic.com/en/api/messages>
 // `Message` is the hot payload — boxing it to flatter the `Stream` handle

@@ -383,6 +383,7 @@ impl std::fmt::Display for ToolTarget {
             Self::McpToolset { server_name } => write!(f, "{server_name}/*"),
             Self::Tool { name } => f.write_str(name),
             Self::Other(value) => {
+                // Can't panic: a `Value` gives `Null` for a key it lacks.
                 let server = &value["definition"]["mcp_server_name"];
                 match (self.name(), server.as_str()) {
                     (Some(name), _) => f.write_str(name),
@@ -810,14 +811,16 @@ mod tests {
         // `seat` holds one back, and what came after it, until it may go.
         let mut seated = prompt;
         let mut pending = vec![];
-        let outcome = seated.seat(change(), &mut pending).unwrap();
+        let outcome = seated.seat_with(change(), &mut pending).unwrap();
         assert!(!outcome.advanced());
-        seated.seat(note(), &mut pending).unwrap();
+        seated.seat_with(note(), &mut pending).unwrap();
         assert_eq!(seated.messages.len(), 2);
         seated
-            .seat((Role::Assistant, "Found."), &mut pending)
+            .seat_with((Role::Assistant, "Found."), &mut pending)
             .unwrap();
-        seated.seat((Role::User, "Go on."), &mut pending).unwrap();
+        seated
+            .seat_with((Role::User, "Go on."), &mut pending)
+            .unwrap();
         assert!(pending.is_empty());
         assert!(seated.messages[3].content[0].is_tool_change());
         seated.check_turn_order().unwrap();
@@ -1012,7 +1015,7 @@ mod tests {
         let mut pending = vec![];
         let mut prompt = Prompt::user("Hi.");
         prompt
-            .seat((Role::Assistant, "Hello."), &mut pending)
+            .seat_with((Role::Assistant, "Hello."), &mut pending)
             .unwrap();
         let scoped =
             SystemMessage::from("Be brief.").clear_at(ClearAt::NextUserMessage);
@@ -1021,7 +1024,7 @@ mod tests {
             SystemMessage::remove_tool("get_weather"),
             scoped,
         ] {
-            prompt.seat(note, &mut pending).unwrap();
+            prompt.seat_with(note, &mut pending).unwrap();
         }
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].content.len(), 2);

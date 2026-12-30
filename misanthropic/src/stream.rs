@@ -1,5 +1,18 @@
 //! [`Event`] [`Stream`] for streaming responses from the API as well as
 //! associated types and errors only used when streaming.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::string_slice,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)] // What it reads comes from the network: nothing here may panic
 use crate::tool;
 #[allow(unused_imports)] // `Content`, `request` Used in docs.
 use crate::{
@@ -20,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, pin::Pin, task::Poll};
 
 tagged_or_other! {
-/// Sucessful Event from the API. See [`stream::Error`] for errors.
+/// Successful Event from the API. See [`stream::Error`] for errors.
 ///
 /// [`stream::Error`]: Error
 #[derive(Debug, Serialize, derive_more::IsVariant)]
@@ -40,11 +53,12 @@ pub enum Event {
         /// The message.
         message: response::Message,
     },
-    /// [`Content`] [`Block`] with empty content.
+    /// The start of a [`Content`] [`Block`]: empty if [`Delta`]s are to fill
+    /// it, else whole, like a redacted thought or a server tool's result.
     ContentBlockStart {
         /// Index of the [`Content`] [`Block`] in [`prompt::message::Content`].
         index: usize,
-        /// Empty content block.
+        /// The content block so far.
         content_block: Block,
     },
     /// Content block delta. See [`Event::content_block_delta`].
@@ -140,8 +154,9 @@ pub enum Event {
         /// The [`McpServer::name`](tool::McpServer::name) called.
         server_name: Cow<'static, str>,
     },
-    /// A completed element of the outermost JSON array in a [`Text`] or
-    /// [`ToolUse`] block — see [`Items`] for the conventional shape.
+    /// A completed element of the outermost JSON array in a [`Text`] block or
+    /// a call's input ([`ToolUse`], or a server's or MCP tool's) — see
+    /// [`Items`] for the conventional shape.
     /// Assembled by [`FilterExt::with_json`], not the API.
     ///
     /// [`Text`]: Block::Text
@@ -217,7 +232,7 @@ impl<'de> Deserialize<'de> for ApiResult {
         use serde::de::Error;
 
         let value = serde_json::Value::deserialize(deserializer)?;
-        match value["type"].as_str() {
+        match value.get("type").and_then(|kind| kind.as_str()) {
             Some("error") => ErrorEvent::deserialize(value).map(Self::Error),
             _ => Event::deserialize(value).map(Self::Event),
         }
@@ -271,11 +286,8 @@ enum ErrorTag {
 }
 
 tagged_or_other! {
-/// [`Text`] or [`Json`] to be applied to a [`Block::Text`] or
-/// [`Block::ToolUse`] [`Content`] [`Block`].
-///
-/// [`Text`]: Delta::Text
-/// [`Json`]: Delta::Json
+/// A piece to be applied to a [`Content`] [`Block`]: of its text, a tool call's
+/// input or a thought, or a signature, a citation or a summary.
 #[derive(Clone, Debug, Serialize, PartialEq, Hash)]
 #[serde(rename_all = "snake_case", tag = "type")]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -304,7 +316,7 @@ pub enum Delta {
         /// The JSON delta.
         partial_json: Cow<'static, str>,
     },
-    /// Thinking delta. Availalble with Sonnet 3.7 and newer when
+    /// Thinking delta. Available with Sonnet 3.7 and newer when
     /// [`Prompt::thinking`] is set.
     ///
     /// [`Prompt::thinking`]: crate::prompt::Prompt::thinking
@@ -313,7 +325,8 @@ pub enum Delta {
     Thought {
         /// The thinking delta.
         thinking: Cow<'static, str>,
-        /// Signature, when the thinking is complete.
+        /// Signature, when the thinking is complete. The API sends it apart,
+        /// as a [`Delta::Signature`]; [`Delta::merge`] sets it here.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<Cow<'static, str>>,
         /// About how many tokens the model has thought since the last
@@ -321,23 +334,22 @@ pub enum Delta {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         estimated_tokens: Option<u64>,
     },
-    /// Redacted thinking delta. Availalble with Sonnet 3.7 and newer when
-    /// [`Prompt::thinking`] is set.
-    ///
-    /// [`Prompt::thinking`]: crate::prompt::Prompt::thinking
+    /// Redacted thinking delta. The API doesn't send it: a
+    /// [`Block::RedactedThought`] comes whole in its
+    /// [`ContentBlockStart`](Event::ContentBlockStart).
     #[serde(rename = "redacted_thinking_delta")]
     RedactedThought {
         /// Complete signature of a redacted thought.
         signature: Cow<'static, str>,
     },
-    /// Signature delta. Availalble with Sonnet 3.7 and newer when
+    /// Signature delta. Available with Sonnet 3.7 and newer when
     /// [`Prompt::thinking`] is set.
     ///
     /// [`Prompt::thinking`]: crate::prompt::Prompt::thinking
     #[serde(rename = "signature_delta")]
     Signature {
         /// Signature of a complete thought. This should be merged with a
-        /// [`Delta::Thought`]` to complete the thought.
+        /// [`Delta::Thought`] to complete the thought.
         signature: Cow<'static, str>,
     },
     /// A single [`Citation`] to append to the current [`Text`] block's
@@ -535,45 +547,35 @@ impl Delta {
 #[derive(Serialize, thiserror::Error, Debug)]
 #[error("`Delta::{from:?}` canot be applied to `{to}`.")]
 pub struct ContentMismatch {
-    /// The content block that failed to apply.
+    /// The delta that failed to apply.
     pub from: Delta,
-    /// The target [`Content`].
+    /// The name of what it doesn't fit.
     pub to: &'static str,
 }
 
 impl ContentMismatch {}
 
-/// Error when applying a [`Delta`] to a [`Content`] [`Block`] and the index is
-/// out of bounds.
-#[derive(Serialize, thiserror::Error, Debug)]
-#[error("Index {index} out of bounds. Max index is {max}.")]
-pub struct OutOfBounds {
-    /// The index that was out of bounds.
-    pub index: usize,
-    /// The maximum index.
-    pub max: usize,
-}
-
 /// Error when applying a [`Delta`].
-#[derive(Serialize, thiserror::Error, Debug, derive_more::From)]
+#[derive(Serialize, thiserror::Error, Debug)]
 #[allow(missing_docs)]
 #[non_exhaustive]
 pub enum DeltaError {
     #[error("Cannot apply delta because: {error}")]
     ContentMismatch { error: ContentMismatch },
-    #[error("Cannot apply delta because: {error}")]
-    OutOfBounds { error: OutOfBounds },
     #[error(
         "Cannot apply delta because deserialization failed because: {error}"
     )]
     Parse { error: String },
     /// There is no block to apply the delta to.
     #[error("Cannot apply delta because there is no block to apply it to.")]
-    #[from(skip)]
     NoBlock { delta: Delta },
 }
 
-impl DeltaError {}
+impl From<ContentMismatch> for DeltaError {
+    fn from(error: ContentMismatch) -> Self {
+        Self::ContentMismatch { error }
+    }
+}
 
 impl Delta {
     /// About how many tokens the model has thought since the last estimate.
@@ -645,7 +647,12 @@ impl Delta {
         )
     }
 
-    /// Merge another [`Delta`] onto the end of `self`.
+    /// Merge another [`Delta`] onto the end of `self`: text onto text, JSON
+    /// onto JSON, and a thought, or the signature that completes it, onto an
+    /// unsigned thought.
+    ///
+    /// # Errors
+    /// [`ContentMismatch`], which has only the `delta`, for any other pair.
     pub fn merge(mut self, delta: Delta) -> Result<Self, ContentMismatch> {
         match (&mut self, delta) {
             // Text incoming, text already here. Simply append.
@@ -678,7 +685,8 @@ impl Delta {
             ) => {
                 thinking.to_mut().push_str(&delta);
                 *estimated_tokens = match (*estimated_tokens, more) {
-                    (Some(a), Some(b)) => Some(a + b),
+                    // The server's numbers, which could be any.
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
                     (a, b) => a.or(b),
                 };
             }
@@ -746,8 +754,9 @@ pub struct MessageDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_sequence: Option<Cow<'static, str>>,
     /// Structured stop detail — populated on
-    /// [`Refusal`](StopReason::Refusal), explicitly `null` otherwise. Boxed
-    /// for the same reason as
+    /// [`Refusal`](StopReason::Refusal), and on every stop of a
+    /// [resumable](crate::Prompt::resumable) request, explicitly `null`
+    /// otherwise. Boxed for the same reason as
     /// [`Message::stop_details`](crate::response::Message::stop_details).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details: Option<Box<crate::response::StopDetails>>,
@@ -862,6 +871,16 @@ pub enum Error {
     /// the connection cleanly does this.
     #[error("The stream ended before `message_stop`: the message is cut short")]
     Unfinished,
+    /// One event of the stream was longer than the limit, which a server that
+    /// never ends one would reach. The stream ends here. For `Client::stream`,
+    /// `Client::buffer_limit` sets the limit, and
+    /// [`sse::Parser::with_limit`] for a stream of your own.
+    #[error("{error}, which `Client::buffer_limit` sets")]
+    TooLong {
+        /// It has the limit.
+        #[from]
+        error: sse::TooLong,
+    },
     /// Something this crate doesn't know, from [`FilterExt::deny_unknown`].
     /// The stream ends here.
     #[error(transparent)]
@@ -903,6 +922,10 @@ enum ErrorRepr<'a> {
     },
     Unfinished {
         message: String,
+    },
+    TooLong {
+        message: String,
+        limit: usize,
     },
     Unknown {
         message: String,
@@ -956,9 +979,22 @@ impl Serialize for Error {
                 index: *index,
             },
             Error::Unfinished => ErrorRepr::Unfinished { message },
+            Error::TooLong { error } => ErrorRepr::TooLong {
+                message,
+                limit: error.limit,
+            },
             Error::Unknown { error } => ErrorRepr::Unknown { message, error },
         }
         .serialize(serializer)
+    }
+}
+
+impl From<sse::Error<reqwest::Error>> for Error {
+    fn from(error: sse::Error<reqwest::Error>) -> Self {
+        match error {
+            sse::Error::Stream(error) => error.into(),
+            sse::Error::TooLong(error) => error.into(),
+        }
     }
 }
 
@@ -974,7 +1010,8 @@ type RawLine = std::result::Result<String, String>;
 type Recorded = (Result<Event, Error>, Option<RawLine>);
 
 /// Stream of [`Event`]s or [`Error`]s. One that ends before
-/// [`Event::MessageStop`] ends with [`Error::Unfinished`].
+/// [`Event::MessageStop`] ends with [`Error::Unfinished`], unless an error from
+/// the API or the connection, or an event [too long](Error::TooLong), says why.
 pub struct Stream {
     inner: Pin<Box<dyn futures::Stream<Item = Recorded> + Send + 'static>>,
     recorder: Option<Recorder>,
@@ -1031,13 +1068,15 @@ impl Recorder {
                     written,
                     item,
                 } => {
-                    while *written < line.len() {
-                        match self
-                            .writer
-                            .as_mut()
-                            .poll_write(cx, &line[*written..])
-                        {
-                            Poll::Ready(Ok(n)) if n > 0 => *written += n,
+                    // `None` past the end: a writer that says it took more
+                    // than it was given has it all.
+                    while let Some(rest) =
+                        line.get(*written..).filter(|rest| !rest.is_empty())
+                    {
+                        match self.writer.as_mut().poll_write(cx, rest) {
+                            Poll::Ready(Ok(n)) if n > 0 => {
+                                *written = written.saturating_add(n);
+                            }
                             // `Ok(0)`: it can take no more, ever.
                             Poll::Ready(result) => {
                                 let e = result.err().unwrap_or_else(|| {
@@ -1102,12 +1141,11 @@ impl Recorder {
 
 static_assertions::assert_impl_all!(Stream: futures::Stream, Send);
 
-/// `event`, for an error, without any text that quotes the credential.
+/// `event`, for an error, without the secrets that were `sent`.
 fn unquoted(event: sse::Event, sent: &Sent) -> sse::Event {
-    let shown = |text: String| sent.shown(&text).to_owned();
     sse::Event {
-        event: shown(event.event),
-        data: shown(event.data),
+        event: sent.shown(&event.event).into_owned(),
+        data: sent.redacted(&event.data),
         id: sent.shown(&event.id).into(),
         retry: event.retry,
     }
@@ -1122,20 +1160,22 @@ impl Stream {
     #[allow(clippy::result_large_err)]
     pub fn new<S>(stream: S) -> Self
     where
-        S: futures::Stream<Item = Result<sse::Event, reqwest::Error>>
-            + Send
+        S: futures::Stream<
+                Item = Result<sse::Event, sse::Error<reqwest::Error>>,
+            > + Send
             + 'static,
     {
         Self::answering(Sent::default(), stream)
     }
 
     /// [`Self::new`], for the answer to what was `sent`: no error has a text
-    /// that quotes the credential.
+    /// that quotes a secret in it.
     #[allow(clippy::result_large_err)] // As above.
     pub(crate) fn answering<S>(sent: Sent, stream: S) -> Self
     where
-        S: futures::Stream<Item = Result<sse::Event, reqwest::Error>>
-            + Send
+        S: futures::Stream<
+                Item = Result<sse::Event, sse::Error<reqwest::Error>>,
+            > + Send
             + 'static,
     {
         Self {
@@ -1146,7 +1186,7 @@ impl Stream {
                     log::trace!(
                         "Event: {}: {}",
                         sent.shown(&event.event),
-                        sent.logged(&event.data)
+                        sent.redacted(&event.data)
                     );
 
                     // The raw `data:` bytes ride alongside the parsed item
@@ -1171,10 +1211,8 @@ impl Stream {
                         // A payload our types can't parse is the single most
                         // valuable thing to record — wrapped `Ok`, it's still
                         // an event line, just one we don't model (yet).
-                        Err(mut error) => {
-                            if sent.is_in(&event.data) {
-                                error = serde::de::Error::custom(Sent::QUOTED);
-                            }
+                        Err(error) => {
+                            let error = sent.parse_error(error);
                             let raw = event.data.clone();
                             let event = unquoted(event, &sent);
                             (Err(Error::Parse { error, event }), Some(Ok(raw)))
@@ -1186,7 +1224,7 @@ impl Stream {
                     log::error!("Stream error: {:?}", error);
                     // Transport errors have no payload line — `capture.sh`
                     // wouldn't have one either.
-                    (Err(Error::Stream { error }), None)
+                    (Err(error.into()), None)
                 }
             })),
             recorder: None,
@@ -1254,7 +1292,7 @@ impl Stream {
     /// This is what was received, to the byte, but for an event sent as
     /// several `data:` lines (Anthropic sends one): the newlines between them
     /// are written as tabs, which are the same to JSON. Unlike in an error or
-    /// the log, a line that quotes the credential is not left out.
+    /// the log, a secret that a line quotes is not left out.
     pub fn record<W>(mut self, writer: W) -> Self
     where
         W: futures::io::AsyncWrite + Send + 'static,
@@ -1352,8 +1390,11 @@ impl futures::Stream for Stream {
                             this.unfinished = true;
                         }
                         Ok(Event::MessageStop)
-                        | Err(Error::Anthropic { .. } | Error::Stream { .. }) =>
-                        {
+                        | Err(
+                            Error::Anthropic { .. }
+                            | Error::Stream { .. }
+                            | Error::TooLong { .. },
+                        ) => {
                             this.unfinished = false;
                         }
                         _ => {}
@@ -1413,9 +1454,10 @@ impl ArrayScanner {
         self.buf.push_str(chunk);
         let mut out = Vec::new();
 
-        while !self.failed && self.pos < self.buf.len() {
+        while !self.failed
+            && let Some(&b) = self.buf.as_bytes().get(self.pos)
+        {
             let i = self.pos;
-            let b = self.buf.as_bytes()[i];
             self.pos += 1;
 
             if self.in_string {
@@ -1514,9 +1556,10 @@ impl ArrayScanner {
         let closed = self.element_end.take();
         closed
             .is_none_or(|closed| {
-                !self.buf[closed..end]
-                    .trim_matches([' ', '\t', '\n', '\r'])
-                    .is_empty()
+                // Never `None`: both are next to an ASCII byte, in order.
+                self.buf.get(closed..end).is_none_or(|rest| {
+                    !rest.trim_matches([' ', '\t', '\n', '\r']).is_empty()
+                })
             })
             .then(|| self.parse(start, end))
     }
@@ -1527,7 +1570,10 @@ impl ArrayScanner {
         start: usize,
         end: usize,
     ) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::from_str(&self.buf[start..end])
+        // Never `None`: both are next to an ASCII byte, or at the first byte of
+        // a character that starts an element. It would be an error, not a
+        // panic: no JSON is empty.
+        serde_json::from_str(self.buf.get(start..end).unwrap_or_default())
             .inspect_err(|_| self.failed = true)
     }
 
@@ -1589,6 +1635,12 @@ impl BlockScan {
     }
 }
 
+/// Whether a call's `input` can be loaded again as part of a saved message:
+/// that has three levels around it. See [`MAX_DEPTH`](crate::utils::MAX_DEPTH).
+fn is_loadable(input: &serde_json::Value) -> bool {
+    crate::utils::json_depth(input) <= crate::utils::MAX_DEPTH - 3
+}
+
 /// Close a tool input the turn ended without closing — a `max_tokens` clip
 /// — as the non-streaming path does. The wire stops at a member boundary, so
 /// normally only brackets are missing: the input with its open containers
@@ -1603,6 +1655,10 @@ fn close_partial(json: &str) -> Option<serde_json::Value> {
         Object { key: bool },
         Array,
     }
+
+    /// Deeper than [`serde_json`] reads, so nothing with this in it parses,
+    /// whatever closes it.
+    const TOO_DEEP: usize = 128;
 
     if let Ok(value) = serde_json::from_str(json) {
         return Some(value);
@@ -1663,6 +1719,11 @@ fn close_partial(json: &str) -> Option<serde_json::Value> {
                     b'{' => Frame::Object { key: true },
                     _ => Frame::Array,
                 });
+                // Nor is it worth the time: the closers are made again for
+                // each value, and there can be a million brackets.
+                if stack.len() > TOO_DEEP {
+                    return None;
+                }
                 cut = Some((i + 1, closers(&stack)));
             }
             b'}' | b']' => {
@@ -1681,8 +1742,8 @@ fn close_partial(json: &str) -> Option<serde_json::Value> {
                 let start = *scalar.get_or_insert(i);
                 // A literal can't grow: complete on its last byte. Bytes,
                 // not `str`: `i` may sit inside a multi-byte char.
-                let literal = &json.as_bytes()[start..=i];
-                if matches!(literal, b"true" | b"false" | b"null")
+                let literal = json.as_bytes().get(start..=i);
+                if matches!(literal, Some(b"true" | b"false" | b"null"))
                     && completes(&stack)
                 {
                     scalar = None;
@@ -1702,7 +1763,7 @@ fn close_partial(json: &str) -> Option<serde_json::Value> {
 
     // `end` follows an ASCII byte or sits on one: a char boundary.
     let (end, closers) = cut?;
-    serde_json::from_str(&format!("{}{closers}", &json[..end])).ok()
+    serde_json::from_str(&format!("{}{closers}", json.get(..end)?)).ok()
 }
 
 /// What [`assemble_tool_uses`] yields.
@@ -1748,10 +1809,30 @@ impl CallKind {
     }
 }
 
-/// Whether `error` stands for a piece of the stream that was lost. An error
-/// the API sends, or an adapter found, takes the place of nothing.
+/// Whether `error` stands for a piece of the stream that was lost, while the
+/// rest goes on: then what is missing for it is another error. An error the API
+/// sends, or an adapter found, takes the place of nothing.
 fn is_loss(error: &Error) -> bool {
     matches!(error, Error::Parse { .. } | Error::Stream { .. })
+}
+
+/// Whether `error`, if nothing follows it, says why the stream ended. That a
+/// block or a call was still open then needs no error of its own.
+fn explains_end(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Anthropic { .. }
+            | Error::Stream { .. }
+            | Error::TooLong { .. }
+            | Error::Unfinished
+    )
+}
+
+/// Whether what a lost piece leaves behind is to be said only if the stream goes
+/// on: after a connection that broke, it seldom does, and then the `error` says
+/// all there is to say.
+fn may_end(error: &Error) -> bool {
+    is_loss(error) && explains_end(error)
 }
 
 /// Assemble tool calls from their deltas: [`FilterExt::with_tool_use`]'s
@@ -1767,17 +1848,22 @@ where
         // variant at the block's end.
         let mut kind = CallKind::Client;
         let mut input = String::new();
-        // Whether the open block is one we don't know, which keeps its own
-        // input deltas.
-        let mut is_unknown = false;
+        // Index of the open block, if it is one we don't know, which keeps its
+        // own input deltas.
+        let mut unknown: Option<usize> = None;
+        // Index of a block whose input was refused, as no call is open.
+        let mut refused: Option<usize> = None;
         // Whether the open block is a call dropped, for a delta that is no
         // input or a lost one: the rest of it goes too.
         let mut is_dropped = false;
+        // That a call was dropped for an error that [`may_end`] the stream: held
+        // back until it goes on.
+        let mut lost: Option<Error> = None;
 
         // A clipped call: flushed with whatever completed. No deltas means
         // the start's input stands.
         let open = |mut call: tool::Use, input: &str, kind: &CallKind| {
-            if let Some(input) = close_partial(input) {
+            if let Some(input) = close_partial(input).filter(is_loadable) {
                 call.input = input;
             }
             Assembled::Open(kind.block(call))
@@ -1786,6 +1872,12 @@ where
         pin_mut!(stream);
 
         while let Some(result) = stream.next().await {
+            if let Some(error) =
+                lost.take_if(|_| !result.as_ref().is_err_and(explains_end))
+            {
+                yield Assembled::Event(Err(error));
+            }
+
             // A call still open when its turn moves on is seated only if a
             // clip explains it: a stop reason that is `Clipped`. Anything
             // else — no stop reason to vouch for it — is dropped, lest an
@@ -1811,9 +1903,11 @@ where
                 yield open(call, &input, &kind);
             }
 
-            if let Ok(Event::ContentBlockStart { content_block, .. }) = &result
+            if let Ok(Event::ContentBlockStart { index, content_block }) =
+                &result
             {
-                is_unknown = content_block.is_other();
+                unknown = content_block.is_other().then_some(*index);
+                refused = None;
                 is_dropped = false;
             }
 
@@ -1838,10 +1932,26 @@ where
                     call = Some(empty);
                     kind = CallKind::Mcp(server_name);
                 }
-                Ok(Event::ContentBlockDelta { delta: Delta::Json { partial_json }, .. })
-                    if !is_unknown =>
-                {
-                    input.push_str(&partial_json);
+                Ok(Event::ContentBlockDelta {
+                    index, delta: Delta::Json { partial_json }, ..
+                }) if unknown != Some(index) => {
+                    if call.is_some() {
+                        input.push_str(&partial_json);
+                    } else if !is_dropped
+                        && refused.replace(index) != Some(index)
+                    {
+                        // The call's own start was lost, or there never was
+                        // one. Said once.
+                        yield Assembled::Event(Err(Error::MessageAssembly {
+                            message: format!(
+                                "input for a call in block {index}, which \
+                                 never started: the message is without the \
+                                 call"
+                            )
+                            .into(),
+                            delta: Some(Delta::Json { partial_json }),
+                        }));
+                    }
                 }
                 // Not input, but for a call, which is acted on: what it adds
                 // could be the argument that matters, so the call is no more.
@@ -1886,7 +1996,23 @@ where
                         // `ptc.sse.stream.jsonl`).
                         if !input.is_empty() {
                             call.input = match serde_json::from_str(&input) {
-                                Ok(input) => input,
+                                Ok(input) if is_loadable(&input) => input,
+                                // Without streaming, the reply around it could
+                                // not be read either.
+                                Ok(_) => {
+                                    yield Assembled::Event(Err(Error::MessageAssembly {
+                                        message: format!(
+                                            "the input of the call `{}` of \
+                                             `{}` is nested too deep to be \
+                                             saved and loaded again: the call \
+                                             is dropped",
+                                            call.id, call.name,
+                                        )
+                                        .into(),
+                                        delta: None,
+                                    }));
+                                    continue;
+                                }
                                 Err(err) => {
                                     yield Assembled::Event(Err(Error::MessageAssembly {
                                         message: format!("Failed to parse JSON: {}", err).into(),
@@ -1917,13 +2043,19 @@ where
                         ));
                     }
                 }
+                // What comes after it, if anything does, is not all there is.
+                Err(error @ Error::TooLong { .. }) => {
+                    is_dropped |= call.take().is_some();
+                    yield Assembled::Event(Err(error));
+                }
                 // What was lost could be a piece of the open call's input: it
                 // goes too, as above.
                 Err(error) if is_loss(&error) => {
+                    let wait = may_end(&error);
                     yield Assembled::Event(Err(error));
                     if let Some(call) = call.take() {
                         is_dropped = true;
-                        yield Assembled::Event(Err(Error::MessageAssembly {
+                        let error = Error::MessageAssembly {
                             message: format!(
                                 "part of the stream was lost inside the call \
                                  `{}` of `{}`: the call is incomplete, and \
@@ -1932,7 +2064,12 @@ where
                             )
                             .into(),
                             delta: None,
-                        }));
+                        };
+                        if wait {
+                            lost = Some(error);
+                        } else {
+                            yield Assembled::Event(Err(error));
+                        }
                     }
                 }
                 event => yield Assembled::Event(event),
@@ -1952,7 +2089,9 @@ pub trait FilterExt:
     futures::stream::Stream<Item = Result<Event, Error>> + Sized + Send
 {
     /// Filter out everything but [`Event::ContentBlockDelta`]. This can include
-    /// text, JSON, and tool use. Errors pass through.
+    /// text, JSON, and tool use. Errors pass through. On a
+    /// [resumed](crate::Prompt::resume) turn that is
+    /// [`replayed`](Event::ContentBlockDelta::replayed) output too, unmarked.
     fn deltas(
         self,
     ) -> impl futures::Stream<Item = Result<Delta, Error>> + Send {
@@ -1971,6 +2110,10 @@ pub trait FilterExt:
     /// this crate doesn't know (a [`Block::Other`]) is left out, as nothing
     /// says that it is the model's answer: to notice one, use
     /// [`deny_unknown`](Self::deny_unknown) first.
+    ///
+    /// On a [resumed](crate::Prompt::resume) turn, text the paused response
+    /// already returned comes again. To show it once, take the events and skip
+    /// those [`replayed`](Event::ContentBlockDelta::replayed).
     fn text(self) -> impl futures::Stream<Item = Result<String, Error>> + Send {
         // Index of the open block, if it is one we don't know.
         let mut unknown: Option<usize> = None;
@@ -2013,7 +2156,11 @@ pub trait FilterExt:
     ///   unknown event is not part of the message.
     /// - Nor is a call in whose input a piece of the stream was lost (an
     ///   [`Error::Parse`] or [`Error::Stream`]), or what comes for a block
-    ///   whose start was: that is an [`Error::MessageAssembly`] after it.
+    ///   whose start was: that is an [`Error::MessageAssembly`] after it, once
+    ///   for each block. If the start of the message was lost, all of it is,
+    ///   and that is one error too.
+    /// - An error that ends the stream is the last: none follows for the block or
+    ///   the call it was in.
     ///
     /// [`unknown_deltas`]: response::Message::unknown_deltas
     /// [`Message::has_unknown`]: response::Message::has_unknown
@@ -2037,6 +2184,8 @@ pub trait FilterExt:
             // and of one whose deltas were refused.
             let mut open: Option<usize> = None;
             let mut refused: Option<usize> = None;
+            // Whether it was said that the message's own start is missing.
+            let mut headless = false;
 
             while let Some(assembled) = stream.next().await {
                 let result = match assembled {
@@ -2045,7 +2194,7 @@ pub trait FilterExt:
                     Assembled::Open(block) => {
                         if let Some(message) = message.as_mut() {
                             message.inner.content.push(block);
-                        } else {
+                        } else if !std::mem::replace(&mut headless, true) {
                             yield Err(Error::MessageAssembly {
                                 message: "Tool use received before message start.".into(),
                                 delta: None,
@@ -2066,7 +2215,7 @@ pub trait FilterExt:
                                 .incomplete_content
                                 .get_or_insert_default()
                                 .push(block);
-                        } else {
+                        } else if !std::mem::replace(&mut headless, true) {
                             yield Err(Error::MessageAssembly {
                                 message: "Tool use received before message start.".into(),
                                 delta: None,
@@ -2077,13 +2226,10 @@ pub trait FilterExt:
                 };
 
                 match &result {
-                    // Not for the block it would be added to, as its own
-                    // start was lost. Said once.
+                    // Not for the block it would be added to, if there is
+                    // one, as its own start was lost. Said once.
                     Ok(Event::ContentBlockDelta { index, delta, .. })
-                        if open != Some(*index)
-                            && message.as_ref().is_some_and(|message| {
-                                !message.inner.content.is_empty()
-                            }) =>
+                        if open != Some(*index) && message.is_some() =>
                     {
                         if refused.replace(*index) != Some(*index) {
                             yield Err(Error::MessageAssembly {
@@ -2138,7 +2284,7 @@ pub trait FilterExt:
                             } else if let Err(e) = message.inner.content.push_delta(delta.clone()) {
                                 yield Err(e.into());
                             }
-                        } else {
+                        } else if !std::mem::replace(&mut headless, true) {
                             yield Err(Error::MessageAssembly {
                                 message: "Content block delta received before message start.".into(),
                                 delta: Some(delta.clone()),
@@ -2147,6 +2293,9 @@ pub trait FilterExt:
                     }
                     Ok(Event::MessageStart { message: start }) => {
                         *message = Some(start.clone());
+                        headless = false;
+                        // It counts its blocks from 0 again.
+                        (open, refused) = (None, None);
                     }
                     Ok(Event::ContentBlockStart {
                         index, content_block,
@@ -2168,7 +2317,7 @@ pub trait FilterExt:
                             message.inner.content.push(
                                 content_block.clone()
                             );
-                        } else {
+                        } else if !std::mem::replace(&mut headless, true) {
                             yield Err(Error::MessageAssembly {
                                 message: "Content block received before message start.".into(),
                                 delta: None,
@@ -2178,7 +2327,7 @@ pub trait FilterExt:
                     Ok(Event::ToolUse { tool_use }) => {
                         if let Some(message) = message.as_mut() {
                             message.inner.content.push(tool_use.clone());
-                        } else {
+                        } else if !std::mem::replace(&mut headless, true) {
                             yield Err(Error::MessageAssembly {
                                 message: "Tool use received before message start.".into(),
                                 delta: None,
@@ -2195,7 +2344,7 @@ pub trait FilterExt:
                                     call: tool_use.clone(),
                                 },
                             );
-                        } else {
+                        } else if !std::mem::replace(&mut headless, true) {
                             yield Err(Error::MessageAssembly {
                                 message: "Server tool use received before message start.".into(),
                                 delta: None,
@@ -2208,7 +2357,7 @@ pub trait FilterExt:
                                 call: tool_use.clone(),
                                 server_name: server_name.clone(),
                             });
-                        } else {
+                        } else if !std::mem::replace(&mut headless, true) {
                             yield Err(Error::MessageAssembly {
                                 message: "MCP tool use received before message start.".into(),
                                 delta: None,
@@ -2234,7 +2383,7 @@ pub trait FilterExt:
                                 message.context_management =
                                     context_management.clone();
                             }
-                        } else {
+                        } else if !std::mem::replace(&mut headless, true) {
                             yield Err(Error::MessageAssembly {
                                 message: "Message delta received before message start.".into(),
                                 delta: None,
@@ -2244,7 +2393,7 @@ pub trait FilterExt:
                     Ok(Event::MessageStop) => {
                         if let Some(message) = message.take() {
                             yield Ok(Event::Message { message });
-                        } else {
+                        } else if !std::mem::take(&mut headless) {
                             yield Err(Error::MessageAssembly {
                                 message: "Message stop received before message start.".into(),
                                 delta: None,
@@ -2326,7 +2475,8 @@ pub trait FilterExt:
     /// Nor is one yielded that got a delta this crate doesn't know: that is
     /// an [`Error::MessageAssembly`] in its place. Nor one with a piece of
     /// its input lost to an [`Error::Parse`] or [`Error::Stream`], which the
-    /// same error follows.
+    /// same error follows. One a [resumable](crate::Prompt::resumable) response
+    /// stopped inside is not yielded either.
     /// To dispatch, use [`with_message`] and take
     /// [`response::Message::tool_uses`] from the final [`Event::Message`].
     ///
@@ -2417,8 +2567,12 @@ pub trait FilterExt:
     ///   [`Error::JsonAssembly`], and so does a call cut off there, which the
     ///   API never closes.
     /// - Where a piece of a block is lost (an [`Error::Parse`] or
-    ///   [`Error::Stream`]), the same error follows, and the rest of the block
-    ///   is not scanned.
+    ///   [`Error::Stream`]) and the stream goes on, the same error follows, and
+    ///   the rest of the block is not scanned. Nor is a block whose start was
+    ///   lost.
+    /// - An error that says why the stream ended (an [`Error::Anthropic`],
+    ///   [`Error::Stream`], [`Error::TooLong`] or [`Error::Unfinished`]) is
+    ///   the last: none follows for the block it was in.
     /// - Each block is scanned from its own start: when a model declines
     ///   partway, the one after the [`Fallback`] begins the array again. Drop
     ///   the elements of an earlier [`index`] then.
@@ -2441,8 +2595,22 @@ pub trait FilterExt:
 
             // The in-progress block.
             let mut scan: Option<BlockScan> = None;
+            // Whether the last item says why the stream ended, if it did.
+            let mut ended = false;
+            // Index of the last block that started, and of one that never did.
+            let mut open: Option<usize> = None;
+            let mut refused: Option<usize> = None;
+            // That a block is not scanned on, for an error that [`may_end`] the
+            // stream: held back until it goes on.
+            let mut broken: Option<Error> = None;
 
             while let Some(result) = stream.next().await {
+                if let Some(error) = broken
+                    .take_if(|_| !result.as_ref().is_err_and(explains_end))
+                {
+                    yield Err(error);
+                }
+
                 // A call cut off at `max_tokens` is never closed: the turn
                 // just moves on.
                 if let Ok(
@@ -2458,7 +2626,11 @@ pub trait FilterExt:
                 }
 
                 match &result {
+                    Ok(Event::MessageStart { .. }) => {
+                        (open, refused) = (None, None);
+                    }
                     Ok(Event::ContentBlockStart { index, content_block }) => {
+                        open = Some(*index);
                         scan = match content_block {
                             Block::Text { .. } => Some(BlockScan {
                                 index: *index,
@@ -2499,6 +2671,15 @@ pub trait FilterExt:
                             for item in scan.feed(chunk) {
                                 yield item;
                             }
+                        } else if chunk.is_some()
+                            && open != Some(*index)
+                            && refused.replace(*index) != Some(*index)
+                        {
+                            yield Err(Error::JsonAssembly {
+                                message: "the block's start was lost: it is \
+                                    not scanned".into(),
+                                index: *index,
+                            });
                         }
                     }
                     Ok(Event::ContentBlockStop { index, incomplete }) => {
@@ -2514,25 +2695,36 @@ pub trait FilterExt:
                     _ => {}
                 }
 
-                // Which says all there is to say of the block, too.
-                if matches!(result, Err(Error::Unfinished)) {
+                ended = result.as_ref().is_err_and(explains_end);
+                // Of which nothing more can be read, if anything comes.
+                if matches!(result, Err(Error::TooLong { .. })) {
                     scan = None;
                 }
                 let lost = result.as_ref().is_err_and(is_loss);
+                let wait = result.as_ref().is_err_and(may_end);
                 yield result;
 
                 // What was lost could be a piece of the JSON.
                 if lost && let Some(scan) = scan.take() {
-                    yield Err(Error::JsonAssembly {
+                    let error = Error::JsonAssembly {
                         message: "part of the stream was lost inside the \
                             block: the rest of it is not scanned".into(),
                         index: scan.index,
-                    });
+                    };
+                    if wait {
+                        broken = Some(error);
+                    } else {
+                        yield Err(error);
+                    }
                 }
             }
 
-            // The stream ended inside the block.
-            for item in scan.into_iter().flat_map(|scan| scan.end(false)) {
+            // The stream ended inside the block, and nothing else says so.
+            for item in scan
+                .filter(|_| !ended)
+                .into_iter()
+                .flat_map(|scan| scan.end(false))
+            {
                 yield item;
             }
         }
@@ -2619,7 +2811,6 @@ pub(crate) mod tests {
             shape(Error::Anthropic {
                 error: AnthropicError::Overloaded {
                     message: "busy".into(),
-                    retry_after: None,
                     info: Default::default()
                 },
                 event: event(),
@@ -2679,6 +2870,16 @@ pub(crate) mod tests {
             literal(
                 r#"{"type":"unfinished",
                     "message":"The stream ended before `message_stop`: the message is cut short"}"#
+            )
+        );
+
+        let long = sse::Parser::with_limit(3).push(b"data");
+        assert_eq!(
+            shape(long.into_iter().find_map(Result::err).unwrap().into()),
+            literal(
+                r#"{"type":"too_long",
+                    "message":"a server-sent event is longer than the limit of 3 bytes, which `Client::buffer_limit` sets",
+                    "limit":3}"#
             )
         );
     }
@@ -3068,7 +3269,7 @@ pub(crate) mod tests {
 
     /// An SSE `error` event arrives after the HTTP 200, so there is no
     /// status to take: an unrecognized `type` mid-stream stays
-    /// `Unknown { code: None }`, while known types keep their implied one.
+    /// `Other { code: None }`, while known types keep their implied one.
     #[tokio::test]
     async fn test_mid_stream_error_has_no_http_status() {
         use futures::StreamExt;
@@ -3856,6 +4057,146 @@ pub(crate) mod tests {
         }
     }
 
+    /// Brackets by the million, as a broken server could send: no JSON reader
+    /// goes that deep, and finding that out must not take the time of a closer
+    /// for each bracket at every bracket, which was minutes.
+    #[test]
+    fn close_partial_gives_up_on_depth() {
+        let input =
+            |depth: usize| format!(r#"{{"a": 1, "b": {}"#, "[".repeat(depth));
+        let (done, finished) = std::sync::mpsc::channel();
+        // In a thread, to not wait for the bug.
+        std::thread::spawn(move || {
+            done.send(close_partial(&input(1_000_000))).unwrap();
+        });
+        let closed = finished.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(closed.expect("in time"), None);
+
+        // As deep as it can be read, it is still closed.
+        let nested = |depth: usize| {
+            let input = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            serde_json::from_str::<serde_json::Value>(&input).ok()
+        };
+        for depth in 120..140 {
+            let clipped = close_partial(&"[".repeat(depth));
+            assert_eq!(clipped, nested(depth), "{depth}");
+        }
+    }
+
+    /// Input nested so deep that the saved prompt could not be loaded again is
+    /// refused: from a stream the call is dropped, with an error, and no prompt
+    /// takes it by another way.
+    #[test]
+    fn a_call_too_deep_to_load_again_is_refused() {
+        use futures::executor::block_on;
+
+        let nested = |depth: usize| {
+            format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+        };
+        let reply = |depth: usize, clip: &str| {
+            let json = nested(depth);
+            let json = json.strip_suffix(clip).unwrap();
+            let [delta, stop] = match clip {
+                "" => stopped("tool_use"),
+                _ => stopped("max_tokens"),
+            };
+            let mut events = vec![call_start(0, "{}"), input(0, json)];
+            events.extend(clip.is_empty().then(|| block_stop(0)));
+            events.extend([delta, stop]);
+            turn(&events)
+        };
+        let loads = |prompt: &Prompt| {
+            let json = serde_json::to_string(prompt).unwrap();
+            serde_json::from_str::<Prompt>(&json).is_ok()
+        };
+
+        // The deepest there can be, through every door.
+        let message = assembled_from(Stream::replay(&reply(97, "")));
+        assert_eq!(message.tool_uses().count(), 1);
+        let mut prompt = Prompt::user("Hi!");
+        prompt.seat(message.clone()).unwrap();
+        assert!(loads(&prompt));
+        let mut prompt = Prompt::user("Hi!");
+        let stream = Stream::replay(&reply(97, "")).with_tool_use();
+        block_on(prompt.extend(stream)).unwrap();
+        assert_eq!(prompt.messages.len(), 2);
+        assert!(loads(&prompt));
+        let whole = Event::Message {
+            message: message.clone(),
+        };
+        prompt.handle_stream_event(whole).unwrap();
+
+        // One more.
+        for clip in ["", "]"] {
+            let events: Vec<_> = block_on(
+                Stream::replay(&reply(98, clip)).with_message().collect(),
+            );
+            let errors: Vec<_> =
+                events.iter().filter_map(|e| e.as_ref().err()).collect();
+            match clip {
+                "" => assert!(
+                    errors[0].to_string().contains("nested too deep"),
+                    "{errors:?}"
+                ),
+                // As if it had none: the turn is clipped anyway.
+                _ => assert!(errors.is_empty(), "{errors:?}"),
+            }
+        }
+        let mut deep = message;
+        let call = deep.inner.content.iter_mut().next().unwrap();
+        let Block::ToolUse { call } = call else {
+            panic!("{call:?}");
+        };
+        call.input = serde_json::from_str(&nested(98)).unwrap();
+        use crate::prompt::{ApplyEventError, TurnOrderError};
+        let mut prompt = Prompt::user("Hi!");
+        for refused in [
+            prompt.seat(deep.clone()).map(drop),
+            prompt.push_message(deep.clone()).map(drop),
+            prompt
+                .push_messages([Message::from(deep.clone())])
+                .map(drop),
+        ] {
+            let error = refused.unwrap_err();
+            assert!(
+                matches!(error, TurnOrderError::TooDeep { depth: 101, .. }),
+                "{error}"
+            );
+        }
+        assert_eq!(prompt.messages.len(), 1);
+        // Only what is added is looked at.
+        let mut old = prompt.clone();
+        old.messages.push(Message::from(deep.clone()));
+        old.push_messages([tool::Result::new("toolu_1", "ok")])
+            .unwrap();
+        old.check_turn_order().unwrap_err();
+        let start = turn(&[]);
+        block_on(async {
+            let mut start = Stream::replay(&start);
+            let start = start.next().await.unwrap().unwrap();
+            prompt.handle_stream_event(start).unwrap();
+        });
+        let error = prompt
+            .handle_stream_event(Event::ToolUse {
+                tool_use: match deep.inner.content.iter().next().unwrap() {
+                    Block::ToolUse { call } => call.clone(),
+                    other => panic!("{other:?}"),
+                },
+            })
+            .unwrap_err();
+        assert!(matches!(error, ApplyEventError::TooDeep { .. }), "{error}");
+        assert!(loads(&prompt));
+    }
+
+    /// The numbers are the server's: a sum past the end of `u64` panicked in a
+    /// debug build, and started again from zero in any other.
+    #[test]
+    fn merged_estimates_do_not_overflow() {
+        let huge = || Delta::thought("").with_estimated_tokens(u64::MAX);
+        let merged = huge().merge(huge()).unwrap();
+        assert_eq!(merged.estimated_tokens(), Some(u64::MAX));
+    }
+
     /// Every captured stream assembles its turn's *final* usage: the
     /// cumulative `message_delta` report, over `message_start`'s for any
     /// counter it omits — never the two summed. (`thinking.sse.stream.txt`,
@@ -4541,7 +4882,7 @@ pub(crate) mod tests {
             "../test/data/fields/eager_tool.sse.stream.jsonl"
         ));
         message.apply_delta(delta);
-        assert_eq!(message.disposition(), response::Disposition::Unknown);
+        assert_eq!(message.disposition(), response::Disposition::Other);
     }
 
     /// A dynamically filtered web search, captured live
@@ -4784,9 +5125,7 @@ pub(crate) mod tests {
         assert!(
             events.iter().any(|event| matches!(
                 event,
-                Err(Error::Delta {
-                    error: DeltaError::NoBlock { .. }
-                })
+                Err(Error::MessageAssembly { delta: Some(_), .. })
             )),
             "{events:?}"
         );
@@ -5254,6 +5593,240 @@ pub(crate) mod tests {
         );
         let message = assembled_from(Stream::replay(&jsonl));
         assert_eq!(message.tool_uses().count(), 1);
+    }
+
+    /// So does an event over the size limit, after which nothing comes: it is
+    /// the only error.
+    #[test]
+    fn a_long_event_loses_the_call_it_was_in() {
+        let jsonl = turn(&[call_start(0, "{}"), input(0, r#"{"path":"#)]);
+        let wire: String = jsonl
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix(r#"{"Ok":"#)?.strip_suffix('}')
+            })
+            .map(|data| format!("data: {data}\n\n"))
+            .collect();
+        let bytes = [Ok(wire), Ok(format!("data: {}", "x".repeat(1000)))];
+        let events =
+            sse::Parser::with_limit(1000).events(futures::stream::iter(bytes));
+        let events: Vec<_> = futures::executor::block_on(
+            Stream::new(events).with_tool_use().collect(),
+        );
+        let errors: Vec<_> =
+            events.iter().filter_map(|e| e.as_ref().err()).collect();
+        let [Error::TooLong { error }] = errors[..] else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(error.limit, 1000);
+        assert!(!events.iter().flatten().any(Event::is_tool_use));
+    }
+
+    /// What ends a stream is one error, whichever way it is read: that a list or
+    /// a call was open then is no news.
+    #[test]
+    fn the_end_is_one_error() {
+        const BUSY: &str = r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
+        let list = r#"{"items":[1,2"#;
+        let long = text(0, &"x".repeat(2000));
+        // A connection that breaks, where nothing else ends it.
+        let broke = || reqwest::Proxy::http("http://[").map(drop);
+        for (events, breaks) in [
+            (vec![text_start(0), text(0, list), BUSY.into()], false),
+            (vec![text_start(0), text(0, list), long.clone()], false),
+            (vec![text_start(0), text(0, list)], false),
+            (vec![text_start(0), text(0, list)], true),
+            (
+                vec![call_start(0, "{}"), input(0, list), BUSY.into()],
+                false,
+            ),
+            (vec![call_start(0, "{}"), input(0, list), long], false),
+            (vec![call_start(0, "{}"), input(0, list)], false),
+            (vec![call_start(0, "{}"), input(0, list)], true),
+        ] {
+            let wire: Vec<_> = turn(&events)
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix(r#"{"Ok":"#)?.strip_suffix('}')
+                })
+                .map(|data| format!("data: {data}\n\n"))
+                .collect();
+            let stream = || {
+                let end = breaks.then(|| Err(broke().unwrap_err()));
+                let bytes: Vec<_> =
+                    wire.iter().cloned().map(Ok).chain(end).collect();
+                let bytes = futures::stream::iter(bytes);
+                Stream::new(sse::Parser::with_limit(1000).events(bytes))
+            };
+            let errors = |items: Vec<Result<Event, Error>>| {
+                let is_last = items.last().is_some_and(Result::is_err);
+                (items.iter().filter(|e| e.is_err()).count(), is_last)
+            };
+            use futures::executor::block_on;
+            for (by, items) in [
+                ("nothing", block_on(stream().collect())),
+                ("with_json", block_on(stream().with_json().collect())),
+                (
+                    "with_tool_use",
+                    block_on(stream().with_tool_use().collect()),
+                ),
+                ("with_message", block_on(stream().with_message().collect())),
+                (
+                    "both",
+                    block_on(stream().with_json().with_message().collect()),
+                ),
+            ] {
+                assert_eq!(errors(items), (1, true), "{by}: {events:?}");
+            }
+        }
+
+        // A broken connection after which something comes, as a byte stream of
+        // your own can have it, lost a piece: that is said too.
+        let (before, after) = (
+            turn(&[call_start(0, "{}"), input(0, list)]),
+            [input(0, "3]}"), block_stop(0)],
+        );
+        let data = |line: &str| {
+            let data = line.strip_prefix(r#"{"Ok":"#).unwrap_or(line);
+            format!("data: {}\n\n", data.strip_suffix('}').unwrap())
+        };
+        let wire: Vec<_> = before.lines().map(data).collect();
+        let after = after.map(|event| format!("data: {event}\n\n"));
+        let stream = || {
+            let before = wire.iter().cloned().map(Ok);
+            let end = std::iter::once(Err(broke().unwrap_err()));
+            let after = after.iter().cloned().map(Ok);
+            let bytes: Vec<_> = before.chain(end).chain(after).collect();
+            Stream::new(sse::events(futures::stream::iter(bytes)))
+        };
+        let shown = |items: Vec<Result<Event, Error>>| -> Vec<String> {
+            let errors = items.into_iter().filter_map(Result::err);
+            errors.map(|error| error.to_string()).collect()
+        };
+        use futures::executor::block_on;
+        for errors in [
+            shown(block_on(stream().with_json().collect())),
+            shown(block_on(stream().with_tool_use().collect())),
+            shown(block_on(stream().with_message().collect())),
+        ] {
+            assert!(errors[0].starts_with("HTTP error"), "{errors:?}");
+            assert!(errors[1].contains("was lost inside"), "{errors:?}");
+        }
+
+        // An error of the API's that something follows ends nothing.
+        let events = [text_start(0), text(0, list), BUSY.into(), block_stop(0)];
+        let (ok, errors) = numbers(&turn(&events));
+        assert_eq!(ok, [1]);
+        assert!(
+            matches!(
+                errors[..],
+                [Error::Anthropic { .. }, Error::JsonAssembly { .. }]
+            ),
+            "{errors:?}"
+        );
+    }
+
+    /// A block whose start is lost is one error, be it the first or a call; and
+    /// so is a message whose start is.
+    #[test]
+    fn a_lost_start_is_one_error() {
+        let assembly = |jsonl: &str| {
+            let events: Vec<_> = futures::executor::block_on(
+                Stream::replay(jsonl).with_message().collect(),
+            );
+            let errors = events.into_iter().filter_map(Result::err);
+            errors
+                .filter(|error| !matches!(error, Error::Parse { .. }))
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+        };
+        let [delta, stop] = stopped("tool_use");
+        let block = |pieces: [String; 2]| {
+            let [a, b] = pieces;
+            let more = [delta.clone(), stop.clone()];
+            let mut events = vec![BAD_START.into(), a, b.clone(), b];
+            events.push(block_stop(1));
+            events.extend(more);
+            turn(&events)
+        };
+
+        let text = assembly(&block([text(1, "A"), text(1, "B")]));
+        assert_eq!(text.len(), 1, "{text:?}");
+        assert!(text[0].contains("block 1, which never started"), "{text:?}");
+
+        let call = block([input(1, r#"{"items":[1"#), input(1, ",2")]);
+        let errors = assembly(&call);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("call in block 1"), "{errors:?}");
+        let (ok, errors) = numbers(&call);
+        assert!(ok.is_empty());
+        assert!(
+            matches!(
+                errors[..],
+                [Error::Parse { .. }, Error::JsonAssembly { index: 1, .. }]
+            ),
+            "{errors:?}"
+        );
+
+        let whole = turn(&[
+            text_start(0),
+            self::text(0, "A"),
+            self::text(0, "B"),
+            block_stop(0),
+            delta,
+            stop,
+        ]);
+        let (_, headless) = whole.split_once('\n').unwrap();
+        let errors = assembly(headless);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        // The next message is another.
+        let errors = assembly(&format!("{headless}\n{whole}\n{headless}"));
+        assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    /// A new message counts its blocks from 0 again: what is known of the last
+    /// one's is not of its.
+    #[test]
+    fn a_new_message_has_its_own_blocks() {
+        // Neither ends: the stream goes from one to the next.
+        let first = turn(&[text_start(0), text(0, "A"), text(1, "B")]);
+        let second = turn(&[text(1, "C"), text_start(0), text(0, "D")]);
+        let lost_first = turn(&[text(0, "E")]);
+        let jsonl = [first, second, lost_first].concat();
+        let mut message = None;
+        let events: Vec<_> = futures::executor::block_on(
+            Stream::replay(&jsonl)
+                .with_message_ip(&mut message)
+                .collect(),
+        );
+        let errors: Vec<_> = events
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|error| error.to_string())
+            .collect();
+        let [b, c, e, unfinished] = &errors[..] else {
+            panic!("{errors:?}");
+        };
+        assert!(b.contains("block 1, which never started"), "{b}");
+        // Said again, as it is another block 1.
+        assert!(c.contains("block 1, which never started"), "{c}");
+        assert!(e.contains("block 0, which never started"), "{e}");
+        assert!(unfinished.contains("cut short"), "{unfinished}");
+        assert!(message.unwrap().inner.content.is_empty());
+    }
+
+    /// The payload that an error shows is without the request's secrets.
+    #[cfg(feature = "client")]
+    #[test]
+    fn an_error_shows_no_secret_of_the_request() {
+        let payload = r#"{"type":"ping?","got":{"authorization_token":"abc"}"#;
+        let items: Vec<_> =
+            futures::executor::block_on(Stream::replay(payload).collect());
+        let Some(Err(Error::Parse { event, .. })) = items.first() else {
+            panic!("{items:?}");
+        };
+        assert!(event.data.contains("authorization_token"));
+        assert!(!event.data.contains("abc"), "{event:?}");
     }
 
     /// The same for the elements of a list: what follows a lost piece isn't

@@ -20,26 +20,23 @@ immutable read-only rootfs — as a non-root user, and reaches it over an
 ephemeral per-container mutual-TLS channel. `bashd` streams output, enforces
 timeouts and runs background jobs. Each command gets a fresh login shell: files
 persist for the life of the sandbox, but variables and functions don't, and the
-working directory only with `.persist_cwd(true)`.
+working directory only with `.persist_cwd(true)`. The model is told: by
+`RichBash` in the description of `run`, and by `BashTool`, whose predefined def
+takes no description, in a line that `on_init` adds to the system prompt.
 
 ```no_run
-# async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+# async fn run(client: misanthropic::Client) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 use misanthropic::{
-    Client, Prompt,
+    Id, Prompt,
     prompt::message::{Role, UserMessage},
     tool::{Tool, ToolBox, bash::{BashTool, DockerSandbox}},
 };
-
-// Read the key from a file, never from an environment variable.
-let mut key = std::fs::read_to_string("api.key")?;
-key.truncate(key.trim_end().len()); // drop the trailing newline
-let client = Client::new(key)?;
 
 // The default sandbox: the baked `misan-bashd` image (read-only rootfs, bashd
 // already inside), booted as a non-root user and torn down at the end.
 let mut tools = ToolBox::new().add(BashTool::new(DockerSandbox::default()));
 
-let mut chat = Prompt::default().add_message((
+let mut chat = Prompt::default().model(Id::Sonnet56).add_message((
     Role::User,
     "Write a shell script that prints the 10th prime, run it, report the number.",
 ))?;
@@ -74,8 +71,9 @@ println!("{}", answer.ok_or("did not converge")?.inner.content);
 The model's input deserializes into a typed `bash::Command` — a known/unknown
 union so a newer command still round-trips. The known variants are `Run`
 (`command`, optionally `background`/`timeout_secs`), `Restart` (`{"restart":
-true}` — back to the default directory, background jobs stopped), and, for
-background jobs, `Poll` and `Kill` by job id.
+true}` — back to the default directory, with background jobs and whatever else a
+command left running stopped), and, for background jobs, `Poll` and `Kill` by
+job id.
 `Bash::latest()` advertises the predefined `bash_20250124` schema, which only
 elicits `Run`/`Restart`; `BashTool` routes each: `restart` resets the session
 (and may drop a borked home), everything else runs. For a richer surface, the
@@ -92,16 +90,18 @@ mechanism — it's the extension point; `DockerSandbox` is one impl. The trait's
 lifecycle methods (`start`/`exec`/`poll`/`wait`/`kill`/`restart`/`teardown`) are
 where **host-side** concerns live: notably the `$HOME` backup is restored on
 `start` and snapshotted on `teardown`, *outside* `bashd`, so a daemon crash
-can't lose it.
+can't lose it. Its answers are made with setters
+(`ExecResult::default().stdout(out).exit(0)`) and
+`Ready::new(version, "/bin/bash", false)`.
 
 `DockerSandbox` is a fluent builder over that default: `.network(Network::…)`
 (how the host reaches `bashd`; **egress is open in every mode**, to the internet
 and your LAN, so restrict it on the host, or join a network of your own that
 does with `Network::Named`), `.workdir`/`.user`/`.setup(script)`,
 `.memory`/`.pids_limit`/`.tmp_limit` resource caps, and a persistent named
-`$HOME` volume via `.home_id(uuid)` (+ `.home_fs`/`.home_limit`) so a session's
+`$HOME` volume via `.home_id(uuid)` (+ `.home_limit`; `.home_fs(HomeFs::Tmpfs)` is for one in memory instead) so a session's
 home survives teardown and restores on the next `start`.
 
 See the runnable example: `misanthropic/examples/bash.rs` (a bounded one-shot
-that writes and runs a script in the container). It needs the image built first
-(`just build-bashd`) and the `bash-container` feature.
+that writes and runs a script in the container). It needs Docker and the
+`bash-container` feature.

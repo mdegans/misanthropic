@@ -9,7 +9,24 @@ API.
 
 - [Documentation](https://docs.rs/misanthropic)
 - [Examples](https://github.com/mdegans/misanthropic/tree/main/misanthropic/examples)
-- [Agent skills](https://github.com/mdegans/misanthropic/tree/main/.claude/skills)
+- [Agent skills](https://github.com/mdegans/misanthropic/tree/main/.claude/skills):
+  this crate, explained to a coding agent. Copy both directories into the
+  `.claude/skills` of your own project.
+
+## Install
+
+```toml
+[dependencies]
+misanthropic = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+futures = "0.3" # to read streams
+# For tools and structured output:
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+```
+
+The examples below read an API key from a file named `api.key`. Make a key in
+the [Claude Console](https://platform.claude.com/settings/keys).
 
 ## Streaming
 
@@ -33,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stream = client
         .stream(
             Prompt::default()
-                .model(Id::Sonnet46)
+                .model(Id::Sonnet56)
                 .system("You are a helpful assistant.")
                 .add_message((Role::User, "Write a haiku about Rust."))?,
         )
@@ -99,7 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut weather = Weather;
 
     let mut chat = Prompt::default()
-        .model(Id::Sonnet46)
+        .model(Id::Sonnet56)
         .tools(weather.definitions())
         .add_message((Role::User, "What's the weather in Paris?"))?;
 
@@ -152,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new(key)?;
 
     let prompt = Prompt::default()
-        .model(Id::Haiku45)
+        .model(Id::Haiku55)
         .structured_output::<Triage>()
         .add_message((Role::User, "Checkout shows $0.00 on mobile Safari."))?;
 
@@ -198,9 +215,9 @@ element as it's generated.
 - [x] Markdown and HTML formatting of messages, including images
 - [x] Dioxus support
 - [x] [Sanitization](https://crates.io/crates/langsan) of input and output to mitigate [injection attacks](https://arstechnica.com/security/2024/10/ai-chatbots-can-read-and-write-invisible-text-creating-an-ideal-covert-channel/):
-  the default `langsan` feature, which replaces everything from the first
-  disallowed character of a text to the last (`\r` is one) with
-  `[N BYTES SANITIZED]`
+  the `langsan` feature, off by default as it can take a lot of harmless text
+  with it: everything from the first disallowed character of a text to the last
+  (`\r` is one) becomes `[N BYTES SANITIZED]`
 - [x] Wasm support (without the Client itself, just the data structures and stream types, extensions, tools, and so on).
   For `wasm32-unknown-unknown`, add [`uuid`](https://docs.rs/uuid) to your own
   dependencies with a source of randomness: `features = ["js"]` in a browser
@@ -223,21 +240,25 @@ element as it's generated.
 - **Did you know Elon Musk called Anthropic misanthropic?** Not until recently
   and this crate predates that asshole's utterances on the topic.
 - **Doesn't `reqwest` depend on `tokio`?** On some platforms, yes.
-- **Can i use `misanthropic` with Amazon or Vertex?** Not yet, but it's on the
-  roadmap. for now the `Client` does support custom endpoints and the inner
+- **Can I use `misanthropic` with Amazon or Vertex?** Not yet, but it's on the
+  roadmap. For now the `Client` does support custom endpoints and the inner
   `reqwest::Client` can be accessed directly to make necessary adjustments to
   headers, etc.
+- **Does it retry?** No: `Error::is_retryable` says whether to, and
+  `Error::retry_after` how long to wait if the API said so. The one exception is
+  an access token that is refused, which is replaced.
 - **Has this crate been audited?** No, but auditing is welcome. A best effort
   has been made to ensure security and privacy. The API key is zeroized on drop
-  and any headers containing copies are marked as sensitive. `rustls` is an optional feature and is recommended for
-  security. It is on by default.
+  and any headers containing copies are marked as sensitive. TLS is by `rustls`,
+  unless you turn that feature off.
 - **Does it need system certificates?** No. With `rustls-tls` (on by default)
   the client trusts Mozilla's root certificates, compiled in, so a static
   binary works in a `FROM scratch` container. It leaves out
   one: Turkey's government CA (TUBITAK), which Mozilla trusts for `.tr` names
-  only, a limit `reqwest` can't apply. To trust the platform's store
-  instead, for example behind a TLS-inspecting proxy, set `Client::inner` to
-  your own `reqwest::Client`, with a redirect policy that keeps the key on its
-  host. That does not reach the token exchange of a `Federation`, which has a
+  only, a limit `reqwest` can't apply. To set a timeout, say, and keep all of
+  that, make `Client::inner` with `Client::http_builder()`. To trust the
+  platform's store instead, for example behind a TLS-inspecting proxy, set
+  `Client::inner` to a `reqwest::Client` made from scratch, with a redirect
+  policy that keeps the key on its host. That does not reach the token exchange of a `Federation`, which has a
   client of its own: to change every client, turn `rustls-tls` off and depend on
   `reqwest` 0.13 with its `rustls` feature.

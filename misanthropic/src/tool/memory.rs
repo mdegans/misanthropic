@@ -47,7 +47,7 @@ const MEMORY_ROOT: &str = "/memories";
 ///
 /// A known/unknown union (à la [`model::Model`]/[`Caller`]): commands this crate
 /// has typed support for land in [`Known`]; anything else (e.g. a newer
-/// memory-tool version) round-trips through [`Unknown`](Command::Unknown)
+/// memory-tool version) round-trips through [`Other`](Command::Other)
 /// rather than failing to deserialize a live response.
 ///
 /// [`model::Model`]: crate::model::Model
@@ -61,7 +61,7 @@ pub enum Command {
     Known(Known),
     /// An unrecognized command, kept verbatim so it round-trips. Handle it
     /// yourself or return an error to the model.
-    Unknown {
+    Other {
         /// The raw `command` discriminant.
         command: Cow<'static, str>,
         /// The command's remaining fields.
@@ -81,7 +81,7 @@ pub enum Command {
 pub enum Known {
     /// List a directory (up to two levels) or show a file's contents.
     View {
-        /// Path under `MEMORY_ROOT`, e.g. `/memories/notes.md`.
+        /// Path under `/memories`, e.g. `/memories/notes.md`.
         path: Cow<'static, str>,
         /// Optional inclusive 1-indexed `[start, end]` line range for files
         /// (`-1` as the end reads to EOF).
@@ -90,7 +90,7 @@ pub enum Known {
     },
     /// Create a new file (errors if it already exists).
     Create {
-        /// Destination path under `MEMORY_ROOT`.
+        /// Destination path under `/memories`.
         path: Cow<'static, str>,
         /// Full contents of the new file.
         file_text: Cow<'static, str>,
@@ -155,8 +155,10 @@ impl TryFrom<serde_json::Value> for Command {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MemoryError {
-    /// A path escaped `MEMORY_ROOT` (traversal / absolute / prefix).
+    /// A path escaped `/memories` (traversal / absolute / prefix).
     Traversal(String),
+    /// A path is a symbolic link, or goes through one, below the root.
+    Symlink(String),
     /// The path does not exist.
     NotFound(String),
     /// A `create` target already exists.
@@ -184,14 +186,14 @@ pub enum MemoryError {
     },
     /// A `rename` destination already exists.
     DestExists(String),
-    /// A write targeted a disallowed file extension.
+    /// A command would write a file with a disallowed extension.
     Extension {
         /// The rejected path.
         path: String,
         /// The allowed extensions.
         allowed: Vec<String>,
     },
-    /// A `delete` or `rename` of `MEMORY_ROOT` itself.
+    /// A `delete` or `rename` of `/memories` itself.
     Root,
     /// A command this crate does not model.
     UnknownCommand(String),
@@ -215,6 +217,11 @@ impl std::fmt::Display for MemoryError {
                 "Error: the path {p} is outside the memory directory. Paths \
                  must stay within {MEMORY_ROOT}."
             ),
+            Self::Symlink(p) => write!(
+                f,
+                "Error: the path {p} is a symbolic link, or goes through one. \
+                 Links are not followed. Use another path."
+            ),
             Self::NotFound(p) => write!(
                 f,
                 "The path {p} does not exist. Please provide a valid path."
@@ -228,11 +235,7 @@ impl std::fmt::Display for MemoryError {
                  appear verbatim in {path}."
             ),
             Self::MultipleMatches { old_str, lines } => {
-                let lines = lines
-                    .iter()
-                    .map(|l| l.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let lines = super::list_lines(lines);
                 write!(
                     f,
                     "No replacement was performed. Multiple occurrences of \
@@ -294,12 +297,12 @@ impl From<std::io::Error> for MemoryError {
 
 /// A filesystem-backed [memory tool] executor, jailed to a single directory and
 /// (by default) to markdown files. Implements [`Tool`] so a memory `tool_use`
-/// dispatches through [`Tool::call`] exactly like a custom tool — it just
-/// contributes no [`definitions`](Tool::definitions) of its own, since the
-/// definition is added with [`Memory::latest`](crate::tool::Memory::latest).
+/// dispatches through [`Tool::call`] exactly like a custom tool.
 ///
 /// Drop it into a [`ToolBox`](crate::tool::ToolBox) like any other tool, or
-/// **use it directly** by calling [`Tool::call`] with the memory `tool_use`.
+/// **use it directly**: add the definition to the prompt with
+/// [`Memory::latest`](crate::tool::Memory::latest), and call [`Tool::call`]
+/// with the memory `tool_use`.
 /// Unlike a custom tool, it contributes a [`Server`](crate::tool::MethodDef)
 /// def (via [`definitions`](Tool::definitions)) and is routed by its fixed bare
 /// wire name `"memory"` rather than namespaced — so a `ToolBox` installs the
@@ -307,8 +310,16 @@ impl From<std::io::Error> for MemoryError {
 /// special-casing. There is no per-conversation setup to defer to a lifecycle
 /// hook — the root directory is created eagerly in [`new`](Self::new).
 ///
-/// Every path the model sends is mapped from `MEMORY_ROOT` onto [`root`] and
+/// Every path the model sends is mapped from `/memories` onto [`root`] and
 /// validated to stay within it (no `..`, absolute, or prefix escapes).
+///
+/// **No symbolic link below the root is followed**, wherever it leads: a path
+/// that is one, or goes through one, is refused, and a listing shows it as what
+/// it is. The root itself can be one. This is looked up just before the file is
+/// used, so it holds against the model, which can't make a link with this tool,
+/// but not against another program that swaps a directory for a link at that
+/// very moment. Don't let one you don't trust, such as a shell you give the
+/// model, write to the same directory. Hard links can't be told from files.
 ///
 /// [memory tool]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool>
 /// [`root`]: FsMemoryBackend::root
@@ -324,8 +335,8 @@ pub struct FsMemoryBackend {
 
 #[cfg(feature = "memory-fs")]
 impl FsMemoryBackend {
-    /// A backend rooted at `root` (created if missing), restricted to markdown
-    /// (`.md`) files. Override the extension allowlist with
+    /// A backend rooted at `root` (created if missing), which creates only
+    /// markdown (`.md`) files. Override the extension allowlist with
     /// [`with_extensions`](Self::with_extensions).
     pub async fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
         let root = root.into();
@@ -336,8 +347,13 @@ impl FsMemoryBackend {
         })
     }
 
-    /// Restrict writable files to these extensions (lowercased, no leading
-    /// dot). An empty list allows any extension.
+    /// Restrict what is written to files of these extensions (in any case, with
+    /// or without the dot). An empty list allows any extension.
+    ///
+    /// This limits every command that writes (`create`, `str_replace`,
+    /// `insert` and `rename`), and what a directory `view` lists. A file with
+    /// another extension that is there already can still be viewed and deleted
+    /// by its path.
     pub fn with_extensions<I, S>(mut self, extensions: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -350,17 +366,28 @@ impl FsMemoryBackend {
         self
     }
 
-    /// The real directory standing in for `MEMORY_ROOT`.
+    /// The real directory standing in for `/memories`.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     /// Map a model-supplied path onto [`root`](Self::root), rejecting anything
     /// that would escape it. The memory tool addresses files under the virtual
-    /// `MEMORY_ROOT`; see [`fs::resolve_jailed`].
+    /// `MEMORY_ROOT`; see [`fs::resolve_jailed`]. By its text alone: use
+    /// [`locate`](Self::locate) for a path to do something with.
     fn resolve(&self, path: &str) -> Result<PathBuf, MemoryError> {
         fs::resolve_jailed(&self.root, path, Some(MEMORY_ROOT))
             .ok_or_else(|| MemoryError::Traversal(path.to_string()))
+    }
+
+    /// [`resolve`](Self::resolve) a path, rejecting one that is a symbolic
+    /// link or goes through one.
+    async fn locate(&self, path: &str) -> Result<PathBuf, MemoryError> {
+        let resolved = self.resolve(path)?;
+        match fs::symlink_below(&self.root, &resolved).await? {
+            Some(_) => Err(MemoryError::Symlink(path.to_string())),
+            None => Ok(resolved),
+        }
     }
 
     /// Whether `path`'s extension is permitted to be written.
@@ -372,6 +399,21 @@ impl FsMemoryBackend {
             .and_then(|e| e.to_str())
             .map(|e| self.extensions.contains(&e.to_ascii_lowercase()))
             .unwrap_or(false)
+    }
+
+    /// An error unless `resolved`, the model's `path`, may be written.
+    fn check_extension(
+        &self,
+        path: &str,
+        resolved: &Path,
+    ) -> Result<(), MemoryError> {
+        if self.extension_allowed(resolved) {
+            return Ok(());
+        }
+        Err(MemoryError::Extension {
+            path: path.to_string(),
+            allowed: self.extensions.clone(),
+        })
     }
 
     /// Whether `resolved` is the [`root`](Self::root) itself, however spelled.
@@ -407,7 +449,7 @@ impl FsMemoryBackend {
             Command::Known(Known::Rename { old_path, new_path }) => {
                 self.rename(&old_path, &new_path).await
             }
-            Command::Unknown { command, rest } => {
+            Command::Other { command, rest } => {
                 let error = fs::malformed::<Known>(&KNOWN, &command, rest);
                 let command = command.into_owned();
                 Err(match error {
@@ -431,7 +473,7 @@ impl FsMemoryBackend {
         path: &str,
         range: Option<[i64; 2]>,
     ) -> Result<String, MemoryError> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.locate(path).await?;
         match tokio::fs::metadata(&resolved).await {
             Ok(meta) if meta.is_dir() => self.list_dir(path, &resolved).await,
             Ok(meta) if meta.is_file() => {
@@ -473,7 +515,8 @@ impl FsMemoryBackend {
     /// Append `dir`'s filtered, name-sorted entries to `out` and return its
     /// immediate subdirectories (for the caller to descend one more level).
     /// Hidden entries and `node_modules` are skipped; files are filtered to the
-    /// allowed [`extensions`](Self::extensions) (directories always shown).
+    /// allowed [`extensions`](Self::extensions) (directories always shown, and
+    /// symbolic links, as such).
     async fn collect_dir(
         &self,
         dir: &Path,
@@ -498,13 +541,19 @@ impl FsMemoryBackend {
                 Err(_) => continue,
             };
             let path = entry.path();
-            let is_dir = meta.is_dir();
-            if !is_dir && !self.extension_allowed(&path) {
+            // Of the entry itself: a link is no directory, whatever it leads
+            // to.
+            let (is_dir, is_link) = (meta.is_dir(), meta.is_symlink());
+            if !is_dir && !is_link && !self.extension_allowed(&path) {
                 continue;
             }
             out.push(Entry {
                 path: self.virtual_path(&path),
-                kind: if is_dir { "dir" } else { "file" },
+                kind: match (is_dir, is_link) {
+                    (true, _) => "dir",
+                    (_, true) => "symlink (not followed)",
+                    _ => "file",
+                },
                 size: human_size(meta.len()),
                 modified: modified_rfc3339(&meta),
             });
@@ -537,13 +586,8 @@ impl FsMemoryBackend {
         path: &str,
         file_text: &str,
     ) -> Result<String, MemoryError> {
-        let resolved = self.resolve(path)?;
-        if !self.extension_allowed(&resolved) {
-            return Err(MemoryError::Extension {
-                path: path.to_string(),
-                allowed: self.extensions.clone(),
-            });
-        }
+        let resolved = self.locate(path).await?;
+        self.check_extension(path, &resolved)?;
         if tokio::fs::try_exists(&resolved).await.unwrap_or(false) {
             return Err(MemoryError::AlreadyExists(path.to_string()));
         }
@@ -560,10 +604,11 @@ impl FsMemoryBackend {
         old_str: &str,
         new_str: &str,
     ) -> Result<String, MemoryError> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.locate(path).await?;
         if !self.is_file(&resolved).await {
             return Err(MemoryError::NotFound(path.to_string()));
         }
+        self.check_extension(path, &resolved)?;
         let content = tokio::fs::read_to_string(&resolved).await?;
         let matches = fs::match_lines(&content, old_str);
         match matches.len() {
@@ -592,10 +637,11 @@ impl FsMemoryBackend {
         insert_line: u64,
         insert_text: &str,
     ) -> Result<String, MemoryError> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.locate(path).await?;
         if !self.is_file(&resolved).await {
             return Err(MemoryError::NotFound(path.to_string()));
         }
+        self.check_extension(path, &resolved)?;
         let content = tokio::fs::read_to_string(&resolved).await?;
         let updated = fs::insert_after(&content, insert_line, insert_text)
             .ok_or_else(|| MemoryError::InvalidLine {
@@ -607,7 +653,7 @@ impl FsMemoryBackend {
     }
 
     async fn delete(&self, path: &str) -> Result<String, MemoryError> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.locate(path).await?;
         if self.is_root(&resolved) {
             return Err(MemoryError::Root);
         }
@@ -626,8 +672,8 @@ impl FsMemoryBackend {
         old_path: &str,
         new_path: &str,
     ) -> Result<String, MemoryError> {
-        let from = self.resolve(old_path)?;
-        let to = self.resolve(new_path)?;
+        let from = self.locate(old_path).await?;
+        let to = self.locate(new_path).await?;
         if self.is_root(&from) {
             return Err(MemoryError::Root);
         }
@@ -640,11 +686,8 @@ impl FsMemoryBackend {
         // Only a directory may go without one: `view` lists no other file.
         let needs_extension =
             to.extension().is_some() || self.is_file(&from).await;
-        if needs_extension && !self.extension_allowed(&to) {
-            return Err(MemoryError::Extension {
-                path: new_path.to_string(),
-                allowed: self.extensions.clone(),
-            });
+        if needs_extension {
+            self.check_extension(new_path, &to)?;
         }
         if let Some(parent) = to.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -701,6 +744,7 @@ fn human_size(bytes: u64) -> String {
         size /= 1024.0;
         unit += 1;
     }
+    // Can't panic, because the loop ends with `unit` at the last of them.
     if unit == 0 {
         format!("{bytes}B")
     } else {
@@ -769,11 +813,11 @@ mod tests {
         let raw = r#"{"command":"append","path":"/memories/a.md","text":"x"}"#;
         let cmd: Command = serde_json::from_str(raw).unwrap();
         match cmd {
-            Command::Unknown { command, rest } => {
+            Command::Other { command, rest } => {
                 assert_eq!(command, "append");
                 assert_eq!(rest["path"], "/memories/a.md");
             }
-            other => panic!("expected Unknown, got {other:?}"),
+            other => panic!("expected Other, got {other:?}"),
         }
     }
 
@@ -788,6 +832,125 @@ mod tests {
                 Err(MemoryError::Traversal(_))
             ));
         }
+    }
+
+    /// The bug: only the text of a path was looked at, so a link below the root
+    /// led out of it, one to nothing too.
+    #[cfg(all(feature = "memory-fs", unix))]
+    #[tokio::test]
+    async fn a_symlink_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.md");
+        std::fs::write(&secret, "TOPSECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("a.md"), "a\n").unwrap();
+        symlink(outside.path(), real.join("link")).unwrap();
+        symlink(&secret, real.join("secret.md")).unwrap();
+        symlink(outside.path().join("new.md"), real.join("dangling.md"))
+            .unwrap();
+        symlink(outside.path(), real.join("sub/deep")).unwrap();
+        // Within the root too: it may not stay there.
+        symlink(real.join("a.md"), real.join("b.md")).unwrap();
+        // The root itself may be a link.
+        let root = dir.path().join("root");
+        symlink(&real, &root).unwrap();
+        let backend = FsMemoryBackend::new(&root).await.unwrap();
+
+        for path in [
+            "/memories/link",
+            "/memories/link/",
+            "/memories/link/secret.md",
+            "/memories/./link/new/new.md",
+            "/memories/secret.md",
+            "/memories/dangling.md",
+            "/memories/sub/deep/secret.md",
+            "/memories/b.md",
+            "link/secret.md",
+        ] {
+            let path: Cow<'static, str> = path.into();
+            let text: Cow<'static, str> = "x".into();
+            let (old_path, new_path) = (path.clone(), "/memories/c.md".into());
+            for command in [
+                Known::View {
+                    path: path.clone(),
+                    view_range: None,
+                },
+                Known::Create {
+                    path: path.clone(),
+                    file_text: text.clone(),
+                },
+                Known::StrReplace {
+                    path: path.clone(),
+                    old_str: "TOPSECRET".into(),
+                    new_str: None,
+                },
+                Known::Insert {
+                    path: path.clone(),
+                    insert_line: 0,
+                    insert_text: text,
+                },
+                Known::Delete { path: path.clone() },
+                Known::Rename { old_path, new_path },
+                Known::Rename {
+                    old_path: "/memories/a.md".into(),
+                    new_path: path.clone(),
+                },
+            ] {
+                let case = format!("{command:?}");
+                let error = backend.run(command.into()).await.unwrap_err();
+                assert!(
+                    matches!(&error, MemoryError::Symlink(p) if *p == path)
+                        // Refused before the path is looked up.
+                        || matches!(error, MemoryError::Extension { .. }),
+                    "{case}: {error}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOPSECRET");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+
+        // Listed as what they are, and not gone into.
+        let view = |path: &'static str| {
+            backend.run(Command::Known(Known::View {
+                path: path.into(),
+                view_range: None,
+            }))
+        };
+        let listing: serde_json::Value =
+            serde_json::from_str(&view("/memories").await.unwrap()).unwrap();
+        let entries: Vec<_> = listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["path"].as_str().unwrap(), e["kind"].as_str().unwrap()))
+            .collect();
+        const LINK: &str = "symlink (not followed)";
+        assert_eq!(
+            entries,
+            [
+                ("/memories/a.md", "file"),
+                ("/memories/b.md", LINK),
+                ("/memories/dangling.md", LINK),
+                ("/memories/link", LINK),
+                ("/memories/secret.md", LINK),
+                ("/memories/sub", "dir"),
+                ("/memories/sub/deep", LINK),
+            ]
+        );
+        assert!(view("/memories/a.md").await.unwrap().contains("a"));
+
+        // A directory goes with the links in it, not with what they lead to.
+        backend
+            .run(Command::Known(Known::Delete {
+                path: "/memories/sub".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(secret.exists() && !real.join("sub").exists());
     }
 
     #[cfg(feature = "memory-fs")]
@@ -1238,6 +1401,37 @@ mod tests {
         .await;
         assert!(err && text.contains("could not parse `insert`"), "{text}");
         assert!(!text.contains("unsupported"), "{text}");
+    }
+
+    /// The bug: `create` minded the allowlist, and the edits did not.
+    #[cfg(feature = "memory-fs")]
+    #[tokio::test]
+    async fn edits_mind_the_extension_allowlist() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut backend = FsMemoryBackend::new(dir.path()).await.unwrap();
+        let file = dir.path().join("run.sh");
+        std::fs::write(&file, "echo a\n").unwrap();
+        for command in [
+            json!({ "command": "str_replace", "path": "/memories/run.sh",
+                "old_str": "a", "new_str": "b" }),
+            json!({ "command": "insert", "path": "/memories/run.sh",
+                "insert_line": 0, "insert_text": "b\n" }),
+        ] {
+            let (err, text) = call(&mut backend, command).await;
+            assert!(err && text.contains("cannot write"), "{text}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "echo a\n");
+
+        // Reading and deleting it write nothing.
+        for command in ["view", "delete"] {
+            let input = json!({ "command": command,
+                "path": "/memories/run.sh" });
+            let (err, text) = call(&mut backend, input).await;
+            assert!(!err, "{text}");
+        }
+        assert!(!file.exists());
     }
 
     #[cfg(feature = "memory-fs")]

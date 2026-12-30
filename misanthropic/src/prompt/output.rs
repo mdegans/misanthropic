@@ -1,11 +1,13 @@
 //! Structured output configuration for [`Prompt`](crate::Prompt).
 //!
-//! When [`Prompt::output_config`](crate::Prompt::output_config) is set, the
-//! model's response is constrained by grammar-based decoding to a single
-//! [`Text`](crate::prompt::message::Block::Text) [`Block`](crate::prompt::message::Block)
-//! whose body conforms to the supplied JSON Schema. See the [Anthropic
-//! structured outputs guide] for supported models, schema limitations, and
-//! the [`Refusal`](crate::response::StopReason::Refusal) stop reason.
+//! When [`Prompt::output_config`](crate::Prompt::output_config) has a
+//! [`format`](OutputConfig::format), the model's response is constrained by
+//! grammar-based decoding to a single
+//! [`Text`](crate::prompt::message::Block::Text)
+//! [`Block`](crate::prompt::message::Block) whose body conforms to the supplied
+//! JSON Schema. See the [Anthropic structured outputs guide] for supported
+//! models, schema limitations, and the
+//! [`Refusal`](crate::response::StopReason::Refusal) stop reason.
 //!
 //! [Anthropic structured outputs guide]: <https://docs.anthropic.com/en/docs/build-with-claude/structured-outputs>
 
@@ -13,12 +15,13 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Structured output configuration for a [`Prompt`].
+/// Structured output configuration for a [`Prompt`], and its [`Effort`] and
+/// [`TaskBudget`].
 ///
-/// Constrains the model to emit a single [`Text`] [`Block`] matching the
-/// configured [`OutputFormat`]. Changing this field invalidates the
-/// [prompt cache] for the conversation thread — keep schemas stable across a
-/// session when caching matters.
+/// A [`format`](Self::format) constrains the model to emit a single [`Text`]
+/// [`Block`] matching it. Changing any of these can invalidate the [prompt
+/// cache] for the conversation thread — keep schemas stable across a session
+/// when caching matters.
 ///
 /// See the [Anthropic structured outputs guide] for supported models,
 /// schema limitations, and the [`Refusal`] [`StopReason`] that can occur
@@ -41,7 +44,7 @@ pub struct OutputConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<OutputFormat>,
     /// How eagerly the model spends tokens. `None` uses the model's default
-    /// ([`Effort::High`] on most). Orthogonal to [`format`](Self::format); see
+    /// (see [`Effort::High`]). Orthogonal to [`format`](Self::format); see
     /// [`Effort`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
@@ -84,7 +87,9 @@ pub enum TaskBudget {
         /// 20,000.
         total: u64,
         /// What is left of [`total`](Self::Tokens::total). Only for a history
-        /// your own code shortened: the API counts what is still in it.
+        /// your own code shortened: the API counts what is still in it. A 400
+        /// with a [`Compaction`](crate::prompt::Compaction) request, or one
+        /// that carries its block.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remaining: Option<u64>,
     },
@@ -163,20 +168,22 @@ pub enum Effort {
     Low,
     /// Balanced token savings. A solid default for agentic work.
     Medium,
-    /// High capability. The API default on most models — there, identical to
-    /// omitting effort (Sonnet 5.6 defaults to [`Medium`](Self::Medium)).
+    /// High capability. The API default, identical to omitting effort, but on
+    /// Opus 5.5 and 5.6, Sonnet 5.6 and Haiku 5.5, which default to
+    /// [`Medium`](Self::Medium).
     High,
     /// Extended capability for long-horizon agentic and coding work. Only
-    /// Opus 4.7 and newer. Pair with a large `max_tokens`.
+    /// Claude 4.7 and later. Pair with a large `max_tokens`.
     XHigh,
-    /// Absolute maximum capability, no constraint on token spend.
+    /// Absolute maximum capability, no constraint on token spend. Claude 4.6
+    /// and later.
     Max,
     /// A level this crate doesn't know — e.g. one Anthropic adds after this
-    /// release. Like [`Id::Custom`](crate::model::Model::Custom), it round-trips
+    /// release. Like [`Model::Other`](crate::model::Model::Other), it round-trips
     /// over the wire, so a level read from a model's
     /// [`capabilities`](crate::model::Capabilities) can be sent right back on
     /// a request.
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 impl Effort {
@@ -188,7 +195,7 @@ impl Effort {
             Effort::High => "high",
             Effort::XHigh => "xhigh",
             Effort::Max => "max",
-            Effort::Custom(s) => s,
+            Effort::Other(s) => s,
         }
     }
 }
@@ -207,7 +214,7 @@ impl From<Cow<'static, str>> for Effort {
             "high" => Effort::High,
             "xhigh" => Effort::XHigh,
             "max" => Effort::Max,
-            _ => Effort::Custom(s),
+            _ => Effort::Other(s),
         }
     }
 }
@@ -238,13 +245,13 @@ impl<'de> Deserialize<'de> for Effort {
         deserializer: D,
     ) -> Result<Self, D::Error> {
         // Owned: borrowing from the deserializer would tie `Effort`'s lifetime
-        // to the input. Custom levels are rare, so the allocation is cheap;
+        // to the input. Other levels are rare, so the allocation is cheap;
         // borrow explicitly via [`Effort::from`] a `&str` when it matters.
         Ok(Effort::from(String::deserialize(deserializer)?))
     }
 }
 
-/// Any string: the named levels, or a [`Custom`](Effort::Custom) one.
+/// Any string: the named levels, or a [`Other`](Effort::Other) one.
 #[cfg(feature = "json-schema")]
 impl schemars::JsonSchema for Effort {
     fn schema_name() -> Cow<'static, str> {
@@ -300,7 +307,7 @@ pub enum OutputFormat {
 /// schemas, no numeric range constraints, objects must set
 /// `additionalProperties: false`, etc.).
 ///
-/// [Anthropic docs]: <https://docs.anthropic.com/en/docs/build-with-claude/structured-outputs#json-schema-limitations>
+/// [Anthropic docs]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#json-schema-limitations>
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[non_exhaustive]
@@ -316,7 +323,7 @@ impl OutputConfig {
     /// with Anthropic's [supported subset].
     ///
     /// [JSON Schema]: <https://json-schema.org/>
-    /// [supported subset]: <https://docs.anthropic.com/en/docs/build-with-claude/structured-outputs#json-schema-limitations>
+    /// [supported subset]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#json-schema-limitations>
     pub fn json_schema(schema: serde_json::Value) -> Self {
         Self {
             format: Some(OutputFormat::JsonSchema(JsonSchemaFormat { schema })),
@@ -370,15 +377,16 @@ impl OutputConfig {
         }
     }
 
-    /// Construct from any type implementing [`JsonSchema`], via
-    /// [`schema_for`] — subschemas inlined (with the default-on
-    /// `schema-inline` feature) and post-processed to match Anthropic's
+    /// Construct from any type implementing [`JsonSchema`], via [`schema_for`]
+    /// — subschemas inlined (with the default-on `schema-inline` feature) and
+    /// post-processed to match Anthropic's
     /// [supported subset]: objects get `additionalProperties: false`, and
-    /// keywords that Anthropic rejects (numeric ranges, string lengths, etc.)
-    /// are stripped. See [`sanitize_for_anthropic`] for the full list.
+    /// keywords that Anthropic rejects or ignores (numeric ranges, string
+    /// lengths, etc.) are stripped. See [`sanitize_for_anthropic`] for the full
+    /// list.
     ///
     /// [`JsonSchema`]: schemars::JsonSchema
-    /// [supported subset]: <https://docs.anthropic.com/en/docs/build-with-claude/structured-outputs#json-schema-limitations>
+    /// [supported subset]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#json-schema-limitations>
     /// [`sanitize_for_anthropic`]: self::sanitize_for_anthropic
     /// [`schema_for`]: self::schema_for
     pub fn for_type<T: schemars::JsonSchema>() -> Self {
@@ -457,7 +465,7 @@ impl From<OutputFormat> for OutputConfig {
 /// `schema-inline` docs in `Cargo.toml` for the trade-off and the
 /// additive-features caveat.
 ///
-/// [limits]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations>
+/// [limits]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#json-schema-limitations>
 /// [strict tool use]: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use>
 /// [repro]: <https://github.com/claudeopusagora/anthropic-strict-ref-repro>
 /// [issue]: <https://github.com/mdegans/misanthropic/issues/147>
@@ -467,6 +475,7 @@ pub fn schema_for<T: schemars::JsonSchema>() -> serde_json::Value {
     #[cfg(feature = "schema-inline")]
     let settings = settings.with(|s| s.inline_subschemas = true);
 
+    // Can't panic: a `Schema` is a `serde_json::Value` underneath.
     let mut schema =
         serde_json::to_value(settings.into_generator().root_schema_for::<T>())
             .expect("schemars Schema always serializes");
@@ -505,84 +514,191 @@ fn is_object_schema(
         })
 }
 
+/// The keywords whose value lists schemas of which any may fit.
+const UNIONS: [&str; 2] = ["anyOf", "oneOf"];
+
+/// The most branches [`distribute_over_branches`] makes of one schema: more
+/// than the API compiles, and few enough to hold.
+const MOST_BRANCHES: usize = 1000;
+
 /// Move what an object schema says of its properties into each branch of an
-/// `anyOf` (or `oneOf`) beside them, as for a `#[serde(flatten)]`ed enum. Both
-/// describe one object, so with `additionalProperties: false` on each, neither
-/// would allow the other's properties.
+/// `anyOf` (or `oneOf`) beside them, as for a `#[serde(flatten)]`ed enum. All
+/// describe one object, so with `additionalProperties: false` on each, none
+/// would allow the others' properties.
 ///
-/// Left as it is where the branches define no properties, or one is a `$ref`,
-/// which can't take any.
+/// Several unions (an `allOf` of them, for several such enums, or an `anyOf`
+/// beside a `oneOf`) become one, with a branch for each combination.
+///
+/// Left as it is where at most one part defines properties, where a part is a
+/// `$ref`, which can't take any, or is closed already, and where there would be
+/// more than [`MOST_BRANCHES`].
 fn distribute_over_branches(
     schema: &mut serde_json::Map<String, serde_json::Value>,
 ) {
     use serde_json::{Map, Value};
 
-    const UNIONS: [&str; 2] = ["anyOf", "oneOf"];
-
-    /// Whether closing `branch` would shut out properties beside it.
-    fn defines(branch: &Map<String, Value>) -> bool {
-        is_object_schema(branch) || branches(branch).any(defines)
-    }
-
-    fn branches(
-        schema: &Map<String, Value>,
-    ) -> impl Iterator<Item = &Map<String, Value>> {
-        UNIONS
+    let has_both = UNIONS.iter().all(|of| schema.contains_key(*of));
+    let all_of = || parts(schema, "allOf");
+    // Each of these would be closed on its own.
+    let defining = usize::from(is_object_schema(schema))
+        + UNIONS
             .iter()
-            .filter_map(|of| schema.get(*of)?.as_array())
-            .flatten()
-            .filter_map(Value::as_object)
+            .filter(|of| parts(schema, of).any(defines_properties))
+            .count()
+        + all_of().filter(|part| defines_properties(part)).count();
+    let is_closed = schema.contains_key("additionalProperties")
+        || all_of().any(|part| part.contains_key("additionalProperties"));
+    if is_closed || !(has_both || defining > 1) {
+        return;
     }
 
-    let Some(union) = UNIONS.into_iter().find(|of| schema.contains_key(*of))
-    else {
+    let is_moved = |key: &str| {
+        matches!(key, "type" | "properties" | "required" | "allOf")
+            || UNIONS.contains(&key)
+    };
+    let moved: Map<_, _> = schema
+        .iter()
+        .filter(|(key, _)| is_moved(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let Some(mut branches) = alternatives(moved) else {
         return;
     };
-    // With an `anyOf` and a `oneOf`, the branches of the one take the other.
-    let other = UNIONS.into_iter().find(|of| *of != union);
-    let other = other.filter(|of| schema.contains_key(*of));
-    let takes = |branch: &Value| {
-        branch.as_object().is_some_and(|branch| {
-            !branch.contains_key("$ref")
-                && !other.is_some_and(|of| branch.contains_key(of))
-        })
-    };
-    let distributes = is_object_schema(schema)
-        && !schema.contains_key("additionalProperties")
-        && branches(schema).any(defines)
-        && schema[union]
-            .as_array()
-            .is_some_and(|branches| branches.iter().all(takes));
-    if !distributes {
-        return;
-    }
 
     // Drained to keep the order, as in `sanitize_for_anthropic`.
-    let (shared, rest): (Map<_, _>, Map<_, _>) =
-        std::mem::take(schema).into_iter().partition(|(key, _)| {
-            matches!(key.as_str(), "type" | "properties" | "required")
-                || Some(key.as_str()) == other
-        });
-    *schema = rest;
-    let branches = schema.get_mut(union).and_then(Value::as_array_mut);
-    for branch in branches.into_iter().flatten() {
-        if let Value::Object(own) = branch {
-            *own = merge_object_schemas(shared.clone(), std::mem::take(own));
+    let old = std::mem::take(schema);
+    if branches.len() == 1 {
+        let rest = old.into_iter().filter(|(key, _)| !is_moved(key));
+        let only = branches.pop().unwrap_or_default();
+        *schema = merge_schemas(rest.collect(), only);
+        return;
+    }
+    let branches = branches.into_iter().map(Value::Object).collect();
+    let mut union = Some(Value::Array(branches));
+    for (key, value) in old {
+        if !is_moved(&key) {
+            schema.insert(key, value);
+        } else if (key == "allOf" || UNIONS.contains(&key.as_str()))
+            && let Some(union) = union.take()
+        {
+            schema.insert("anyOf".to_owned(), union);
         }
     }
 }
 
-/// The schema of an object that fits both `shared` and `own`, whose other
-/// keywords win. Required properties come first, as
-/// [`ToolArgs::definition`](crate::tool::ToolArgs::definition) wants them.
-fn merge_object_schemas(
-    shared: serde_json::Map<String, serde_json::Value>,
-    own: serde_json::Map<String, serde_json::Value>,
+/// The schemas that `schema` lists under `keyword`.
+fn parts<'a>(
+    schema: &'a serde_json::Map<String, serde_json::Value>,
+    keyword: &str,
+) -> impl Iterator<Item = &'a serde_json::Map<String, serde_json::Value>> {
+    schema
+        .get(keyword)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_object)
+}
+
+/// Whether closing `schema` would shut out properties beside it.
+fn defines_properties(
+    schema: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    is_object_schema(schema)
+        || ["anyOf", "oneOf", "allOf"]
+            .iter()
+            .any(|of| parts(schema, of).any(defines_properties))
+}
+
+/// Schemas without a union, of which one fits whatever fits `schema`. `None`
+/// if a part is a `$ref` or no object, or there are more than
+/// [`MOST_BRANCHES`].
+fn alternatives(
+    schema: serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<serde_json::Map<String, serde_json::Value>>> {
+    use serde_json::{Map, Value};
+
+    if schema.contains_key("$ref") {
+        return None;
+    }
+    let (combined, own): (Map<_, _>, Map<_, _>) = schema
+        .into_iter()
+        .partition(|(key, _)| key == "allOf" || UNIONS.contains(&key.as_str()));
+    let mut all = vec![own];
+    for (key, schemas) in combined {
+        let Value::Array(schemas) = schemas else {
+            return None;
+        };
+        let schemas = schemas
+            .into_iter()
+            .map(|schema| match schema {
+                Value::Object(schema) => alternatives(schema),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        // Every one of an `allOf` has to fit, and any one of a union.
+        let unions = match key.as_str() {
+            "allOf" => schemas,
+            _ => vec![schemas.concat()],
+        };
+        for union in unions {
+            if all.len().saturating_mul(union.len()) > MOST_BRANCHES {
+                return None;
+            }
+            all = all
+                .iter()
+                .flat_map(|ours| {
+                    union.iter().map(|theirs| {
+                        merge_schemas(ours.clone(), theirs.clone())
+                    })
+                })
+                .collect();
+        }
+    }
+    Some(all)
+}
+
+/// The `type` of what fits both, if there is one.
+fn common_type(
+    ours: &serde_json::Value,
+    theirs: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let list = |kinds: &serde_json::Value| match kinds {
+        serde_json::Value::Array(kinds) => kinds.clone(),
+        kind => vec![kind.clone()],
+    };
+    let theirs = list(theirs);
+    let mut common = list(ours);
+    common.retain(|kind| theirs.contains(kind));
+    match common.len() {
+        0 | 1 => common.pop(),
+        _ => Some(common.into()),
+    }
+}
+
+/// The schema of what fits both `ours` and `theirs`. Required properties come
+/// first, as [`ToolArgs::definition`](crate::tool::ToolArgs::definition) wants
+/// them. If they say different things under a keyword that can't be combined,
+/// it is an `allOf` of the two, which the API refuses if nothing fits both.
+fn merge_schemas(
+    ours: serde_json::Map<String, serde_json::Value>,
+    theirs: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::{Map, Value};
 
-    let mut merged = shared;
-    for (key, value) in own {
+    let conflicts = theirs.iter().any(|(key, theirs)| {
+        ours.get(key).is_some_and(|ours| match key.as_str() {
+            "properties" | "required" | "title" | "description" => false,
+            "type" => common_type(ours, theirs).is_none(),
+            _ => ours != theirs,
+        })
+    });
+    if conflicts {
+        let both = vec![Value::Object(ours), Value::Object(theirs)];
+        return Map::from_iter([("allOf".to_owned(), both.into())]);
+    }
+
+    let mut merged = ours;
+    for (key, value) in theirs {
         match (key.as_str(), merged.get_mut(&key), value) {
             (
                 "properties",
@@ -608,6 +724,22 @@ fn merge_object_schemas(
                     }
                 }
             }
+            ("type", Some(ours), theirs) => {
+                // There is one: see `conflicts`.
+                if let Some(common) = common_type(ours, &theirs) {
+                    *ours = common;
+                }
+            }
+            (
+                "title" | "description",
+                Some(Value::String(ours)),
+                Value::String(theirs),
+            ) => {
+                if *ours != theirs {
+                    ours.push('\n');
+                    ours.push_str(&theirs);
+                }
+            }
             (_, _, value) => {
                 merged.insert(key, value);
             }
@@ -628,6 +760,27 @@ fn merge_object_schemas(
     merged
 }
 
+/// Add `schemas`, a list or a single one, to what `out` says under `allOf`.
+fn add_all_of(
+    out: &mut serde_json::Map<String, serde_json::Value>,
+    schemas: serde_json::Value,
+) {
+    let list = |schemas| match schemas {
+        serde_json::Value::Array(schemas) => schemas,
+        schema => vec![schema],
+    };
+    match out.get_mut("allOf") {
+        Some(all) => {
+            let mut both = list(all.take());
+            both.extend(list(schemas));
+            *all = both.into();
+        }
+        None => {
+            out.insert("allOf".to_owned(), list(schemas).into());
+        }
+    }
+}
+
 /// Recursively transform a JSON Schema produced by [`schemars`] into the
 /// subset Anthropic's structured output accepts. Exposed publicly so
 /// callers who construct schemas manually can apply the same fixups; the
@@ -637,19 +790,25 @@ fn merge_object_schemas(
 ///
 /// * Adds `additionalProperties: false` to every object schema that
 ///   doesn't already set it — Anthropic requires it to be explicitly
-///   `false` on all objects.
+///   `false` on all objects. A map's (`HashMap<String, T>`), which has a
+///   schema there, is left as it is, and Anthropic refuses it.
 /// * Moves an object's properties into the branches of an `anyOf` or `oneOf`
 ///   beside them, as a `#[serde(flatten)]`ed enum has: closed each on its own,
-///   no object would fit both. Not into a `$ref`, where nothing then fits:
-///   leave `schema-inline` on, and don't flatten a recursive enum.
+///   no object would fit both. Two such enums become one `anyOf` with a branch
+///   for each combination, up to 1000; more are left as an `allOf`, which
+///   Anthropic refuses. Not into a `$ref`, where nothing then fits: leave
+///   `schema-inline` on, and don't flatten a recursive enum.
 /// * Renames `oneOf` → `anyOf`. Anthropic supports `anyOf` but not
 ///   `oneOf`; for schemars-emitted enum schemas the variants are
 ///   mutually exclusive by construction so the two are semantically
 ///   equivalent on a per-value basis (any value that matches exactly
-///   one subschema also matches at least one).
+///   one subschema also matches at least one). An `anyOf` beside it takes it
+///   into its branches, as above. If it can't, the `oneOf` goes into an
+///   `allOf`, which Anthropic refuses.
 /// * Removes numeric constraints: `minimum`, `maximum`,
 ///   `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`.
-/// * Removes string constraints: `minLength`, `maxLength`.
+/// * Removes string constraints: `minLength`, `maxLength`, which Anthropic
+///   accepts but doesn't enforce.
 /// * Removes array constraints other than `minItems: 0 | 1`: `maxItems`,
 ///   `uniqueItems`, and `minItems` when it is outside `{0, 1}`.
 /// * Removes keywords that are not JSON Schema, which models later than
@@ -680,8 +839,8 @@ fn merge_object_schemas(
 /// promise.
 ///
 /// [`schemars`]: https://docs.rs/schemars
-/// [Anthropic's limits]: <https://docs.anthropic.com/en/docs/build-with-claude/structured-outputs#json-schema-limitations>
-/// [later models]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models>
+/// [Anthropic's limits]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#json-schema-limitations>
+/// [later models]: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#nonstandard-keywords>
 pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
     /// Keywords Anthropic rejects on any subschema.
     const UNSUPPORTED: &[&str] = &[
@@ -742,13 +901,19 @@ pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
                     // schemars emits `oneOf` for enum variants; Anthropic
                     // accepts `anyOf` only. For mutually-exclusive
                     // subschemas (the only shape schemars produces here)
-                    // the two are equivalent. An `anyOf` that is already
-                    // present wins and keeps its own position.
-                    "oneOf" => {
-                        if !has_any_of {
-                            out.insert("anyOf".to_owned(), value);
-                        }
+                    // the two are equivalent. Both have to fit where an
+                    // `anyOf` is present already.
+                    "oneOf" if has_any_of => {
+                        let union = [("anyOf".to_owned(), value)];
+                        add_all_of(
+                            &mut out,
+                            serde_json::Map::from_iter(union).into(),
+                        );
                     }
+                    "oneOf" => {
+                        out.insert("anyOf".to_owned(), value);
+                    }
+                    "allOf" if has_any_of => add_all_of(&mut out, value),
                     _ => {
                         out.insert(key, value);
                     }
@@ -780,6 +945,7 @@ pub fn sanitize_for_anthropic(value: &mut serde_json::Value) {
                     Some(serde_json::Value::String(kind)) if !wrap => {
                         if kind != "null" {
                             let kind = std::mem::take(kind);
+                            // Can't panic: `get_mut` just found the key.
                             out["type"] = vec![kind.into(), null()].into();
                         }
                     }
@@ -904,17 +1070,17 @@ mod tests {
 
     #[test]
     fn effort_custom_round_trips() {
-        // An unknown level deserializes to `Custom`, serializes back verbatim,
+        // An unknown level deserializes to `Other`, serializes back verbatim,
         // and a known string still resolves to its unit variant.
         let custom: Effort = serde_json::from_value(json!("ultra")).unwrap();
-        assert_eq!(custom, Effort::Custom("ultra".into()));
+        assert_eq!(custom, Effort::Other("ultra".into()));
         assert_eq!(serde_json::to_value(&custom).unwrap(), json!("ultra"));
         assert_eq!(custom.as_str(), "ultra");
 
         let known: Effort = serde_json::from_value(json!("xhigh")).unwrap();
         assert_eq!(known, Effort::XHigh);
 
-        // `Custom` is usable on a request, not just readable from a model.
+        // `Other` is usable on a request, not just readable from a model.
         let cfg = OutputConfig::effort(Effort::from("ultra"));
         assert_eq!(
             serde_json::to_value(&cfg).unwrap(),
@@ -1134,18 +1300,58 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_preserves_any_of_when_both_present() {
-        let mut schema = serde_json::json!({
-            "anyOf": [{"type": "string"}],
-            "oneOf": [{"type": "integer"}],
+    fn sanitize_keeps_a_one_of_beside_an_any_of() {
+        // What fits both, in one `anyOf`.
+        let mut schema = json!({
+            "description": "d",
+            "anyOf": [{"type": ["string", "null"], "description": "a"}],
+            "oneOf": [
+                {"type": "string", "description": "b"},
+                {"type": "null"},
+            ],
         });
         sanitize_for_anthropic(&mut schema);
-        // `anyOf` wins, `oneOf` is dropped.
         assert_eq!(
-            schema.get("anyOf").unwrap(),
-            &serde_json::json!([{"type": "string"}]),
+            schema,
+            json!({"description": "d", "anyOf": [
+                {"type": "string", "description": "a\nb"},
+                {"type": "null", "description": "a"},
+            ]})
         );
-        assert!(schema.get("oneOf").is_none());
+
+        // Nothing fits both, or a `$ref` can't be merged: an `allOf`, for
+        // the API to refuse.
+        let (string, integer) =
+            (json!({"type": "string"}), json!({"type": "integer"}));
+        let mut schema = json!({"anyOf": [string], "oneOf": [integer]});
+        sanitize_for_anthropic(&mut schema);
+        assert_eq!(schema, json!({"allOf": [string, integer]}));
+
+        let reference = json!({"$ref": "#/$defs/a"});
+        for mut schema in [
+            json!({"anyOf": [reference], "allOf": [string], "oneOf": [string]}),
+            json!({"oneOf": [string], "anyOf": [reference], "allOf": [string]}),
+        ] {
+            sanitize_for_anthropic(&mut schema);
+            assert_eq!(schema["anyOf"], json!([reference]));
+            let all = schema["allOf"].as_array().unwrap();
+            assert_eq!(all.len(), 2, "{schema:#}");
+            assert!(all.contains(&string), "{schema:#}");
+            assert!(all.contains(&json!({"anyOf": [string]})), "{schema:#}");
+            assert!(schema.get("oneOf").is_none());
+        }
+    }
+
+    /// Every combination would be 2^64 branches.
+    #[test]
+    fn sanitize_does_not_multiply_without_end() {
+        let union = json!({"oneOf": [
+            {"type": "object", "properties": {"a": {"type": "string"}}},
+            {"type": "object", "properties": {"b": {"type": "string"}}},
+        ]});
+        let mut schema = json!({"allOf": vec![union; 64]});
+        sanitize_for_anthropic(&mut schema);
+        assert_eq!(schema["allOf"].as_array().unwrap().len(), 64);
     }
 
     /// A keyword is stripped; a property with a keyword's name is not, and
@@ -1910,6 +2116,9 @@ mod tests {
                     None => !closed,
                 }
             })
+            && schema["allOf"]
+                .as_array()
+                .is_none_or(|all| all.iter().all(|part| fits(part, value)))
             && ["anyOf", "oneOf"].iter().all(|of| {
                 schema.get(of).is_none_or(|branches| {
                     branches.as_array().unwrap().iter().any(|b| fits(b, value))
@@ -1979,6 +2188,96 @@ mod tests {
         }
         let unshaped = json!({"s": "s", "width": 1});
         assert!(!fits(&both, &unshaped), "{both:#}");
+    }
+
+    /// The bug: two of them are an `allOf` of unions, each closed on its own,
+    /// so nothing fitted both.
+    #[test]
+    fn sanitize_keeps_two_flattened_enums_satisfiable() {
+        #[derive(Serialize, schemars::JsonSchema)]
+        #[serde(tag = "fill", rename_all = "snake_case")]
+        enum Fill {
+            Plain { color: String },
+            Empty,
+        }
+        #[derive(Serialize, schemars::JsonSchema)]
+        struct Filled {
+            s: String,
+            #[serde(flatten)]
+            shape: Shape,
+            #[serde(flatten)]
+            fill: Fill,
+        }
+
+        let schema = schema_for::<Filled>();
+        for shape in [json!({"x": 1}), json!({"y": "n"})] {
+            for fill in [json!({"color": "red"}), json!({})] {
+                let kind = if shape["x"] == 1 { "dot" } else { "name" };
+                let name = if fill["color"] == "red" {
+                    "plain"
+                } else {
+                    "empty"
+                };
+                let mut value = json!({"s": "s", "kind": kind, "fill": name});
+                for part in [&shape, &fill] {
+                    let part = part.as_object().unwrap().clone();
+                    value.as_object_mut().unwrap().extend(part);
+                }
+                assert!(fits(&schema, &value), "{value}: {schema:#}");
+                value["more"] = json!(1);
+                assert!(!fits(&schema, &value), "{value}: {schema:#}");
+            }
+        }
+        // And what serde makes of it.
+        let color = "red".into();
+        for fill in [Fill::Plain { color }, Fill::Empty] {
+            let value = serde_json::to_value(Filled {
+                s: "s".into(),
+                shape: Shape::Name { y: "n".into() },
+                fill,
+            });
+            assert!(fits(&schema, &value.unwrap()), "{schema:#}");
+        }
+        assert!(!fits(&schema, &json!({"s": "s", "kind": "dot", "x": 1})));
+        // The API takes no union beside another keyword, or in an `allOf`.
+        assert_eq!(schema["anyOf"].as_array().unwrap().len(), 4);
+        for keyword in ["allOf", "oneOf", "type", "properties"] {
+            assert!(schema.get(keyword).is_none(), "{keyword}: {schema:#}");
+        }
+
+        let mut again = schema.clone();
+        sanitize_for_anthropic(&mut again);
+        assert_eq!(again, schema);
+    }
+
+    /// Objects in an `allOf` are one object, as the unions are.
+    #[test]
+    fn sanitize_merges_the_objects_of_an_all_of() {
+        let part = |name: &str| {
+            let properties: serde_json::Map<_, _> =
+                [(name.to_owned(), json!({"type": "string"}))]
+                    .into_iter()
+                    .collect();
+            json!({
+                "type": "object",
+                "properties": properties,
+                "required": [name],
+            })
+        };
+        let mut schema = json!({"title": "T", "allOf": [part("a"), part("b")]});
+        sanitize_for_anthropic(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "title": "T",
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"}, "b": {"type": "string"},
+                },
+                "required": ["a", "b"],
+                "additionalProperties": false,
+            })
+        );
     }
 
     /// Branches that only narrow the object beside them are left alone.

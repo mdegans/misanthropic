@@ -14,7 +14,7 @@
 //! - `GET /jobs/{id}`       → `poll`: chunks since `?cursor=` then an outcome.
 //! - `GET /jobs/{id}/wait`  → like poll, but follows the job to completion
 //!   (soft `?timeout=` → terminal `running: true`).
-//! - `POST /jobs/{id}/kill` → signal the job's group (TERM→grace→KILL).
+//! - `POST /jobs/{id}/kill` → signal the job's session (TERM→grace→KILL).
 //! - `POST /killall`        → signal every live job (teardown helper).
 
 use std::collections::HashMap;
@@ -27,19 +27,20 @@ use std::time::{Duration, Instant};
 
 use async_stream::stream;
 use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use misanthropic::tool::bash::{
-    Command, ErrorKind, Known, Outcome, PROTOCOL_VERSION, ProtocolError, Ready,
-    Reply, TlsServerMaterial, event,
+    Command, ErrorKind, Known, Outcome, ProtocolError, Ready, Reply,
+    TlsServerMaterial, event,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::session::{RunParams, Until, run_command};
+use crate::session::{RunParams, Sessions, Until, run_command};
 
 /// Static configuration the server runs commands under (from the daemon's CLI).
 pub struct ServeConfig {
@@ -64,15 +65,25 @@ pub struct AppState {
     grace: Duration,
     /// The persist-cwd working directory, carried across foreground commands.
     /// Locked only to read/write the path, never across the command itself.
-    cwd: Mutex<PathBuf>,
+    cwd: Mutex<Cwd>,
     /// Live background jobs, keyed by id.
     jobs: Mutex<HashMap<u64, JobEntry>>,
+    /// What `restart` stops: every command's session.
+    sessions: Sessions,
     /// Where background jobs stream their output, and cwd-capture temp files go.
     jobs_dir: PathBuf,
     /// Allocates background job ids (monotonic, starting at 1).
     next_job: AtomicU64,
     /// Makes cwd-capture temp paths unique.
     seq: AtomicU64,
+}
+
+/// The persisted working directory.
+struct Cwd {
+    path: PathBuf,
+    /// How often `restart` has reset it. A command from before the last time
+    /// no longer has a say in it, however late it ends.
+    restarts: u64,
 }
 
 impl AppState {
@@ -91,8 +102,12 @@ impl AppState {
             persist_cwd: config.persist_cwd,
             max_output_bytes: config.max_output_bytes,
             grace: config.grace,
-            cwd: Mutex::new(config.workdir),
+            cwd: Mutex::new(Cwd {
+                path: config.workdir,
+                restarts: 0,
+            }),
             jobs: Mutex::new(HashMap::new()),
+            sessions: Sessions::new()?,
             jobs_dir,
             next_job: AtomicU64::new(0),
             seq: AtomicU64::new(0),
@@ -121,7 +136,7 @@ struct JobEntry {
 
 /// Lock a [`Mutex`], recovering from poisoning (impossible under `panic=abort`,
 /// but this keeps the handlers panic-free regardless).
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -157,12 +172,11 @@ pub async fn serve(
 
 /// `GET /` — the readiness/handshake the host polls with backoff.
 async fn handshake(State(s): State<Arc<AppState>>) -> Json<Ready> {
-    Json(Ready {
-        protocol: PROTOCOL_VERSION,
-        bashd: env!("CARGO_PKG_VERSION").into(),
-        shell: s.shell.display().to_string(),
-        persist_cwd: s.persist_cwd,
-    })
+    Json(Ready::new(
+        env!("CARGO_PKG_VERSION"),
+        s.shell.display().to_string(),
+        s.persist_cwd,
+    ))
 }
 
 /// `POST /run` — run a [`Command`] (foreground stream, background receipt, or a
@@ -180,39 +194,40 @@ async fn run(
             let command = command.into_owned();
             if background == Some(true) {
                 let id = spawn_job(&s, command, timeout_secs);
-                sse_one(Outcome {
-                    job: Some(id),
-                    running: true,
-                    ..Default::default()
-                })
+                sse_one(Outcome::default().job(id).running(true))
             } else {
                 run_foreground(&s, command, timeout_secs)
             }
         }
-        // `restart` clears any background jobs and resets the persist cwd.
+        // `restart` stops the background jobs and whatever else a command
+        // left running, and resets the persist cwd. In a task of its own, so
+        // that a disconnect doesn't leave it half done.
         Command::Known(Known::Restart { .. }) => {
-            signal_all(&s);
-            *lock(&s.cwd) = s.workdir.clone();
-            sse_one(Outcome {
-                running: false,
-                exit: Some(0),
-                ..Default::default()
-            })
+            let restart = tokio::spawn(async move {
+                signal_all(&s);
+                s.sessions.stop_all(s.grace).await;
+                let mut cwd = lock(&s.cwd);
+                cwd.path = s.workdir.clone();
+                cwd.restarts = cwd.restarts.wrapping_add(1);
+            });
+            if let Err(e) = restart.await {
+                return sse_one(failed(
+                    ErrorKind::Other,
+                    format!("the restart failed: {e}"),
+                ));
+            }
+            sse_one(Outcome::default().exit(0))
         }
         // poll/kill have their own endpoints; the host never routes them here.
-        other => sse_one(Outcome {
-            running: false,
-            error: Some(ProtocolError {
-                kind: ErrorKind::Unsupported,
-                message: format!("/run does not accept {other:?}"),
-            }),
-            ..Default::default()
-        }),
+        other => sse_one(failed(
+            ErrorKind::Unsupported,
+            format!("/run does not accept {other:?}"),
+        )),
     }
 }
 
 /// Run a foreground command, streaming its output as SSE. Dropping the response
-/// (client disconnect) drops the held `cancel`, which reaps the process group.
+/// (client disconnect) drops the held `cancel`, which stops the command's session.
 fn run_foreground(
     s: &Arc<AppState>,
     command: String,
@@ -226,27 +241,23 @@ fn run_foreground(
     let persist = s.persist_cwd;
     let max = s.max_output_bytes;
     let grace = s.grace;
-    let start_cwd = if persist {
+    let (start_cwd, restarts) = if persist {
         let mut cwd = lock(&s.cwd);
         // Without the workdir there is nowhere to go, as the spawn will say.
-        if !cwd.is_dir() && *cwd != s.workdir {
+        if !cwd.path.is_dir() && cwd.path != s.workdir {
             // Refused, not run elsewhere: `rm -r *` was meant for there.
-            let gone = std::mem::replace(&mut *cwd, s.workdir.clone());
-            return sse_one(Outcome {
-                running: false,
-                error: Some(ProtocolError {
-                    kind: ErrorKind::Spawn,
-                    message: format!(
-                        "the command was not run: {}",
-                        cwd_reset(&gone, &s.workdir)
-                    ),
-                }),
-                ..Default::default()
-            });
+            let gone = std::mem::replace(&mut cwd.path, s.workdir.clone());
+            return sse_one(failed(
+                ErrorKind::Spawn,
+                format!(
+                    "the command was not run: {}",
+                    cwd_reset(&gone, &s.workdir)
+                ),
+            ));
         }
-        cwd.clone()
+        (cwd.path.clone(), cwd.restarts)
     } else {
-        s.workdir.clone()
+        (s.workdir.clone(), 0)
     };
     let cwd_capture = persist.then(|| {
         let n = s.seq.fetch_add(1, Ordering::Relaxed);
@@ -264,6 +275,7 @@ fn run_foreground(
                 grace,
                 cwd_capture: cwd_capture.as_deref(),
                 until: Until::ShellExits,
+                sessions: &state.sessions,
             },
             0,
             &tx,
@@ -272,13 +284,16 @@ fn run_foreground(
         .await;
         let new_cwd = done.new_cwd.clone();
         let mut outcome = outcome_from(done);
-        match new_cwd {
-            Some(cwd) if cwd.is_dir() => *lock(&state.cwd) = cwd,
-            Some(gone) if gone != state.workdir => {
-                *lock(&state.cwd) = state.workdir.clone();
-                advise(&mut outcome, cwd_reset(&gone, &state.workdir));
+        if let Some(new) = new_cwd {
+            let mut cwd = lock(&state.cwd);
+            if cwd.restarts != restarts {
+                // A restart has reset it since.
+            } else if new.is_dir() {
+                cwd.path = new;
+            } else if new != state.workdir {
+                cwd.path = state.workdir.clone();
+                advise(&mut outcome, cwd_reset(&new, &state.workdir));
             }
-            _ => {}
         }
         let _ = tx.send(Reply::Outcome(outcome));
     });
@@ -314,6 +329,7 @@ fn spawn_job(
         done: done_rx,
     });
 
+    let state = s.clone();
     let shell = s.shell.clone();
     // Background jobs always start at the workdir — they never touch the
     // foreground persist-cwd state (no cross-job cwd races).
@@ -353,6 +369,7 @@ fn spawn_job(
                 grace,
                 cwd_capture: None,
                 until: Until::OutputCloses,
+                sessions: &state.sessions,
             },
             id,
             &tx,
@@ -398,14 +415,15 @@ async fn poll(
     };
     // Before the read: once it's set, everything is in the file.
     let done = shared.done.borrow().clone();
-    let (replies, cursor) =
-        read_job_since(&shared.out_path, q.cursor.unwrap_or(0)).await;
-    let mut term = done.unwrap_or(Outcome {
-        running: true,
-        ..Default::default()
-    });
-    term.job = Some(id);
-    term.cursor = Some(cursor);
+    let mut term = done.unwrap_or(Outcome::default().running(true));
+    let cursor = q.cursor.unwrap_or(0);
+    let (replies, cursor) = read_job_since(&shared.out_path, cursor)
+        .await
+        .unwrap_or_else(|e| {
+            advise(&mut term, unread(&e));
+            (Vec::new(), cursor)
+        });
+    let term = term.job(id).cursor(cursor);
 
     let body = stream! {
         for reply in replies {
@@ -429,42 +447,54 @@ async fn wait(
         return sse_one(no_such_job(id));
     };
     let mut cursor = q.cursor.unwrap_or(0);
-    let deadline = q.timeout.map(|t| Instant::now() + Duration::from_secs(t));
+    if q.timeout.is_some_and(|t| t.is_nan() || t < 0.0) {
+        let message = "the timeout must be a number of seconds, not negative";
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    // One too far off to be told is none.
+    let deadline = q.timeout.and_then(|t| {
+        Instant::now().checked_add(Duration::try_from_secs_f64(t).ok()?)
+    });
 
     let body = stream! {
         loop {
             // Before the read: once it's set, everything is in the file. Set
             // after it, the next pass reads the rest.
             let done = shared.done.borrow().clone();
-            let (replies, nc) = read_job_since(&shared.out_path, cursor).await;
-            cursor = nc;
+            let read = read_job_since(&shared.out_path, cursor).await;
+            // Tried again on the next pass, and told of if this is the last.
+            let error = read.as_ref().err().map(unread);
+            let (replies, next) = read.unwrap_or_else(|_| (Vec::new(), cursor));
+            cursor = next;
             for reply in replies {
                 if matches!(reply, Reply::Chunk(_)) {
                     yield Ok::<Event, Infallible>(reply_event(&reply));
                 }
             }
-            if let Some(mut term) = done {
-                term.job = Some(id);
-                term.cursor = Some(cursor);
+            let is_late = deadline.is_some_and(|d| Instant::now() >= d);
+            let term = done.or_else(|| {
+                is_late.then(|| Outcome::default().running(true))
+            });
+            if let Some(term) = term {
+                let mut term = term.job(id).cursor(cursor);
+                if let Some(error) = error {
+                    advise(&mut term, error);
+                }
                 yield Ok(reply_event(&Reply::Outcome(term)));
                 break;
             }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                yield Ok(reply_event(&Reply::Outcome(Outcome {
-                    job: Some(id),
-                    running: true,
-                    cursor: Some(cursor),
-                    ..Default::default()
-                })));
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // No longer than there is to wait.
+            let pause = Duration::from_millis(100);
+            tokio::time::sleep(deadline.map_or(pause, |d| {
+                pause.min(d.saturating_duration_since(Instant::now()))
+            }))
+            .await;
         }
     };
     Sse::new(body).into_response()
 }
 
-/// `POST /jobs/{id}/kill` — signal the job's group and acknowledge.
+/// `POST /jobs/{id}/kill` — signal the job's session and acknowledge.
 async fn kill(
     State(s): State<Arc<AppState>>,
     UrlPath(id): UrlPath<u64>,
@@ -475,15 +505,14 @@ async fn kill(
     };
     // The runner holds the receiver for as long as there is a job to signal.
     let signalled = job.cancel.take().is_some_and(|tx| tx.send(()).is_ok());
-    Json(Outcome {
-        job: Some(id),
-        running: false,
-        error: (!signalled).then(|| ProtocolError {
-            kind: ErrorKind::NoSuchJob,
-            message: format!("job {id} has already finished or been killed"),
-        }),
-        ..Default::default()
-    })
+    let outcome = match signalled {
+        true => Outcome::default(),
+        false => failed(
+            ErrorKind::NoSuchJob,
+            format!("job {id} has already finished or been killed"),
+        ),
+    };
+    Json(outcome.job(id))
 }
 
 /// `POST /killall` — signal every live job; returns how many were signalled.
@@ -505,33 +534,40 @@ fn lookup(s: &Arc<AppState>, id: u64) -> Option<Arc<JobShared>> {
     lock(&s.jobs).get(&id).map(|e| e.shared.clone())
 }
 
+/// What the model is told when a job's output could not be read.
+fn unread(error: &std::io::Error) -> String {
+    format!("the job's output could not be read: {error}")
+}
+
 /// Read a job's NDJSON output file from `cursor`, returning the complete
 /// [`Reply`] lines and the new cursor (byte offset past the last full line).
-async fn read_job_since(path: &Path, cursor: u64) -> (Vec<Reply>, u64) {
-    let Ok(mut f) = tokio::fs::File::open(path).await else {
-        return (Vec::new(), cursor);
+async fn read_job_since(
+    path: &Path,
+    cursor: u64,
+) -> std::io::Result<(Vec<Reply>, u64)> {
+    let mut f = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        // The job has yet to make it. If it can't, its outcome says so.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), cursor));
+        }
+        Err(e) => return Err(e),
     };
-    if f.seek(SeekFrom::Start(cursor)).await.is_err() {
-        return (Vec::new(), cursor);
-    }
+    f.seek(SeekFrom::Start(cursor)).await?;
     let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).await.is_err() {
-        return (Vec::new(), cursor);
-    }
+    f.read_to_end(&mut buf).await?;
     let mut replies = Vec::new();
     let mut consumed = 0usize;
     for line in buf.split_inclusive(|&b| b == b'\n') {
-        if line.last() != Some(&b'\n') {
+        let Some(json) = line.strip_suffix(b"\n") else {
             break; // incomplete trailing line — leave it for the next read
-        }
+        };
         consumed += line.len();
-        if let Ok(reply) =
-            serde_json::from_slice::<Reply>(&line[..line.len() - 1])
-        {
+        if let Ok(reply) = serde_json::from_slice::<Reply>(json) {
             replies.push(reply);
         }
     }
-    (replies, cursor + consumed as u64)
+    Ok((replies, cursor + consumed as u64))
 }
 
 /// Map a [`Reply`] to its SSE [`Event`] (named [`event::CHUNK`]/[`event::OUTCOME`]).
@@ -539,10 +575,9 @@ fn reply_event(reply: &Reply) -> Event {
     let (name, data) = match reply {
         Reply::Chunk(c) => (event::CHUNK, serde_json::to_string(c)),
         Reply::Outcome(o) => (event::OUTCOME, serde_json::to_string(o)),
-        // Ready never appears on a stream; fold it into an outcome event.
-        Reply::Ready { ready } => {
-            (event::OUTCOME, serde_json::to_string(ready))
-        }
+        // Ready never appears on a stream, and there is no other. As an
+        // outcome it is one the host can't read, which it says.
+        other => (event::OUTCOME, serde_json::to_string(other)),
     };
     Event::default()
         .event(name)
@@ -561,24 +596,22 @@ fn sse_one(outcome: Outcome) -> Response {
 /// Compose a terminal [`Outcome`] from a finished [`run_command`].
 fn outcome_from(done: crate::session::RunDone) -> Outcome {
     match done.spawn_error {
-        Some(error) => Outcome {
-            running: false,
-            error: Some(error),
-            ..Default::default()
-        },
-        None => Outcome {
-            exit: done.exit,
-            running: false,
-            timed_out: done.timed_out,
-            truncated: done.truncated,
-            advice: done.left_behind.then(|| {
+        Some(error) => Outcome::default().error(error),
+        None => Outcome::default()
+            .exit(done.exit)
+            .timed_out(done.timed_out)
+            .truncated(done.truncated)
+            .advice(done.left_behind.then(|| {
                 "a process this command started is still running; its output \
                  from here on is discarded, unless it is sent to a file"
                     .to_string()
-            }),
-            ..Default::default()
-        },
+            })),
     }
+}
+
+/// The [`Outcome`] of what could not be done.
+fn failed(kind: ErrorKind, message: impl Into<String>) -> Outcome {
+    Outcome::default().error(ProtocolError::new(kind, message))
 }
 
 /// Add `advice` to what `outcome` has already.
@@ -601,15 +634,7 @@ fn cwd_reset(gone: &Path, workdir: &Path) -> String {
 
 /// A `no_such_job` error outcome.
 fn no_such_job(id: u64) -> Outcome {
-    Outcome {
-        job: Some(id),
-        running: false,
-        error: Some(ProtocolError {
-            kind: ErrorKind::NoSuchJob,
-            message: format!("no such job: {id}"),
-        }),
-        ..Default::default()
-    }
+    failed(ErrorKind::NoSuchJob, format!("no such job: {id}")).job(id)
 }
 
 /// `?cursor=` for `poll`.
@@ -618,16 +643,17 @@ struct CursorQuery {
     cursor: Option<u64>,
 }
 
-/// `?cursor=&timeout=` for `wait`.
+/// `?cursor=&timeout=` for `wait`, whose timeout is in seconds and can have a
+/// fraction.
 #[derive(Deserialize)]
 struct WaitQuery {
     cursor: Option<u64>,
-    timeout: Option<u64>,
+    timeout: Option<f64>,
 }
 
 #[cfg(test)]
 mod tests {
-    use misanthropic::tool::bash::Stream;
+    use misanthropic::tool::bash::{PROTOCOL_VERSION, Stream};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -727,6 +753,18 @@ mod tests {
             .await
             .unwrap();
         parse(&sse)
+    }
+
+    async fn restart(base: &str) {
+        let restart = Known::Restart { restart: true };
+        let sse = post_run(base, serde_json::to_value(restart).unwrap())
+            .await
+            .text()
+            .await
+            .unwrap();
+        let (_, outcome) = parse(&sse);
+        assert_eq!(outcome.exit, Some(0));
+        assert!(outcome.error.is_none());
     }
 
     async fn kill_job(base: &str, job: u64) -> Outcome {
@@ -995,6 +1033,184 @@ mod tests {
         assert!(stdout.ends_with("THE-END\n"), "{} bytes", stdout.len());
     }
 
+    /// The bug: `poll` read the output and then asked if the job was done, so
+    /// what it wrote in between was lost. The job here ends at every point
+    /// where `poll` waits for the file, one after the other.
+    #[tokio::test]
+    async fn poll_keeps_what_a_job_writes_last() {
+        let line = |data: &str| {
+            let chunk =
+                misanthropic::tool::bash::Chunk::new(1, Stream::Stdout, data);
+            serde_json::to_string(&Reply::Chunk(chunk)).unwrap() + "\n"
+        };
+        // More than there are: it waits for each open, seek and read.
+        for pauses in 0..12 {
+            let state = Arc::new(AppState::new(config()).unwrap());
+            let out_path = state.jobs_dir.join("1.ndjson");
+            std::fs::write(&out_path, line("first ")).unwrap();
+            let (done_tx, done) = watch::channel(None);
+            let shared = Arc::new(JobShared {
+                out_path: out_path.clone(),
+                done,
+            });
+            let entry = JobEntry {
+                shared,
+                cancel: None,
+                _handle: tokio::spawn(async {}),
+            };
+            lock(&state.jobs).insert(1, entry);
+
+            let query = Query(CursorQuery { cursor: None });
+            let mut looking =
+                std::pin::pin!(poll(State(state), UrlPath(1), query));
+            let mut context =
+                std::task::Context::from_waker(std::task::Waker::noop());
+            let mut over = false;
+            for _ in 0..pauses {
+                if looking.as_mut().poll(&mut context).is_ready() {
+                    over = true;
+                    break;
+                }
+                // Long enough for the file operation it waits for.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if over {
+                continue;
+            }
+
+            // The job writes its last line, and is done.
+            let written = std::fs::read_to_string(&out_path).unwrap();
+            std::fs::write(&out_path, written + &line("last")).unwrap();
+            done_tx.send(Some(Outcome::default())).unwrap();
+
+            let response = looking.await;
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let (stdout, outcome) = parse(std::str::from_utf8(&body).unwrap());
+            if !outcome.running {
+                assert_eq!(stdout, "first last", "after {pauses} pauses");
+            }
+        }
+    }
+
+    /// The bug: `restart` stopped the background jobs only. A server that a
+    /// foreground command had started ran on, and kept its port.
+    #[tokio::test]
+    async fn restart_stops_what_commands_left_running() {
+        let base = start().await;
+        let quiet = sentinel("restart-quiet");
+        let loud = sentinel("restart-loud");
+        let stubborn = sentinel("restart-stubborn");
+        let job = sentinel("restart-job");
+        for command in [
+            // Its output goes elsewhere, so the command is over at once.
+            format!(
+                "(sleep 4; touch {}) >/dev/null 2>&1 & echo up",
+                quiet.display()
+            ),
+            format!("(sleep 4; touch {}) & echo up", loud.display()),
+            format!(
+                "(trap '' TERM; sleep 4; touch {}) >/dev/null 2>&1 & echo up",
+                stubborn.display()
+            ),
+        ] {
+            let (stdout, outcome) = foreground(&base, &command, None).await;
+            assert_eq!((stdout.as_str(), outcome.exit), ("up\n", Some(0)));
+        }
+        // A job that is over, but for what it left behind.
+        let command = format!(
+            "(sleep 4; touch {}) >/dev/null 2>&1 & echo up",
+            job.display()
+        );
+        let id = background(&base, &command).await;
+        assert!(!wait_job(&base, id, 5).await.1.running);
+
+        restart(&base).await;
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        for marker in [quiet, loud, stubborn, job] {
+            assert!(!marker.exists(), "{} outlived it", marker.display());
+        }
+        // The session goes on.
+        assert_eq!(foreground(&base, "echo hi", None).await.0, "hi\n");
+    }
+
+    /// The bug: `timeout` and the jobs of `set -m` have process groups of
+    /// their own, where neither `restart` nor `kill` found them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn no_group_of_its_own_hides_a_process() {
+        let base = start().await;
+        let markers = ["timeout", "monitor", "job"]
+            .map(|name| sentinel(&format!("own-group-{name}")));
+        let [timeout, monitor, job] = markers.each_ref().map(|m| m.display());
+
+        // `timeout` makes a group of its own unless it leads one.
+        let command =
+            format!("timeout 60 sh -c 'sleep 4; touch {job}'; echo after");
+        let id = background(&base, &command).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(kill_job(&base, id).await.error.is_none());
+
+        for command in [
+            format!(
+                "timeout 60 sh -c 'sleep 4; touch {timeout}' \
+                 >/dev/null 2>&1 & echo up"
+            ),
+            format!(
+                "set -m; (sleep 4; touch {monitor}) >/dev/null 2>&1 & echo up"
+            ),
+        ] {
+            assert_eq!(foreground(&base, &command, None).await.0, "up\n");
+        }
+        restart(&base).await;
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        for marker in &markers {
+            assert!(!marker.exists(), "{} outlived it", marker.display());
+        }
+    }
+
+    /// The bug: a command that `restart` had stopped stored its directory
+    /// after the reset. Something that left its session holds its output here,
+    /// so that it is late for sure.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stopped_command_does_not_undo_the_restart() {
+        let home = tempdir("restart-cwd");
+        let base = start_with(ServeConfig {
+            persist_cwd: true,
+            workdir: home.clone(),
+            ..config()
+        })
+        .await;
+        let command = Known::Run {
+            command: "cd /usr; setsid sleep 3 & sleep 9; true".into(),
+            background: None,
+            timeout_secs: None,
+        };
+        let running =
+            post_run(&base, serde_json::to_value(command).unwrap()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(running);
+        restart(&base).await;
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (pwd, _) = foreground(&base, "pwd", None).await;
+        assert_eq!(pwd, format!("{}\n", home.display()));
+        std::fs::remove_dir(home).unwrap();
+    }
+
+    /// The bug: a timeout past what the clock can hold was a panic.
+    #[tokio::test]
+    async fn wait_takes_any_timeout() {
+        let base = start().await;
+        let job = background(&base, "echo hi").await;
+        let (stdout, outcome) = wait_job(&base, job, u64::MAX).await;
+        assert_eq!((stdout.as_str(), outcome.exit), ("hi\n", Some(0)));
+    }
+
     /// The bug: output that could not be saved (a full `/tmp`) was dropped
     /// without a word.
     #[tokio::test]
@@ -1008,6 +1224,44 @@ mod tests {
         assert!(outcome.truncated);
         let advice = outcome.advice.expect("says why");
         assert!(advice.contains("could not be saved"), "{advice}");
+    }
+
+    /// The bug: output that was saved and can't be read was dropped without a
+    /// word. (A directory in the file's place opens, and doesn't read.)
+    #[tokio::test]
+    async fn output_that_cannot_be_read_is_reported() {
+        let state = Arc::new(AppState::new(config()).unwrap());
+        std::fs::create_dir(state.jobs_dir.join("1.ndjson")).unwrap();
+        let base = start_state(state).await;
+        let job = background(&base, "echo lost").await;
+        let (_, waited) = wait_job(&base, job, 5).await;
+        let polled = http().get(format!("{base}/jobs/{job}")).send().await;
+        let (_, polled) = parse(&polled.unwrap().text().await.unwrap());
+        for outcome in [waited, polled] {
+            let advice = outcome.advice.expect("says why");
+            assert!(advice.contains("could not be read"), "{advice}");
+        }
+    }
+
+    /// The bug: a timeout was whole seconds only.
+    #[tokio::test]
+    async fn wait_takes_a_fraction_of_a_second() {
+        let base = start().await;
+        let job = background(&base, "sleep 5").await;
+        let wait = async |timeout: &str| {
+            let url = format!("{base}/jobs/{job}/wait?timeout={timeout}");
+            http().get(url).send().await.unwrap()
+        };
+        let begun = Instant::now();
+        let body = wait("0.4").await.text().await.unwrap();
+        assert!(parse(&body).1.running);
+        let took = begun.elapsed();
+        assert!(took >= Duration::from_millis(400), "{took:?}");
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        for refused in ["-1", "NaN"] {
+            assert_eq!(wait(refused).await.status(), 400, "{refused}");
+        }
+        kill_job(&base, job).await;
     }
 
     /// The bugs: `exit` skipped the capture of the working directory, and

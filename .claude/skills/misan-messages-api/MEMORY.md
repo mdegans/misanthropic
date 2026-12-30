@@ -11,20 +11,17 @@ executor) is a ready-made filesystem backend, jailed to one directory and (by
 default) to markdown files:
 
 ```no_run
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+# async fn run(client: misanthropic::Client) -> Result<(), Box<dyn std::error::Error>> {
 use misanthropic::{
-    Client, Prompt,
+    Id, Prompt,
     prompt::message::{Role, UserMessage},
     tool::{Memory, Tool, memory::FsMemoryBackend},
 };
 
-// Read the key from a file, never from an environment variable.
-let mut key = std::fs::read_to_string("api.key")?;
-key.truncate(key.trim_end().len()); // drop the trailing newline
-let client = Client::new(key)?;
 let mut memory = FsMemoryBackend::new("./memories").await?; // markdown-jailed
 
 let mut chat = Prompt::default()
+    .model(Id::Sonnet56)
     .add_tool(Memory::latest())                       // predefined, no schema
     .add_message((Role::User, "Check your notes, then help me."))?;
 
@@ -49,11 +46,16 @@ println!("{}", answer.inner.content);
 ```
 
 The model's `tool_use` input deserializes into a typed `memory::Command`
-(`view`/`create`/`str_replace`/`insert`/`delete`/`rename`, plus an `Unknown`
+(`view`/`create`/`str_replace`/`insert`/`delete`/`rename`, plus an `Other`
 catch-all so a newer memory version still round-trips). `FsMemoryBackend`
 handles all of that for you; implement `Tool` yourself for a different store.
 Drop the backend into a `ToolBox` and it installs its own predefined definition
 and routes the bare `"memory"` `tool_use` back to itself — no special-casing.
+
+A path that is a symbolic link below the directory, or goes through one, is
+refused (`MemoryError::Symlink`), and a listing shows it as `symlink (not
+followed)`. The directory itself can be a link. That holds against the model, not
+against another program that writes to the same directory at the same moment.
 
 See the runnable example: `misanthropic/examples/memory.rs` (a persistent-notes
 CLI). The sibling client-executed tool is the **text editor** — see

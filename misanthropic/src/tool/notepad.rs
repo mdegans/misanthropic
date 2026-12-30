@@ -15,6 +15,14 @@ const NOTEPAD_INSTRUCTIONS: &str = r#"<notepad_instructions>What follows in `not
 
 /// A `Notepad` tool for an [`Assistant`] to take persistent notes.
 ///
+/// They go into the system prompt when a conversation starts
+/// ([`Tool::on_init`]), not as they are taken. To keep them for the next one,
+/// save the tool's state with [`Tool::save_json`] and load it with
+/// [`Tool::load_json`].
+///
+/// [`Tool::on_init`]: crate::tool::Tool::on_init
+/// [`Tool::save_json`]: crate::tool::Tool::save_json
+/// [`Tool::load_json`]: crate::tool::Tool::load_json
 /// [`Assistant`]: crate::prompt::message::Role::Assistant
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -22,7 +30,7 @@ pub struct Notepad {
     /// Notes taken by the [`Assistant`].
     ///
     /// [`Assistant`]: crate::prompt::message::Role::Assistant
-    notes: Vec<crate::CowStr>,
+    notes: Vec<crate::Text>,
 }
 
 impl Notepad {
@@ -154,10 +162,9 @@ impl Notepad {
         }
 
         // Write the text to the prompt, returning true if the text was written.
-        let write_text = |text: &mut crate::CowStr| -> bool {
-            #[cfg(feature = "langsan")]
+        let write_text = |text: &mut crate::Text| -> bool {
             if text.contains("<notepad_instructions>") {
-                let mut new: crate::CowStr = String::new().into();
+                let mut new = crate::Text::default();
                 new.push_str(NOTEPAD_INSTRUCTIONS);
                 new.push_str("<notepad>");
                 for note in &self.notes {
@@ -167,21 +174,6 @@ impl Notepad {
                 }
                 new.push_str("</notepad>");
                 *text = new;
-                true
-            } else {
-                false
-            }
-            #[cfg(not(feature = "langsan"))]
-            if text.contains("<notepad_instructions>") {
-                text.to_mut().clear();
-                text.to_mut().push_str(NOTEPAD_INSTRUCTIONS);
-                text.to_mut().push_str("<notepad>");
-                for note in &self.notes {
-                    text.to_mut().push_str("<note>");
-                    text.to_mut().push_str(note);
-                    text.to_mut().push_str("</note>");
-                }
-                text.to_mut().push_str("</notepad>");
                 true
             } else {
                 false
@@ -199,14 +191,14 @@ impl Notepad {
             }
 
             // Not found. Append it to existing system prompt.
-            let mut text: crate::CowStr = "<notepad_instructions>".into();
+            let mut text: crate::Text = "<notepad_instructions>".into();
             write_text(&mut text);
             system.push(text);
             return Ok(());
         }
 
         // Not found. No existing system prompt. Create a new one.
-        let mut text: crate::CowStr = "<notepad_instructions>".into();
+        let mut text: crate::Text = "<notepad_instructions>".into();
         write_text(&mut text);
         prompt.system.replace(text.into());
 

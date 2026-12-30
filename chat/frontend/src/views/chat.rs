@@ -10,10 +10,7 @@ use misanthropic::{
         opts::{self, HeadingLevel},
         IntoElement, Options,
     },
-    exports::{
-        base64::{self, engine::GeneralPurpose, Engine},
-        futures::StreamExt,
-    },
+    exports::futures::StreamExt,
     prompt::{
         message::{Block, DocumentSource, Image, MediaType},
         Prompt, UserMessage,
@@ -27,7 +24,6 @@ use crate::{client::Client, utils::sleep_ms};
 const CSS: Asset = asset!("/assets/styling/chat.css");
 /// The client should be a global resource. It will be shared across all views.
 static CLIENT: GlobalSignal<Client> = GlobalSignal::new(Client::new);
-const BASE64: GeneralPurpose = base64::engine::general_purpose::STANDARD;
 static DEFAULT_DRAG_CLOSURE: GlobalSignal<
     Closure<dyn FnMut(web_sys::DragEvent)>,
 > = GlobalSignal::new(|| {
@@ -355,7 +351,7 @@ pub fn Chat() -> Element {
 
                         let block = if name.ends_with(".pdf") {
                             Block::document_with_citations(
-                                DocumentSource::from_base64(BASE64.encode(&data)),
+                                DocumentSource::from_pdf(&data),
                             )
                         } else if name.ends_with(".txt") {
                             Block::document_with_citations(DocumentSource::from_text(

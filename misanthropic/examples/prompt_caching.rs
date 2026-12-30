@@ -30,7 +30,7 @@
 //!
 //! # Or ask your own questions about the crate:
 //! cargo run --features client --example prompt_caching -- \
-//!     "How do I stream a response?" "What does into_static do?"
+//!     "How do I stream a response?" "What does Items do?"
 //! ```
 //!
 //! [`CachedPrompt`]: misanthropic::CachedPrompt

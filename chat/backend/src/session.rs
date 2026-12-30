@@ -185,6 +185,19 @@ impl Session {
             prompt.tool_choice = Some(tool::Choice::none());
         }
 
+        // A transcript is saved without the tokens of its MCP servers, and the
+        // client refuses to send what stands in for one.
+        for server in prompt.mcp_servers.iter_mut().flatten() {
+            let token = server.authorization_token.take_if(|t| t.is_redacted());
+            if token.is_some() {
+                notes.push(format!(
+                    "The token of the MCP server \"{}\" was not saved with \
+                     the prompt; it is asked without one.",
+                    server.name
+                ));
+            }
+        }
+
         // The messages loaded; the recap counts back from here, before any
         // receipt is seated, so a receipt is always shown.
         let loaded = prompt.messages.len();
@@ -210,7 +223,7 @@ impl Session {
                  answered with the interview receipt.",
                 dangling.len()
             ));
-            prompt.seat((Role::User, Content(dangling)), &mut pending)?;
+            prompt.seat_with((Role::User, Content(dangling)), &mut pending)?;
         }
 
         // The recap counts back from the end, but never reaches the opening
@@ -244,14 +257,6 @@ impl Session {
             total: TokenCounts::default(),
             dump: None,
         }
-    }
-
-    /// The conversation as it is saved: without the tokens of its MCP
-    /// servers, which nobody reading a transcript needs.
-    pub fn saved(&self) -> Prompt {
-        let mut prompt = self.prompt.clone();
-        prompt.forget_mcp_tokens();
-        prompt
     }
 
     /// Save to `path` after every exchange (shown in the banner).
@@ -307,7 +312,7 @@ impl Session {
             }
         }
         self.prompt
-            .seat(Message::from(message), &mut self.pending)
+            .seat_with(Message::from(message), &mut self.pending)
             .map(|_| ())
     }
 
@@ -375,7 +380,7 @@ impl Session {
             ));
         }
 
-        self.prompt.seat(reply.inner, &mut self.pending)?;
+        self.prompt.seat_with(reply.inner, &mut self.pending)?;
         // The rolling breakpoint the next request reads back. One-hour TTL
         // (a person thinks longer than five minutes), unless the loaded
         // prompt's five-minute markers forbid it.
@@ -394,8 +399,10 @@ impl Session {
                     .map(|call| tool::Result::new(call.id, CAUGHT).into())
                     .collect();
                 let n = receipts.len();
-                self.prompt
-                    .seat((Role::User, Content(receipts)), &mut self.pending)?;
+                self.prompt.seat_with(
+                    (Role::User, Content(receipts)),
+                    &mut self.pending,
+                )?;
                 // A server call beside them runs now, before anyone speaks.
                 Ok(match self.paused_tail() {
                     true => Reply::Paused,

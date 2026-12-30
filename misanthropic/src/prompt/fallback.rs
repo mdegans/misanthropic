@@ -295,7 +295,7 @@ pub enum RedemptionMode {
     BestEffort,
     /// Any other, by its wire name.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// One side of a handover: the model that declined or the one that took
@@ -404,7 +404,7 @@ mod tests {
             ),
             (
                 FallbackCredit::from("fct_synthetic")
-                    .mode(RedemptionMode::Custom("new".into())),
+                    .mode(RedemptionMode::Other("new".into())),
                 r#"{"token":"fct_synthetic","mode":"new"}"#,
             ),
         ] {

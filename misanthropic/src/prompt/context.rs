@@ -134,7 +134,7 @@ pub enum ContextEdit {
     Compact(Compact),
     /// A strategy (or an option) this crate doesn't model, sent as it is.
     #[serde(untagged)]
-    Custom(serde_json::Value),
+    Other(serde_json::Value),
 }
 
 impl ContextEdit {
@@ -144,7 +144,7 @@ impl ContextEdit {
             Self::ClearThinking(_) => Some("clear_thinking_20251015"),
             Self::ClearToolUses(_) => Some("clear_tool_uses_20250919"),
             Self::Compact(_) => Some("compact_20260112"),
-            Self::Custom(edit) => edit.get("type")?.as_str(),
+            Self::Other(edit) => edit.get("type")?.as_str(),
         }
     }
 
@@ -490,11 +490,11 @@ impl From<u32> for ToolUses {
 /// # }
 /// ```
 ///
-/// To keep the last turns word for word, leave them out of the request and
-/// put the block in front of them. The API rejects a `compaction` request
-/// that sets [`context_management`], [`stop_sequences`], an output
-/// [`format`], or a [`tool_choice`] that forces a tool, and one that ends on
-/// an unanswered tool call.
+/// To keep the last turns word for word, leave them out of the request and put
+/// the block in front of them. The API rejects a `compaction` request that sets
+/// [`context_management`], [`stop_sequences`], an output [`format`], what
+/// [remains] of a task budget, or a [`tool_choice`] that forces a tool, and one
+/// that holds a [`running`] result or ends on an unanswered tool call.
 ///
 /// [Compaction on demand]: <https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand>
 /// [`Prompt::compaction`]: crate::Prompt::compaction
@@ -504,6 +504,8 @@ impl From<u32> for ToolUses {
 /// [`stop_sequences`]: crate::Prompt::stop_sequences
 /// [`format`]: crate::prompt::OutputConfig::format
 /// [`tool_choice`]: crate::Prompt::tool_choice
+/// [remains]: crate::prompt::TaskBudget::remaining
+/// [`running`]: crate::tool::Result::running
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -633,7 +635,7 @@ mod tests {
     #[test]
     fn edits_replace_their_own_kind_and_thinking_leads() {
         let other = |keep: u32| {
-            ContextEdit::Custom(
+            ContextEdit::Other(
                 serde_json::json!({"type": "new_20990101", "keep": keep}),
             )
         };
@@ -657,7 +659,7 @@ mod tests {
     fn an_unknown_strategy_round_trips() {
         let edit: ContextEdit =
             roundtrip(r#"{"type":"clear_images_20990101","keep":2}"#);
-        assert!(matches!(edit, ContextEdit::Custom(_)));
+        assert!(matches!(edit, ContextEdit::Other(_)));
         // `"all"` is the string form of `{"type": "all"}`; both are accepted.
         let edit: ContextEdit =
             roundtrip(r#"{"type":"clear_thinking_20251015","keep":"all"}"#);
@@ -670,7 +672,7 @@ mod tests {
         let edits = edits.edit(ClearThinking::default().keep(2));
         assert_eq!(edits.edits.len(), 2);
         assert_eq!(edits.edits[0], ClearThinking::default().keep(2).into());
-        assert!(matches!(edit, ContextEdit::Custom(_)));
+        assert!(matches!(edit, ContextEdit::Other(_)));
         let edit: ContextEdit = roundtrip(
             r#"{"type":"clear_thinking_20251015","keep":{"type":"all"}}"#,
         );

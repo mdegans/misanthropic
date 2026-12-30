@@ -17,6 +17,22 @@ struct TextEditorSkill;
 #[doc = include_str!("../../.claude/skills/misan-messages-api/BASH.md")]
 struct BashSkill;
 
+#[doc = include_str!("../../.claude/skills/misan-messages-api/COMPUTER_USE.md")]
+struct ComputerUseSkill;
+
+// The messages-api skill's guides by subject.
+#[doc = include_str!("../../.claude/skills/misan-messages-api/AGENT_LOOPS.md")]
+struct AgentLoopsSkill;
+
+#[doc = include_str!("../../.claude/skills/misan-messages-api/CONVERSATIONS.md")]
+struct ConversationsSkill;
+
+#[doc = include_str!("../../.claude/skills/misan-messages-api/SERVER_TOOLS.md")]
+struct ServerToolsSkill;
+
+#[doc = include_str!("../../.claude/skills/misan-messages-api/BATCHES_AND_FILES.md")]
+struct BatchesAndFilesSkill;
+
 #[cfg(test)]
 mod tests {
     use strum::VariantNames;

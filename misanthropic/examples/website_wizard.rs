@@ -15,10 +15,8 @@ use misanthropic::{
     Client, Id, json, prompt::message::Role, stream::FilterExt,
 };
 
-/// Generate a one-page website based on the given specifications. This is
-/// adapted from the "Prompt library" example:
-///
-/// https://docs.anthropic.com/en/prompt-library/website-wizard
+/// Generate a one-page website based on the given specifications. Adapted from
+/// an example in Anthropic's former prompt library.
 //
 // This streaming example builds a raw `json!` request rather than a `Prompt`,
 // so it keeps its own `--max-tokens` / `--system` flags instead of flattening
@@ -32,8 +30,8 @@ struct Args {
     /// Output file.
     #[arg(short, long)]
     output: PathBuf,
-    /// Maximum tokens.
-    #[arg(short, long, default_value = "4000")]
+    /// Maximum tokens, the model's thinking included.
+    #[arg(short, long, default_value = "16000")]
     max_tokens: u64,
     /// System prompt
     #[arg(
@@ -55,9 +53,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let client = Client::new(utils::api_key()?)?;
 
-    // Request a streaming completion. `json!` can be used, the concrete type,
-    // `Request` or a combination of strings and other serializable types.
-    // Client request methods accept anything serializable.
+    // Request a streaming completion. `json!` can be used in place of a
+    // `Prompt`: client request methods accept anything serializable.
     let stream = client
         .stream(json!({
           "model": Id::Sonnet56,

@@ -22,6 +22,8 @@ fn a_client_builds_without_system_certificates() {
         );
         // `inner` and `loopback`.
         Client::new("x".repeat(108)).unwrap();
+        // An `inner` of the caller's own.
+        Client::http_builder().build().unwrap();
         // For exchanges at the API, at a gateway, and on this machine.
         let identity = IdentityToken::file("/nonexistent");
         let federation = Federation::new("fdrl_1", "org", identity);

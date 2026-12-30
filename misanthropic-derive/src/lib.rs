@@ -28,7 +28,13 @@ mod util;
 /// The struct must also derive `serde::Deserialize` and `schemars::JsonSchema`
 /// (the `ToolArgs` supertraits). `NAME` defaults to the struct ident and
 /// `DESCRIPTION` to the struct's doc comment; override either with a
-/// `#[tool(name = "…", description = "…")]` attribute.
+/// `#[tool(name = "…", description = "…")]` attribute. With neither a doc
+/// comment nor a `description`, `ToolArgs::definition` panics.
+///
+/// The attribute also takes `defer_loading`, `eager_input_streaming` and
+/// `strict` (bare, or `= true` / `= false`), and
+/// `allowed_callers(direct, code_execution_20260120, …)`. Each sets the
+/// `ToolArgs` const of that name.
 ///
 /// With `misanthropic`'s default `schema-order-check` feature, a required
 /// field declared after an optional one (`Option<…>` or serde `default`) is a
@@ -49,20 +55,34 @@ pub fn derive_tool_args(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Generate the typed-tool wiring from an `impl` block. See
-/// [`tool::expand`](crate::tool) for the full contract.
+/// Generate the typed-tool wiring from an `impl` block, `impl Tool` included:
+/// the type goes into a `ToolBox` as it is.
 ///
 /// Tag each tool method `#[method]`; it must be an `async fn` taking `&mut
-/// self` and exactly one further argument — its `Args` type (deriving
-/// `serde::Deserialize` + `schemars::JsonSchema`) — and returning
-/// `Result<Content, Content>`. A method that needs the id of the call it
-/// answers, say to name it when its background work completes, adds a
-/// `#[call_id]` parameter: a `Cow<'static, str>`. The macro keeps your fns as
-/// real inherent methods and generates a thin `Method` per fn that delegates
-/// to them, plus the `Methods` impl. The tool `NAME` defaults to the self
-/// type's ident; override with `#[tool(name = "…")]`. Add `flat` to put
-/// method names on the wire bare — no `tool__` segment (sets
-/// `Methods::FLAT`; pair with a flat `ToolBox` to drop its segment too).
+/// self` (or `&self`) and exactly one further argument — its `Args` type
+/// (deriving `serde::Deserialize` + `schemars::JsonSchema`) — and returning
+/// `Result<Content, Content>`. The macro implements `ToolArgs` for that type,
+/// so each method needs one of its own, without `#[derive(ToolArgs)]`. The
+/// method's name is the fn's, and its description the fn's doc comment, which
+/// it must have: `ToolArgs::definition` panics without one. A method that
+/// needs the id of the call it answers, say to name it when its background
+/// work completes, adds a `#[call_id]` parameter: a `Cow<'static, str>`. The
+/// macro keeps your fns as real inherent methods and generates a thin `Method`
+/// per fn that delegates to them, plus the `Methods` impl. The tool `NAME`
+/// defaults to the self type's ident; override with `#[tool(name = "…")]`. Add
+/// `flat` to put method names on the wire bare — no `tool__` segment (sets
+/// `Methods::FLAT`; pair with a flat `ToolBox` to drop its segment too), and
+/// `strict` to make every method strict.
+///
+/// `#[method(…)]` takes `defer_loading`, `eager_input_streaming` and
+/// `strict` (bare, or `= true` / `= false`; `strict` overrides the tool's),
+/// and `allowed_callers(direct, code_execution_20260120, …)`.
+///
+/// Other fns of the impl can be the tool's hooks, one fn for each marker, with
+/// the signature of the `Tool` method of the same name:
+/// - `async`: `#[on_init]`, `#[on_turn]`, `#[on_teardown]`, `#[save_json]` and
+///   `#[load_json]`;
+/// - not `async`: `#[connect]` and `#[subscribe]`.
 ///
 /// The macro can't see the `Args` fields, so with `misanthropic`'s default
 /// `schema-order-check` feature a required field after an optional one isn't

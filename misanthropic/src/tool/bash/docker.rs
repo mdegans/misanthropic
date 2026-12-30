@@ -6,7 +6,7 @@
 //! `commit`), **run** a session container (`--init`, resource caps, bashd's port
 //! published to `127.0.0.1`), and **launch** `bashd --http` (as the run user),
 //! polling `GET /` until the [`Ready`] handshake validates. `bashd` is **baked
-//! into the image** (`DEFAULT_IMAGE`, `just build-bashd`), so there is no
+//! into the image** (`mdegans/misan-bashd`), so there is no
 //! runtime injection — a dev binary may be bind-mounted over it via
 //! [`bashd_path`](DockerSandbox::bashd_path). Each [`exec`](DockerSandbox::exec)
 //! POSTs a [`Command`](crate::tool::bash::Command) and aggregates the SSE stream into an
@@ -28,6 +28,8 @@ use tokio::process::Command;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::utils::{End, read_up_to};
+
 use super::pki::Pki;
 use super::{
     BashError, BashSandbox, Chunk, Command as BashCommand, ExecResult, Outcome,
@@ -45,6 +47,15 @@ const BASHD_PORT: u16 = 9099;
 /// shadows the published image for development.
 const DEFAULT_IMAGE: &str =
     concat!("mdegans/misan-bashd:", env!("CARGO_PKG_VERSION"));
+
+/// The most bytes of one command's output that are read, and of one event of
+/// it. `bashd` cuts a command's output at 10 MiB, so only something else in its
+/// place gets here.
+const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The most bytes that are read of an answer that is no command's output: an
+/// error to show, or a few fields.
+const ANSWER_LIMIT: usize = 64 * 1024;
 
 /// The home directory of the baked `agent` user — the default workdir and the
 /// mount point for the `$HOME` volume.
@@ -84,7 +95,8 @@ pub enum Network {
     /// Share the host's network namespace (`--network host`); `bashd` is reached
     /// on host loopback directly, no published port. Linux-friendly — but the
     /// agent shares the host's network (so it is *less* isolated), and host
-    /// networking is finicky on Docker Desktop.
+    /// networking is finicky on Docker Desktop. The port is always 9099, so
+    /// only one such sandbox can run on a host at a time.
     Host,
     /// Join a pre-existing docker network by name (the port is still published
     /// to `127.0.0.1`). The hook for your own topology or egress proxy.
@@ -92,7 +104,8 @@ pub enum Network {
 }
 
 /// What backs the agent's `$HOME`. Mirrors [`Network`] — pass it to
-/// [`DockerSandbox::home_fs`] (also accepts `"tmpfs"`/`"volume"`).
+/// [`DockerSandbox::home_fs`]. From a config file, [`parse`](str::parse) it:
+/// `"tmpfs"` (or `"ramfs"`) or `"volume"`, in any case.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HomeFs {
@@ -108,13 +121,19 @@ pub enum HomeFs {
     Tmpfs,
 }
 
-impl From<&str> for HomeFs {
-    /// `"tmpfs"`/`"ramfs"` → [`Tmpfs`](HomeFs::Tmpfs); anything else →
-    /// [`Volume`](HomeFs::Volume).
-    fn from(s: &str) -> Self {
+/// A string that names no [`HomeFs`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a `$HOME` backing: it is \"volume\" or \"tmpfs\"")]
+pub struct UnknownHomeFs(String);
+
+impl std::str::FromStr for HomeFs {
+    type Err = UnknownHomeFs;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "tmpfs" | "ramfs" => HomeFs::Tmpfs,
-            _ => HomeFs::Volume,
+            "tmpfs" | "ramfs" => Ok(HomeFs::Tmpfs),
+            "volume" => Ok(HomeFs::Volume),
+            _ => Err(UnknownHomeFs(s.into())),
         }
     }
 }
@@ -163,9 +182,9 @@ pub struct DockerSandbox {
 }
 
 impl Default for DockerSandbox {
-    /// The happy path: boot the baked `DEFAULT_IMAGE` (built by
-    /// `just build-bashd`) as its pinned non-root `agent` user. `bashd` is
-    /// already on the rootfs, so no setup, user creation, or
+    /// The happy path: boot this release's published `mdegans/misan-bashd`
+    /// image, pulled if it isn't there, as its pinned non-root `agent` user.
+    /// `bashd` is already on the rootfs, so no setup, user creation, or
     /// [`bashd_path`](Self::bashd_path) is needed.
     fn default() -> Self {
         Self {
@@ -193,9 +212,10 @@ impl Default for DockerSandbox {
 
 impl DockerSandbox {
     /// A sandbox on a custom base `image` — which **must carry `bashd`** (build
-    /// it `FROM` the `DEFAULT_IMAGE`, or supply a dev binary via
-    /// [`bashd_path`](Self::bashd_path)). Inherits the rest of
-    /// [`Default`](Self::default) (the `agent` user, `AGENT_HOME` workdir).
+    /// it `FROM mdegans/misan-bashd`, at the tag of this crate's version, or
+    /// supply a dev binary via [`bashd_path`](Self::bashd_path)). Inherits the
+    /// rest of [`Default`](Self::default) (the `agent` user, `/home/agent`
+    /// workdir).
     pub fn new(image: impl Into<String>) -> Self {
         let mut sandbox = Self::default();
         sandbox.base_image = image.into();
@@ -212,17 +232,23 @@ impl DockerSandbox {
         self
     }
 
-    /// Run commands as this (non-root) user. The user is created during
-    /// provisioning if it does not already exist in the image. Must be a
-    /// portable username (`[a-z_][a-z0-9_-]*`, at most 32 characters) or
-    /// `start` fails.
+    /// Run commands as this user (default `agent`), who should not be `root`.
+    /// The user is created during provisioning if it does not already exist in
+    /// the image. Must be a portable username (`[a-z_][a-z0-9_-]*`, at most 32
+    /// characters) or `start` fails.
+    ///
+    /// The writable home stays `/home/agent` whoever the user is, and is
+    /// theirs. Another user's own home (`~`) is on the read-only root
+    /// filesystem.
     pub fn user(mut self, user: impl Into<String>) -> Self {
         self.user = Some(user.into());
         self
     }
 
-    /// The working directory commands start in (default `AGENT_HOME`). Must be
-    /// an absolute path below `/` with no `..`, or `start` fails.
+    /// The working directory commands start in (default `/home/agent`). Must be
+    /// an absolute path below `/` with no `..`, or `start` fails. The root
+    /// filesystem is read-only: outside `/home/agent` and `/tmp`, commands
+    /// can't write to it.
     pub fn workdir(mut self, dir: impl Into<String>) -> Self {
         self.workdir = dir.into();
         self
@@ -238,14 +264,15 @@ impl DockerSandbox {
     /// Size of the writable tmpfs `/tmp`, in bytes (default 1 GiB). The rootfs is
     /// read-only, so `/tmp` is the container's scratch — `bashd`'s job spool
     /// lives here too. Hard-enforced on every storage driver (it's a tmpfs), but
-    /// **counts against `--memory`** (it's RAM-backed).
+    /// **counts against `--memory`** (it's RAM-backed). A tmpfs takes 0 for no
+    /// limit, so [`start`](Self::start) refuses it.
     pub fn tmp_limit(mut self, bytes: u64) -> Self {
         self.tmp_limit = bytes;
         self
     }
 
     /// Give the agent a **persistent** `$HOME`: a named Docker volume keyed by
-    /// `id`, mounted at `AGENT_HOME` and surviving teardown — so a later
+    /// `id`, mounted at `/home/agent` and surviving teardown — so a later
     /// session with the same `id` "boots the same computer back up", files
     /// intact. Without it, `$HOME` is ephemeral (see [`home_fs`](Self::home_fs)).
     /// Delete it with [`remove_home`](Self::remove_home). Mutually exclusive with
@@ -255,28 +282,29 @@ impl DockerSandbox {
         self
     }
 
-    /// What backs `$HOME` (default [`HomeFs::Volume`]). Accepts a [`HomeFs`] or a
-    /// string (`"tmpfs"`/`"volume"`).
-    pub fn home_fs(mut self, fs: impl Into<HomeFs>) -> Self {
-        self.home_fs = fs.into();
+    /// What backs `$HOME` (default [`HomeFs::Volume`]).
+    pub fn home_fs(mut self, fs: HomeFs) -> Self {
+        self.home_fs = fs;
         self
     }
 
     /// Size cap for `$HOME`, in bytes (default 10 GiB). **Hard-enforced** for a
-    /// tmpfs home (and then counts against `--memory`); **advisory** for a volume
+    /// tmpfs home (and then counts against `--memory`, and can't be 0, as for
+    /// [`tmp_limit`](Self::tmp_limit)); **advisory** for a volume
     /// (volume quotas aren't enforced on the common storage drivers).
     pub fn home_limit(mut self, bytes: u64) -> Self {
         self.home_limit = bytes;
         self
     }
 
-    /// Cap container memory (e.g. `"512m"`, `"2g"`). Passed to `--memory`.
+    /// Cap container memory (e.g. `"512m"`, `"2g"`; no cap by default). Passed
+    /// to `--memory`.
     pub fn memory(mut self, limit: impl Into<String>) -> Self {
         self.memory_limit = Some(limit.into());
         self
     }
 
-    /// Cap the number of processes (`--pids-limit`).
+    /// Cap the number of processes (`--pids-limit`, default 512).
     pub fn pids_limit(mut self, limit: u64) -> Self {
         self.pids_limit = Some(limit);
         self
@@ -312,7 +340,9 @@ impl DockerSandbox {
 
     /// Delete a persistent [`home_id`](Self::home_id) volume (`docker volume
     /// rm`). The `$HOME` named volume survives teardown by design, so this is the
-    /// explicit way to reclaim it. Errors if it's still in use by a live sandbox.
+    /// explicit way to reclaim it. `runtime` is the binary, as for
+    /// [`runtime`](Self::runtime). Errors if there is no such volume, or it's
+    /// still in use by a live sandbox.
     pub async fn remove_home(
         runtime: impl AsRef<str>,
         id: impl Into<Uuid>,
@@ -355,6 +385,19 @@ impl DockerSandbox {
                     .to_string(),
             ));
         }
+        // To a tmpfs, `size=0` is no limit at all.
+        let home_limit =
+            (self.home_fs == HomeFs::Tmpfs).then_some(self.home_limit);
+        for (name, limit) in [
+            ("tmp_limit", Some(self.tmp_limit)),
+            ("home_limit", home_limit),
+        ] {
+            if limit == Some(0) {
+                return Err(BashError::Backend(format!(
+                    "{name} must not be 0, which a tmpfs takes for no limit"
+                )));
+            }
+        }
         #[cfg(feature = "log")]
         if self.home_fs == HomeFs::Tmpfs && self.memory_limit.is_some() {
             log::warn!(
@@ -365,21 +408,25 @@ impl DockerSandbox {
         Ok(())
     }
 
+    /// Whether commands run as the `agent` baked into the default image.
+    fn is_agent_baked(&self) -> bool {
+        self.base_image == DEFAULT_IMAGE
+            && self.user.as_deref() == Some("agent")
+    }
+
     /// Resolve (provisioning if needed) the image the session runs from.
     async fn provision(&self) -> Result<String, BashError> {
         // The baked `agent` exists in the default image, so don't provision just
         // to "create" it — that's the common path, and provisioning would commit
         // (and leak) an image needlessly. A custom base still gets the user.
-        let agent_baked = self.base_image == DEFAULT_IMAGE
-            && self.user.as_deref() == Some("agent");
-        let creates_user =
-            !agent_baked && self.user.as_deref().is_some_and(|u| u != "root");
+        let creates_user = !self.is_agent_baked()
+            && self.user.as_deref().is_some_and(|u| u != "root");
         if self.setup.is_none() && !creates_user {
             return Ok(self.base_image.clone());
         }
 
         let prov = format!("misan-bashd-prov-{}", unique());
-        // All three reach the script as positional arguments, never spliced
+        // All of them reach the script as positional arguments, never spliced
         // into its text. `setup` is the caller's own shell, by design, and
         // runs in one of its own.
         let user = match self.user.as_deref() {
@@ -400,6 +447,7 @@ impl DockerSandbox {
                 user,
                 &self.workdir,
                 self.setup.as_deref().unwrap_or_default(),
+                AGENT_HOME,
             ],
         )
         .await?;
@@ -422,6 +470,59 @@ impl DockerSandbox {
             )));
         }
         Ok(image)
+    }
+
+    /// The uid and gid of the run user in `image`, which only the image knows.
+    async fn user_ids(&self, image: &str) -> Result<(u32, u32), BashError> {
+        if self.is_agent_baked() {
+            return Ok((AGENT_UID, AGENT_UID));
+        }
+        // Without a name, `id` tells of the image's own user.
+        let script = r#"id -u "$@" && id -g "$@""#;
+        let mut args =
+            vec!["run", "--rm", "--network", "none", image, "/bin/sh", "-c"];
+        args.extend([script, "sh"]);
+        args.extend(self.user.as_deref());
+        let out = capture(&self.runtime, args).await?;
+        let ids = String::from_utf8_lossy(&out.stdout);
+        parse_ids(&ids)
+            .filter(|_| out.status.success())
+            .ok_or_else(|| {
+                BashError::Backend(format!(
+                    "could not tell the uid of {:?} in {image} ({}): {}",
+                    self.user.as_deref().unwrap_or_default(),
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            })
+    }
+
+    /// The arguments that mount the writable $HOME, for a run user with these
+    /// `(uid, gid)`. Persistent named volume when `home_id` is set (survives
+    /// teardown); otherwise ephemeral — an anonymous volume (disk, reaped by
+    /// `rm -fv`) or a tmpfs (RAM, given to the run user, since a fresh tmpfs is
+    /// root-owned). Volumes are seeded from the image, so dotfiles + ownership
+    /// carry over on first mount. (`validate` rejected id+tmpfs.)
+    fn home_args(&self, (uid, gid): (u32, u32)) -> [String; 2] {
+        match (&self.home_id, &self.home_fs) {
+            (Some(id), _) => [
+                "--mount".into(),
+                format!(
+                    "type=volume,source=misan-bashd-home-{id},\
+                     target={AGENT_HOME}"
+                ),
+            ],
+            (None, HomeFs::Tmpfs) => [
+                "--tmpfs".into(),
+                format!(
+                    "{AGENT_HOME}:size={},uid={uid},gid={gid},mode=0700",
+                    self.home_limit
+                ),
+            ],
+            (None, HomeFs::Volume) => {
+                ["--mount".into(), format!("type=volume,target={AGENT_HOME}")]
+            }
+        }
     }
 
     /// `docker run -d` the locked-down session container (networked per
@@ -451,32 +552,12 @@ impl DockerSandbox {
             "--pids-limit".into(),
             pids.to_string(),
         ];
-        // Writable $HOME. Persistent named volume when `home_id` is set (survives
-        // teardown); otherwise ephemeral — an anonymous volume (disk, reaped by
-        // `rm -fv`) or a tmpfs (RAM, owned by the pinned agent uid since a fresh
-        // tmpfs is root-owned). Volumes are seeded from the image, so dotfiles +
-        // ownership carry over on first mount. (`validate` rejected id+tmpfs.)
-        match (&self.home_id, &self.home_fs) {
-            (Some(id), _) => {
-                args.push("--mount".into());
-                args.push(format!(
-                    "type=volume,source=misan-bashd-home-{id},\
-                     target={AGENT_HOME}"
-                ));
-            }
-            (None, HomeFs::Tmpfs) => {
-                args.push("--tmpfs".into());
-                args.push(format!(
-                    "{AGENT_HOME}:size={},uid={AGENT_UID},gid={AGENT_UID},\
-                     mode=0700",
-                    self.home_limit
-                ));
-            }
-            (None, HomeFs::Volume) => {
-                args.push("--mount".into());
-                args.push(format!("type=volume,target={AGENT_HOME}"));
-            }
-        }
+        let ids = match self.home_fs {
+            HomeFs::Tmpfs => self.user_ids(image).await?,
+            // Its owner is the image's.
+            HomeFs::Volume => (AGENT_UID, AGENT_UID),
+        };
+        args.extend(self.home_args(ids));
         // Networking. None of these isolate the agent's egress (see `Network`);
         // they differ only in how the host reaches bashd's port.
         match &self.network {
@@ -656,7 +737,7 @@ impl DockerSandbox {
         // client cert against the same CA, so nothing else on the host can drive
         // it. `pki` (and every PEM in it) drops at the end of this fn — reqwest
         // has parsed what it needs.
-        let client = reqwest::Client::builder()
+        let client = bashd_http()
             .tls_certs_only([reqwest::Certificate::from_pem(
                 pki.ca_pem.as_bytes(),
             )
@@ -804,7 +885,8 @@ impl BashSandbox for DockerSandbox {
         let cursor = self.cursors.get(&job).copied().unwrap_or(0);
         let mut url = format!("{base}/jobs/{job}/wait?cursor={cursor}");
         if let Some(timeout) = timeout {
-            url.push_str(&format!("&timeout={}", timeout.as_secs()));
+            // With its fraction: half a second is not 0.
+            url.push_str(&format!("&timeout={}", timeout.as_secs_f64()));
         }
         let resp = client
             .get(url)
@@ -825,15 +907,13 @@ impl BashSandbox for DockerSandbox {
             .send()
             .await
             .map_err(|e| BashError::Backend(e.to_string()))?;
-        let outcome: Outcome = accepted(resp)
-            .await?
-            .json()
-            .await
+        let body = answer(accepted(resp).await?).await?;
+        let outcome: Outcome = serde_json::from_slice(&body)
             .map_err(|e| BashError::Backend(e.to_string()))?;
         if let Some(error) = outcome.error {
             return Err(BashError::Protocol(error.message));
         }
-        self.cursors.remove(&job);
+        // The cursor stays: a `poll` can still ask for the last output.
         Ok(())
     }
 
@@ -889,6 +969,27 @@ impl Drop for DockerSandbox {
     }
 }
 
+/// Where the HTTP client for `bashd` starts. What answers is in the container,
+/// with whatever the model runs, and could be an impostor: it is not to send
+/// the host's requests on to another address, which the container may not reach
+/// itself. Nor is a proxy to see them, as they never leave this machine.
+fn bashd_http() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+}
+
+/// The body of an answer, if it is no longer than [`ANSWER_LIMIT`].
+async fn answer(resp: reqwest::Response) -> Result<Vec<u8>, BashError> {
+    match read_up_to(resp, ANSWER_LIMIT).await {
+        (body, End::Whole) => Ok(body),
+        (_, End::TooLong) => Err(BashError::Protocol(format!(
+            "an answer is longer than the limit of {ANSWER_LIMIT} bytes"
+        ))),
+        (_, End::Failed(e)) => Err(BashError::Backend(e.to_string())),
+    }
+}
+
 /// The response, or what `bashd` answered instead of running the command (a
 /// body over its size limit, say).
 async fn accepted(
@@ -898,19 +999,23 @@ async fn accepted(
     if status.is_success() {
         return Ok(resp);
     }
-    let body = resp
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("its body could not be read: {e}"));
+    let (body, end) = read_up_to(resp, ANSWER_LIMIT).await;
+    let body = String::from_utf8_lossy(&body);
+    let cut = match end {
+        End::Whole => String::new(),
+        End::TooLong => format!("... [not read past {ANSWER_LIMIT} bytes]"),
+        End::Failed(e) => format!("... [cut off: {e}]"),
+    };
     Err(BashError::Protocol(format!(
-        "HTTP {status}: {}",
+        "HTTP {status}: {}{cut}",
         body.trim()
     )))
 }
 
 /// Aggregate a `POST /run` SSE response into an [`ExecResult`]: `chunk` events
 /// append to stdout/stderr; the terminal `outcome` event sets the flags. A
-/// response without an outcome is an error, as the command may not have run.
+/// response without an outcome is an error, as the command may not have run. So
+/// is one with more output than [`OUTPUT_LIMIT`].
 async fn aggregate(resp: reqwest::Response) -> Result<ExecResult, BashError> {
     fn decode<T: serde::de::DeserializeOwned>(
         data: &str,
@@ -919,13 +1024,24 @@ async fn aggregate(resp: reqwest::Response) -> Result<ExecResult, BashError> {
             .map_err(|e| BashError::Protocol(format!("malformed event: {e}")))
     }
 
-    let mut events = crate::sse::events(accepted(resp).await?.bytes_stream());
+    let mut events = crate::sse::Parser::with_limit(OUTPUT_LIMIT)
+        .events(accepted(resp).await?.bytes_stream());
     let (mut stdout, mut stderr) = (String::new(), String::new());
     while let Some(event) = events.next().await {
         let event = event.map_err(|e| BashError::Protocol(e.to_string()))?;
         match event.event.as_str() {
             event::CHUNK => {
                 let chunk: Chunk = decode(&event.data)?;
+                let len = [&stdout, &stderr, &chunk.data]
+                    .into_iter()
+                    .fold(0, |len: usize, text| len.saturating_add(text.len()));
+                if len > OUTPUT_LIMIT {
+                    return Err(BashError::Protocol(format!(
+                        "the output is longer than the limit of \
+                         {OUTPUT_LIMIT} bytes, and is discarded; the command \
+                         may still be running"
+                    )));
+                }
                 match chunk.stream {
                     Stream::Stdout => stdout.push_str(&chunk.data),
                     Stream::Stderr => stderr.push_str(&chunk.data),
@@ -1001,7 +1117,8 @@ async fn await_ready(
     let mut delay = Duration::from_millis(50);
     loop {
         if let Ok(resp) = client.get(format!("{base}/")).send().await
-            && let Ok(ready) = resp.json::<Ready>().await
+            && let Ok(body) = answer(resp).await
+            && let Ok(ready) = serde_json::from_slice::<Ready>(&body)
         {
             return Ok(ready);
         }
@@ -1020,9 +1137,11 @@ async fn await_ready(
 /// (unexpected) case of a live-but-unreachable daemon so teardown can't hang.
 async fn drain_stderr(child: &mut tokio::process::Child) -> String {
     use tokio::io::AsyncReadExt;
-    let Some(mut err) = child.stderr.take() else {
+    let Some(err) = child.stderr.take() else {
         return String::new();
     };
+    // Enough to say why. What is in the container can write more.
+    let mut err = err.take(ANSWER_LIMIT as u64);
     let mut buf = Vec::new();
     let _ = tokio::time::timeout(
         Duration::from_millis(300),
@@ -1097,11 +1216,17 @@ if [ -n "$1" ]; then
     adduser -D -- "$1" 2>/dev/null || useradd -m -- "$1" 2>/dev/null || true
 fi
 /bin/sh -c "$3" || exit
-mkdir -p -- "$2" || exit
+mkdir -p -- "$2" "$4" || exit
 if [ -n "$1" ]; then
-    chown -R -- "$1" "$2" 2>/dev/null || true
+    chown -R -- "$1" "$2" "$4" 2>/dev/null || true
 fi
 "#;
+
+/// What `id -u` and then `id -g` print.
+fn parse_ids(ids: &str) -> Option<(u32, u32)> {
+    let mut ids = ids.lines().map(|id| id.trim().parse().ok());
+    Some((ids.next()??, ids.next()??))
+}
 
 /// A `--mount` value binding host `source` read-only at `target`. Unlike
 /// `-v source:target`, a colon in the path (a Windows drive, say) can't split
@@ -1181,6 +1306,7 @@ mod tests {
             .args(["-c", PROVISION, "sh", "x; touch pwned"])
             .arg(&workdir)
             .arg("true")
+            .arg(dir.path().join("home"))
             .status()
             .unwrap();
 
@@ -1212,10 +1338,13 @@ mod tests {
                 .args(["-c", PROVISION, "sh", ""])
                 .arg(&workdir)
                 .arg(setup)
+                .arg(dir.path().join("home"))
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(code), "{setup:?}");
             assert_eq!(workdir.is_dir(), code == 0, "{setup:?}");
+            let home = dir.path().join("home");
+            assert_eq!(home.is_dir(), code == 0, "{setup:?}");
             let makes = setup.contains("made");
             let made = dir.path().join("made").exists();
             assert_eq!(made, makes && code == 0, "{setup:?}");
@@ -1255,10 +1384,102 @@ mod tests {
 
     #[test]
     fn home_fs_parses_from_str() {
-        assert_eq!(HomeFs::from("tmpfs"), HomeFs::Tmpfs);
-        assert_eq!(HomeFs::from("RamFS"), HomeFs::Tmpfs);
-        assert_eq!(HomeFs::from("volume"), HomeFs::Volume);
-        assert_eq!(HomeFs::from("anything-else"), HomeFs::Volume);
+        assert_eq!("tmpfs".parse(), Ok(HomeFs::Tmpfs));
+        assert_eq!("RamFS".parse(), Ok(HomeFs::Tmpfs));
+        assert_eq!("volume".parse(), Ok(HomeFs::Volume));
+        // Not a volume: who misspells it gets their secrets on the disk.
+        let error = "tmpsf".parse::<HomeFs>().unwrap_err();
+        assert!(error.to_string().contains("tmpsf"), "{error}");
+    }
+
+    /// The bug: a tmpfs home was the `agent`'s, whoever the user was, and only
+    /// its owner can enter it.
+    #[test]
+    fn a_tmpfs_home_belongs_to_the_run_user() {
+        let sandbox =
+            DockerSandbox::default().user("bob").home_fs(HomeFs::Tmpfs);
+        assert!(!sandbox.is_agent_baked(), "bob's uid has to be asked for");
+        let [flag, home] = sandbox.home_args((1001, 1002));
+        assert_eq!(flag, "--tmpfs");
+        assert!(home.starts_with("/home/agent:"), "{home}");
+        assert!(home.contains("uid=1001,gid=1002,"), "{home}");
+
+        assert_eq!(parse_ids("1001\n1002\n"), Some((1001, 1002)));
+        for no_ids in ["", "1001\n", "id: unknown user bob\n"] {
+            assert_eq!(parse_ids(no_ids), None, "{no_ids:?}");
+        }
+    }
+
+    /// The baked agent's ids are known, and any other's are the runtime's to
+    /// tell: an error if it doesn't.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_run_users_ids_are_asked_for() {
+        let ids = |sandbox: DockerSandbox| async move {
+            sandbox.user_ids("image").await
+        };
+        let baked = DockerSandbox::default().runtime("false");
+        assert_eq!(ids(baked).await.unwrap(), (AGENT_UID, AGENT_UID));
+        for runtime in ["false", "true"] {
+            let bob = DockerSandbox::default().user("bob").runtime(runtime);
+            let error = ids(bob).await.unwrap_err().to_string();
+            assert!(error.contains("uid of \"bob\""), "{error}");
+        }
+    }
+
+    /// To a tmpfs, a size of 0 is no limit, which is not what it says.
+    #[test]
+    fn validate_rejects_limits_that_are_none() {
+        let sandbox = DockerSandbox::default;
+        assert!(sandbox().tmp_limit(0).validate().is_err());
+        assert!(
+            sandbox()
+                .home_fs(HomeFs::Tmpfs)
+                .home_limit(0)
+                .validate()
+                .is_err()
+        );
+        // A volume's is only advice.
+        assert!(sandbox().home_limit(0).validate().is_ok());
+    }
+
+    /// The bug: half a second was sent as 0, so `wait` didn't.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_sends_fractions_of_a_second() {
+        let done = "event: outcome\ndata: {\"id\":0,\"running\":true,\
+                    \"timed_out\":false,\"truncated\":false}\n\n";
+        let response = wiremock::ResponseTemplate::new(200)
+            .set_body_raw(done, "text/event-stream");
+        let (server, mut sandbox) = connected(response).await;
+        for wait in [500, 1500, 3000] {
+            let wait = Some(Duration::from_millis(wait));
+            sandbox.wait(1, wait).await.unwrap();
+        }
+        sandbox.wait(1, None).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let queries = requests.iter().map(|r| r.url.query().unwrap());
+        assert!(queries.eq([
+            "cursor=0&timeout=0.5",
+            "cursor=0&timeout=1.5",
+            "cursor=0&timeout=3",
+            "cursor=0",
+        ]));
+    }
+
+    /// The bug: `kill` forgot how far the job had been read, so the next
+    /// `poll`, which gives what is new, gave everything again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_keeps_the_read_cursor() {
+        let killed = r#"{"id":0,"running":false,"timed_out":false,
+            "truncated":false,"job":1}"#;
+        let response =
+            wiremock::ResponseTemplate::new(200).set_body_string(killed);
+        let (_server, mut sandbox) = connected(response).await;
+        sandbox.cursors.insert(1, 4096);
+        sandbox.kill(1).await.unwrap();
+        assert_eq!(sandbox.cursors.get(&1), Some(&4096));
     }
 
     #[test]
@@ -1266,7 +1487,7 @@ mod tests {
         // A persistent id on an ephemeral tmpfs is a contradiction.
         let s = DockerSandbox::default()
             .home_id(Uuid::nil())
-            .home_fs("tmpfs");
+            .home_fs(HomeFs::Tmpfs);
         assert!(s.validate().is_err());
         // Either alone is fine.
         assert!(
@@ -1275,7 +1496,12 @@ mod tests {
                 .validate()
                 .is_ok()
         );
-        assert!(DockerSandbox::default().home_fs("tmpfs").validate().is_ok());
+        assert!(
+            DockerSandbox::default()
+                .home_fs(HomeFs::Tmpfs)
+                .validate()
+                .is_ok()
+        );
         assert!(DockerSandbox::default().validate().is_ok());
     }
 
@@ -1350,10 +1576,7 @@ mod tests {
         let mut sandbox = DockerSandbox::default().runtime("true");
         sandbox.http = Some(Http {
             // No roots to trust: it builds on a host with none, too.
-            client: reqwest::Client::builder()
-                .tls_certs_only([])
-                .build()
-                .unwrap(),
+            client: bashd_http().tls_certs_only([]).build().unwrap(),
             base: server.uri(),
             exec: Command::new("true").spawn().unwrap(),
         });
@@ -1379,6 +1602,89 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let queries = requests.iter().map(|r| r.url.query());
         assert!(queries.eq([Some("cursor=0"), Some("cursor=4096")]));
+    }
+
+    /// The bug: an impostor of `bashd` could send the host's request on to any
+    /// address the host reaches, body and all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bashd_can_not_redirect_the_host() {
+        use wiremock::ResponseTemplate;
+
+        let elsewhere = wiremock::MockServer::start().await;
+        for status in [302, 307, 308] {
+            let redirect = ResponseTemplate::new(status).insert_header(
+                "location",
+                format!("{}/internal/admin", elsewhere.uri()),
+            );
+            let (_server, mut sandbox) = connected(redirect).await;
+            let says = format!("HTTP {status}");
+            for error in [
+                sandbox.exec(run("true")).await.unwrap_err(),
+                sandbox.poll(1).await.unwrap_err(),
+                sandbox.wait(1, None).await.unwrap_err(),
+                sandbox.kill(1).await.unwrap_err(),
+            ] {
+                assert!(error.to_string().contains(&says), "{error}");
+            }
+        }
+        assert!(elsewhere.received_requests().await.unwrap().is_empty());
+    }
+
+    /// It could also fill the host's memory, with output that never ends or with
+    /// an error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bashd_can_not_fill_the_memory() {
+        use wiremock::ResponseTemplate;
+
+        let data = "x".repeat(OUTPUT_LIMIT / 4);
+        let chunk = |stream| {
+            format!(
+                "event: chunk\ndata: {{\"id\":0,\"stream\":\"{stream}\",\
+                 \"data\":\"{data}\"}}\n\n"
+            )
+        };
+        let outcome = "event: outcome\ndata: {\"id\":0,\"running\":false,\
+                       \"timed_out\":false,\"truncated\":false}\n\n";
+        let output = [chunk("stdout"), chunk("stderr")].concat().repeat(2);
+        let sse = |body: String| {
+            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        };
+        let (_server, mut sandbox) =
+            connected(sse(output.clone() + outcome)).await;
+        let result = sandbox.exec(run("true")).await.unwrap();
+        assert_eq!(result.stdout.len() + result.stderr.len(), OUTPUT_LIMIT);
+
+        let more = "event: chunk\ndata: \
+                    {\"id\":0,\"stream\":\"stdout\",\"data\":\"x\"}\n\n";
+        for (response, says) in [
+            (
+                sse(output + more + outcome),
+                "longer than the limit of 67108864",
+            ),
+            (
+                sse(format!("data: {}", "x".repeat(OUTPUT_LIMIT + 1))),
+                "longer than the limit of 67108864",
+            ),
+            (
+                ResponseTemplate::new(500)
+                    .set_body_string("x".repeat(ANSWER_LIMIT + 1)),
+                "[not read past 65536 bytes]",
+            ),
+        ] {
+            let (_server, mut sandbox) = connected(response).await;
+            let error =
+                sandbox.exec(run("true")).await.unwrap_err().to_string();
+            assert!(error.contains(says), "{says}: {} bytes", error.len());
+            assert!(error.len() < ANSWER_LIMIT + 200);
+        }
+
+        let long = " ".repeat(ANSWER_LIMIT + 1);
+        let (_server, mut sandbox) =
+            connected(ResponseTemplate::new(200).set_body_string(long)).await;
+        let error = sandbox.kill(1).await.unwrap_err();
+        assert!(error.to_string().contains("limit of 65536"), "{error}");
     }
 
     /// The bug: a response that wasn't a result (a body over the size limit,

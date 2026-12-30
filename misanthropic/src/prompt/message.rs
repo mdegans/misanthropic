@@ -47,15 +47,18 @@ pub enum Role {
     /// top-level system prompt for the turns that follow it, and — appended
     /// after the cached prefix — does not bust the prompt cache.
     ///
-    /// Placement is constrained; see [turn order]. Available on
-    /// [Opus 4.8](crate::model::Id::Opus48) and later. A [`SystemMessage`]
-    /// can also last for one turn only ([`clear_at`]) or change the effort
-    /// level ([`effort`]). See [mid-conversation system messages].
+    /// Placement is constrained; see [turn order]. Available from [Opus
+    /// 4.8](crate::model::Id::Opus48) on, but not on every later model: Sonnet
+    /// 5 answers as if the turn weren't there. [`Model::supports_system_role`]
+    /// knows the models seen to honor one. A [`SystemMessage`] can also last
+    /// for one turn only ([`clear_at`]) or change the effort level
+    /// ([`effort`]). See [mid-conversation system messages].
     ///
     /// Never place untrusted content (raw tool output, retrieved documents,
     /// web content) in a system turn — keep it in [`tool::Result`] blocks.
     ///
     /// [`User`]: Role::User
+    /// [`Model::supports_system_role`]: crate::model::Model::supports_system_role
     /// [`Prompt::system`]: crate::Prompt::system
     /// [`tool::Result`]: crate::tool::Result
     /// [turn order]: crate::prompt::TurnOrderError
@@ -412,7 +415,6 @@ impl<R> RoleMessage<R> {
     /// Heading for the message when rendered as markdown using [`Display`].
     ///
     /// [`Display`]: std::fmt::Display
-    #[cfg(not(feature = "markdown"))]
     pub const HEADING: &'static str = "### ";
 
     /// A message of `content` from `role`.
@@ -500,6 +502,8 @@ impl<R> RoleMessage<R> {
             .filter_map(move |(i, block)| {
                 Some((start + i, block.server_side_use()?.id.as_ref()))
             })
+            // In range: `i` is a block's own index, so `i + 1` is at most
+            // the length.
             .filter(move |(i, id)| {
                 !settled.contains(id)
                     && !answered_by_unknown(&self.content[i + 1..], id)
@@ -531,7 +535,7 @@ where
     /// [`Prompt::add_examples`](crate::Prompt::add_examples)).
     pub fn text<T>(text: T) -> Self
     where
-        T: Into<crate::CowStr>,
+        T: Into<crate::Text>,
         R: Default,
     {
         Content::text(text).into()
@@ -595,7 +599,7 @@ impl Message {
     /// [`Prompt::check_turn_order`](crate::Prompt::check_turn_order), which
     /// looks through it.
     ///
-    /// Enforces, in order:
+    /// Enforces:
     ///
     /// - neither turn holds an unknown block that was streamed in pieces, an
     ///   [`Unassembled`] otherwise.
@@ -792,6 +796,23 @@ impl Message {
         }
     }
 
+    /// An error if the turn is nested too deep to be loaded again: see
+    /// [`TurnOrderError::TooDeep`].
+    ///
+    /// [`TurnOrderError::TooDeep`]: crate::prompt::TurnOrderError::TooDeep
+    pub(crate) fn check_depth(
+        &self,
+    ) -> Result<(), crate::prompt::TurnOrderError> {
+        let depth = crate::utils::json_depth(self);
+        match depth > crate::utils::MAX_DEPTH {
+            true => Err(crate::prompt::TurnOrderError::TooDeep {
+                message: self.clone(),
+                depth,
+            }),
+            false => Ok(()),
+        }
+    }
+
     /// Whether this turn may be the first: a user turn, or an assistant turn
     /// whose [`Compaction`](Block::Compaction) block stands in for the
     /// messages before it.
@@ -838,12 +859,11 @@ impl Message {
     /// message (`[text, tool_result]` is a 400; `[tool_result, text]` is
     /// accepted). Trivially true for content with no results.
     pub(crate) fn results_lead(&self) -> bool {
-        match self.content.iter().position(|b| !b.is_tool_result()) {
-            Some(first_non_result) => !self.content[first_non_result..]
-                .iter()
-                .any(Block::is_tool_result),
-            None => true,
-        }
+        !self
+            .content
+            .iter()
+            .skip_while(|block| block.is_tool_result())
+            .any(Block::is_tool_result)
     }
 
     /// Ids of the *client* [`Block::ToolUse`] calls in this turn — the ones
@@ -1147,7 +1167,7 @@ impl<'de> Deserialize<'de> for Content {
         // what is wrong with a block.
         let blocks = match serde_json::Value::deserialize(deserializer)? {
             text @ serde_json::Value::String(_) => {
-                crate::CowStr::deserialize(text)
+                crate::Text::deserialize(text)
                     .map(|text| vec![Block::text(text)])
             }
             blocks => Vec::deserialize(blocks),
@@ -1184,7 +1204,7 @@ impl Content {
     /// Text content as a single [`Block::Text`].
     pub fn text<T>(text: T) -> Self
     where
-        T: Into<crate::CowStr>,
+        T: Into<crate::Text>,
     {
         Self(vec![Block::text(text)])
     }
@@ -1200,7 +1220,8 @@ impl Content {
         index
     }
 
-    /// Add a cache breakpoint to the final [`Block`].
+    /// Add a cache breakpoint to the final [`Block`]. Does nothing if there is
+    /// none, or it takes none (see [`Block::cache_with`]).
     ///
     /// Uses the default 5-minute ephemeral TTL. For a 1-hour TTL, use
     /// [`cache_1h`](Content::cache_1h).
@@ -1217,7 +1238,8 @@ impl Content {
     }
 
     /// Add a cache breakpoint with a caller-provided [`CacheControl`] to the
-    /// final [`Block`]. Does nothing if the content is empty.
+    /// final [`Block`]. Does nothing if there is none, or it takes none (see
+    /// [`Block::cache_with`]).
     pub fn cache_with(&mut self, cache_control: CacheControl) -> &mut Self {
         if let Some(block) = self.0.last_mut() {
             block.cache_with(cache_control);
@@ -1242,7 +1264,7 @@ impl Content {
     /// would go: see [`auto_cache_index`](Self::auto_cache_index).
     pub(crate) fn is_cached_at_end(&self) -> bool {
         self.auto_cache_index()
-            .is_some_and(|end| self[end..].iter().any(Block::is_cached))
+            .is_some_and(|end| self.iter().skip(end).any(Block::is_cached))
     }
 
     /// Whether any breakpoint lasts less than an hour.
@@ -1308,7 +1330,8 @@ impl Content {
     /// The blocks of the model that produced the turn: those after the last
     /// [`Block::Fallback`], or all of them if there is none.
     pub fn after_fallback(&self) -> &[Block] {
-        &self.0[self.last_fallback().map_or(0, |i| i + 1)..]
+        // Even an empty slice splits into one part, so there always is a last.
+        self.0.rsplit(Block::is_fallback).next().unwrap_or_default()
     }
 
     /// Remove, and return, what a model that declined midway through a
@@ -1335,7 +1358,8 @@ impl Content {
             .filter_map(Block::server_tool_result_id)
             .map(String::from)
             .collect();
-        // Each server call an unknown block after it answers, too.
+        // Each server call an unknown block after it answers, too. In range:
+        // `i` is a block's own index, so `i + 1` is at most the length.
         let settled: Vec<bool> = self
             .iter()
             .enumerate()
@@ -1346,6 +1370,7 @@ impl Content {
                 })
             })
             .collect();
+        // In range: `settled` has one entry for every block.
         let keep = |i: usize, block: &Block| match block {
             Block::Thought { .. }
             | Block::RedactedThought { .. }
@@ -1501,8 +1526,10 @@ impl std::fmt::Display for Content {
 }
 
 impl Content {
-    /// Separator for multi-part content.
-    #[cfg(not(feature = "markdown"))]
+    /// Separator for multi-part content when rendered using [`Display`]
+    /// without the `markdown` feature.
+    ///
+    /// [`Display`]: std::fmt::Display
     pub const SEP: &'static str = "\n\n";
 }
 
@@ -1684,14 +1711,14 @@ pub enum Block {
     ///
     /// # Sanitization
     ///
-    /// The default `langsan` feature rewrites it, in requests as in
-    /// responses, to keep out [invisible text]. If any character is not
-    /// allowed, everything **from the first such character to the last** is
+    /// With the `langsan` feature, which is off by default, it is rewritten,
+    /// in requests as in responses, to keep out [invisible text]. If any
+    /// character is not allowed, everything **from the first such character to the last** is
     /// replaced by `[N BYTES SANITIZED]`, harmless text between them included.
     /// Among those not allowed are `\r` (so replace `\r\n` with `\n` first),
     /// the joiners and variation selectors of many emoji, and combining marks
-    /// and right-to-left scripts. To send and receive text as it is, build
-    /// without the feature.
+    /// and right-to-left scripts. Without the feature text is sent and
+    /// received as it is.
     ///
     /// [invisible text]: <https://arstechnica.com/security/2024/10/ai-chatbots-can-read-and-write-invisible-text-creating-an-ideal-covert-channel/>
     #[serde(alias = "text_delta")]
@@ -1699,21 +1726,24 @@ pub enum Block {
     Text {
         /// The actual text content.
         #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
-        text: crate::CowStr,
-        /// Citations referencing source [`Document`]s, populated by the API on
-        /// response [`Text`] blocks when a document had citations enabled.
+        text: crate::Text,
+        /// What the text is based on, set by the API in responses: a
+        /// [`Document`] or [`SearchResult`] with citations enabled, or a web
+        /// search result.
         ///
         /// [`Document`]: Block::Document
-        /// [`Text`]: Block::Text
+        /// [`SearchResult`]: Block::SearchResult
         #[serde(default, skip_serializing_if = "Option::is_none")]
         citations: Option<Vec<Citation>>,
         /// Use prompt caching. See [`Block::cache`] for more information.
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
-    /// Thinking content. Only the Assistant can send this. Should be submitted
-    /// with each request but does not count against the token budget uness the
-    /// Assistant refers to a past thought.
+    /// Thinking content. Only the Assistant can send this. Send it back
+    /// unchanged with the rest of its turn. Models that [preserve thinking]
+    /// keep it in context, billed as input; others drop that of earlier turns.
+    ///
+    /// [preserve thinking]: <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking>
     #[serde(rename = "thinking")]
     #[cfg_attr(not(feature = "markdown"), display("{thought}"))]
     Thought {
@@ -1728,7 +1758,7 @@ pub enum Block {
         /// easiest solution to which is just not to show the thought to the
         /// user. This is only for the developer and the Assistant. If there is
         /// a need to show the thought, a Cow<'static, str> is convertable to a
-        /// `langsan::CowStr`.
+        /// [`Text`](crate::Text).
         #[serde(rename = "thinking")]
         thought: Cow<'static, str>,
         /// Signature. Guarantees thought was not tampered with. It's up to the
@@ -1823,7 +1853,8 @@ pub enum Block {
         /// Optional context (passed to the model, not citable).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<Cow<'static, str>>,
-        /// Enable citations for this document.
+        /// Enable citations for this document. The API refuses a request whose
+        /// documents don't all agree.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         citations: Option<CitationsConfig>,
         /// Use prompt caching. See [`Block::cache`] for more information.
@@ -3025,14 +3056,12 @@ impl Block {
 }
 
 impl Block {
-    /// Const constructor for text content. Only available without the `langsan`
-    /// feature.
-    // TODO: rename this to `text` which is more consistent with the other
-    // constructors? Or the other way around?
-    #[cfg(not(feature = "langsan"))]
+    /// Const constructor for text content, which must be part of your program:
+    /// see [`Text::from_static`](crate::Text::from_static). For any other, use
+    /// [`text`](Self::text).
     pub const fn const_text(text: &'static str) -> Self {
         Self::Text {
-            text: std::borrow::Cow::Borrowed(text),
+            text: crate::Text::from_static(text),
             citations: None,
             cache_control: None,
         }
@@ -3041,7 +3070,7 @@ impl Block {
     /// Text content.
     pub fn text<T>(text: T) -> Self
     where
-        T: Into<crate::CowStr>,
+        T: Into<crate::Text>,
     {
         Self::Text {
             text: text.into(),
@@ -3421,8 +3450,11 @@ impl Block {
     /// Merge [`Delta`]s into a [`Block`]. The types must be compatible or this
     /// will return a [`ContentMismatch`] error. In the case of a
     /// [`ToolUse`](Block::ToolUse) block, the deltas, together, must form a
-    /// complete json object. An [`Other`](Block::Other) block takes any, and
-    /// keeps them apart (see [`UnknownBlock::deltas`]).
+    /// complete json object, or it is a [`DeltaError::Parse`]; its fields join
+    /// those of the `input`, which must be an object too, or it is that error
+    /// as well. An
+    /// [`Other`](Block::Other) block takes any, and keeps them apart (see
+    /// [`UnknownBlock::deltas`]).
     pub fn merge_deltas<Ds>(&mut self, deltas: Ds) -> Result<(), DeltaError>
     where
         Ds: IntoIterator<Item = Delta>,
@@ -3456,14 +3488,7 @@ impl Block {
         // Apply the merged delta to the block.
         match (self, acc) {
             (Block::Text { text, .. }, Delta::Text { text: delta }) => {
-                #[cfg(not(feature = "langsan"))]
-                {
-                    text.to_mut().push_str(&delta);
-                }
-                #[cfg(feature = "langsan")]
-                {
-                    text.push_str(&delta);
-                }
+                text.push_str(&delta);
             }
             (
                 Block::ToolUse {
@@ -3481,17 +3506,21 @@ impl Block {
                 use serde_json::Value::Object;
                 // Parse the partial json as an object and merge it into the
                 // input.
-                let partial_json: serde_json::Value =
-                    serde_json::from_str(&partial_json).map_err(|e| {
-                        DeltaError::Parse {
-                            error: format!(
-                        "Could not merge partial json `{}` into `{}` because {}",
-                        partial_json, input, e
-                    ),
-                        }
-                    })?;
-                if let (Object(new), Object(old)) = (partial_json, input) {
-                    old.extend(new);
+                let refused = |input: &_, why: &dyn std::fmt::Display| {
+                    DeltaError::Parse {
+                        error: format!(
+                            "Could not merge partial json `{partial_json}` \
+                             into `{input}` because {why}"
+                        ),
+                    }
+                };
+                let new = serde_json::from_str(&partial_json)
+                    .map_err(|e| refused(input, &e))?;
+                match (new, input) {
+                    (Object(new), Object(old)) => old.extend(new),
+                    (_, input) => {
+                        return Err(refused(input, &"both must be objects"));
+                    }
                 }
             }
             (
@@ -3684,8 +3713,8 @@ impl Block {
     }
 
     /// Create a cache breakpoint at this block. See [`Prompt::cache`] for more
-    /// information. Returns true if the block was cached. This always succeeds,
-    /// however some blocks are automatically cached and will return false.
+    /// information. Returns true if the block was marked, and false if it
+    /// takes no marker (see [`cache_with`](Block::cache_with)).
     ///
     /// Uses the default 5-minute ephemeral TTL. For a 1-hour TTL, use
     /// [`cache_1h`](Block::cache_1h).
@@ -3858,7 +3887,8 @@ impl Block {
         if let Some(Some(_)) = self.cache_slot() {
             return true;
         }
-        // Loops, not iterators: this is a `const fn`.
+        // Loops, not iterators: this is a `const fn`. Neither can index out of
+        // bounds: `i` is checked against the length each time.
         let mut i = 0;
         match self {
             Self::ToolResult {
@@ -4015,8 +4045,9 @@ impl Block {
         }
     }
 
-    /// Returns the number of bytes in the block. Does not include tool use or
-    /// other metadata. Does include the base64 encoded image data length.
+    /// Returns the number of bytes in the block's text or data, an image's or
+    /// a PDF's in base64. 0 for tool calls, tool results, and everything else
+    /// without either; for a URL or a file, the length of the reference.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         match self {
@@ -4097,7 +4128,7 @@ impl crate::markdown::ToMarkdown for Block {
                                 CodeBlockKind::Fenced("json".into()),
                             )),
                             Event::Text(
-                                serde_json::to_string(self).unwrap().into(),
+                                crate::markdown::json(self, false).into(),
                             ),
                             Event::End(TagEnd::CodeBlock),
                         ]
@@ -4161,9 +4192,7 @@ impl crate::markdown::ToMarkdown for Block {
                             "json".into(),
                         ))),
                         Event::Text(
-                            serde_json::to_string_pretty(definition)
-                                .unwrap()
-                                .into(),
+                            crate::markdown::json(definition, true).into(),
                         ),
                         Event::End(TagEnd::CodeBlock),
                     ]
@@ -4238,7 +4267,7 @@ impl crate::markdown::ToMarkdown for Block {
                                 CodeBlockKind::Fenced("json".into()),
                             )),
                             Event::Text(
-                                serde_json::to_string(self).unwrap().into(),
+                                crate::markdown::json(self, false).into(),
                             ),
                             Event::End(TagEnd::CodeBlock),
                         ]
@@ -4282,13 +4311,19 @@ impl From<String> for Block {
     }
 }
 
-impl From<crate::CowStr> for Block {
-    fn from(text: crate::CowStr) -> Self {
+impl From<crate::Text> for Block {
+    fn from(text: crate::Text) -> Self {
         Self::Text {
             text,
             citations: None,
             cache_control: None,
         }
+    }
+}
+
+impl From<Cow<'static, str>> for Block {
+    fn from(text: Cow<'static, str>) -> Self {
+        Self::text(text)
     }
 }
 
@@ -4344,6 +4379,8 @@ impl From<tool::Result> for Block {
     }
 }
 
+/// Encoded as PNG. If that fails, the image has no data, which the API
+/// refuses: use [`Image::encode`] to get the error.
 #[cfg(feature = "png")]
 impl From<image::RgbaImage> for Block {
     fn from(image: image::RgbaImage) -> Self {
@@ -4360,6 +4397,7 @@ impl From<image::RgbaImage> for Block {
     }
 }
 
+/// Converted to RGBA and encoded as PNG, as an [`image::RgbaImage`] is.
 #[cfg(feature = "png")]
 impl From<image::DynamicImage> for Block {
     fn from(image: image::DynamicImage) -> Self {
@@ -4376,7 +4414,7 @@ pub enum CacheTtl {
     /// variant exists so an explicit `"5m"` round-trips.
     #[serde(rename = "5m")]
     FiveMinutes,
-    /// Cache for 1 hour. Costs 2x base input token price.
+    /// Cache for 1 hour. A write costs 2x the base input token price.
     #[serde(rename = "1h")]
     OneHour,
 }
@@ -4422,8 +4460,8 @@ impl CacheControl {
 
     /// Create an ephemeral cache control with a 1-hour TTL.
     ///
-    /// This costs 2x base input token price compared to the default
-    /// 5-minute cache.
+    /// Writing to it costs 2x the base input token price, where the default
+    /// 5-minute cache costs 1.25x.
     pub fn one_hour() -> Self {
         CacheControl::Ephemeral {
             ttl: Some(CacheTtl::OneHour),
@@ -4441,14 +4479,15 @@ impl CacheControl {
     }
 }
 
-/// Configuration to enable citations on a [`Document`] block.
+/// Configuration to enable citations on a [`Document`] or a
+/// [`SearchResult`] block.
 ///
 /// [`Document`]: Block::Document
 #[derive(Clone, Debug, Serialize, Deserialize, Hash)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct CitationsConfig {
-    /// Whether citations are enabled for this document. Absent means `false`.
+    /// Whether citations are enabled. Absent means `false`.
     #[serde(default)]
     pub enabled: bool,
 }
@@ -4845,16 +4884,17 @@ impl DocumentSource {
         Self::File { file_id: id.into() }
     }
 
+    /// Create a PDF document source from the bytes of the PDF, encoding them.
+    /// If they are something else, the API will reject it.
+    pub fn from_pdf(data: impl AsRef<[u8]>) -> Self {
+        Self::from_base64(general_purpose::STANDARD.encode(data))
+    }
+
     /// Read a file, base64-encode it, and create a PDF document source.
     pub fn from_file(
         path: impl AsRef<std::path::Path>,
     ) -> std::io::Result<Self> {
-        let data = std::fs::read(path)?;
-        let encoded = general_purpose::STANDARD.encode(&data);
-        Ok(Self::Base64 {
-            media_type: DocumentMediaType::Pdf,
-            data: Cow::Owned(encoded),
-        })
+        std::fs::read(path).map(Self::from_pdf)
     }
 
     /// Returns the byte length of the source data.
@@ -4967,6 +5007,14 @@ impl Image {
 
     /// Encode an [`Image`] from any type that can be converted into an
     /// [`image::RgbaImage`].
+    ///
+    /// A JPEG has no alpha channel: what is transparent is shown on white, and
+    /// the quality is the `image` crate's default. For any other, encode it
+    /// yourself, for [`Self::from_compressed`].
+    ///
+    /// # Errors
+    /// [`image::ImageError`] if the format's own feature (`jpeg`, `png`, `gif`
+    /// or `webp`) is off.
     #[cfg(feature = "image")]
     pub fn encode<I>(
         format: MediaType,
@@ -4976,12 +5024,20 @@ impl Image {
         I: Into<image::RgbaImage>,
     {
         let mut cursor = std::io::Cursor::new(Vec::new());
-        let rgba: image::RgbaImage = image.into();
-        rgba.write_to(&mut cursor, format.into())?;
+        let mut rgba: image::RgbaImage = image.into();
+        if let MediaType::Jpeg = format {
+            rgba.pixels_mut().for_each(show_on_white);
+            image::DynamicImage::ImageRgba8(rgba)
+                .to_rgb8()
+                .write_to(&mut cursor, format.into())?;
+        } else {
+            rgba.write_to(&mut cursor, format.into())?;
+        }
         Ok(Self::from_compressed(format, cursor.into_inner()))
     }
 
-    /// Decode the image data into an [`image::RgbaImage`].
+    /// Decode the image data into an [`image::RgbaImage`]. The format needs
+    /// its own feature (`jpeg`, `png`, `gif` or `webp`).
     ///
     /// # Note:
     /// - There is also a [`TryInto`] implementation for this.
@@ -4989,7 +5045,9 @@ impl Image {
     pub fn decode(&self) -> Result<image::RgbaImage, ImageDecodeError> {
         match self {
             Self::Base64 { data, .. } => {
-                let data = general_purpose::STANDARD.decode(data.as_bytes())?;
+                let data = general_purpose::STANDARD
+                    .decode(data.as_bytes())
+                    .map_err(Base64Error)?;
                 Ok(image::load_from_memory(&data)?.to_rgba8())
             }
             Self::Url { .. } => Err(ImageDecodeError::Url),
@@ -4997,8 +5055,9 @@ impl Image {
         }
     }
 
-    /// Returns the number of bytes in the image data (base64 encoded). Call
-    /// [`decode`](Self::decode) to get the actual image size.
+    /// Returns the number of bytes in the image data (base64 encoded), or in
+    /// the URL or file id. For the actual image size, call `decode` (with the
+    /// `image` feature).
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         match self {
@@ -5007,6 +5066,19 @@ impl Image {
             Self::File { file_id } => file_id.as_str().len(),
         }
     }
+}
+
+/// Make `pixel` opaque, as it looks on a white background.
+#[cfg(feature = "image")]
+fn show_on_white(pixel: &mut image::Rgba<u8>) {
+    let image::Rgba([colors @ .., alpha]) = pixel;
+    let opacity = u32::from(*alpha);
+    for color in colors {
+        let blend = u32::from(*color) * opacity + 255 * (255 - opacity);
+        // At most 255: a mean of two such numbers.
+        *color = u8::try_from((blend + 127) / 255).unwrap_or(u8::MAX);
+    }
+    *alpha = u8::MAX;
 }
 
 /// What the API may do to an [`Image`] before the model sees it, set with
@@ -5047,6 +5119,13 @@ pub enum OversizedImage {
     Error,
 }
 
+/// What is wrong with the base64 of an [`Image`]. Its text says; the `base64`
+/// crate's own error is not part of the API.
+#[cfg(feature = "image")]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(transparent)]
+pub struct Base64Error(base64::DecodeError);
+
 /// Errors that can occur when decoding an [`Image`].
 #[cfg(feature = "image")]
 #[derive(Debug, thiserror::Error)]
@@ -5054,7 +5133,7 @@ pub enum OversizedImage {
 pub enum ImageDecodeError {
     /// Invalid base64 encoding.
     #[error("Base64 decode error: {0}")]
-    Base64(#[from] base64::DecodeError),
+    Base64(#[from] Base64Error),
     /// Invalid image data.
     #[error("Image decode error: {0}")]
     Image(#[from] image::ImageError),
@@ -5129,7 +5208,8 @@ impl MediaType {
 
 impl std::fmt::Display for MediaType {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        // Use serde to get the string representation.
+        // Use serde to get the string representation. Can't panic: every
+        // variant is a unit one, which serializes to its name.
         write!(
             f,
             "{}",
@@ -5163,9 +5243,8 @@ pub struct UnsupportedImageFormat(image::ImageFormat);
 impl TryFrom<image::ImageFormat> for MediaType {
     type Error = UnsupportedImageFormat;
 
-    /// An [`image::ImageFormat`] can only be converted into a [`MediaType`] if
-    /// the feature for the format is enabled. Otherwise, it will return an
-    /// [`UnsupportedImageFormat`] error.
+    /// JPEG, PNG, GIF and WebP convert, whether or not the feature for the
+    /// format is enabled. Any other is an [`UnsupportedImageFormat`] error.
     fn try_from(value: image::ImageFormat) -> Result<Self, Self::Error> {
         match value {
             image::ImageFormat::Jpeg => Ok(Self::Jpeg),
@@ -5553,6 +5632,26 @@ pub(crate) mod tests {
             }]),
             Err(DeltaError::Parse { .. })
         ));
+
+        // So is JSON that is no object, or is to go into something else. It was
+        // dropped without a word.
+        for (input, partial_json) in
+            [(json!({"a": 1}), "[1]"), (json!([1]), r#"{"a":1}"#)]
+        {
+            let mut block = Block::ToolUse {
+                call: tool::Use::new("n", input.clone()),
+            };
+            assert!(matches!(
+                block.merge_deltas([Delta::Json {
+                    partial_json: partial_json.into()
+                }]),
+                Err(DeltaError::Parse { .. })
+            ));
+            let Block::ToolUse { call } = block else {
+                unreachable!()
+            };
+            assert_eq!(call.input, input);
+        }
 
         // A thought delta carrying a signature replaces the thought whole;
         // a lone signature completes an unsigned one, but never re-signs.
@@ -6836,7 +6935,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_from_role_cow() {
-        let text: crate::CowStr = "Hello, world!".into();
+        let text: crate::Text = "Hello, world!".into();
         let message: Message = (Role::User, text).into();
 
         assert_eq!(message.to_string(), "### User\n\nHello, world!");
@@ -7024,6 +7123,35 @@ pub(crate) mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// The bug: a JPEG was always an error, as it was given an alpha channel.
+    #[test]
+    #[cfg(feature = "jpeg")]
+    fn a_jpeg_is_encoded_on_white() {
+        for (pixel, expected) in [
+            ([200, 10, 10, 255], [200, 10, 10]),
+            // Nothing to see, whatever its color is.
+            ([0, 0, 0, 0], [255, 255, 255]),
+            ([0, 0, 0, 128], [127, 127, 127]),
+        ] {
+            let rgba = image::RgbaImage::from_pixel(8, 8, image::Rgba(pixel));
+            let image = Image::encode(MediaType::Jpeg, rgba).unwrap();
+            assert!(matches!(
+                image,
+                Image::Base64 {
+                    media_type: MediaType::Jpeg,
+                    ..
+                }
+            ));
+            let decoded = image.decode().unwrap();
+            assert_eq!(decoded.dimensions(), (8, 8));
+            let image::Rgba([shown @ .., _]) = *decoded.get_pixel(4, 4);
+            for (shown, expected) in shown.into_iter().zip(expected) {
+                // It is a lossy format.
+                assert!(shown.abs_diff(expected) < 8, "{pixel:?}: {shown}");
+            }
+        }
+    }
+
     #[test]
     fn test_image_url_source() {
         // URL sources need no image feature: construct, serde round-trip, and
@@ -7051,6 +7179,13 @@ pub(crate) mod tests {
     fn test_image_url_cannot_decode() {
         let image = Image::from_url("https://example.com/cat.png");
         assert!(matches!(image.decode(), Err(ImageDecodeError::Url)));
+        let image = Image::Base64 {
+            media_type: MediaType::Png,
+            data: "not base64".into(),
+        };
+        let error = image.decode().unwrap_err();
+        assert!(matches!(error, ImageDecodeError::Base64(_)), "{error:?}");
+        assert!(error.to_string().contains("Invalid symbol"), "{error}");
         let image = Image::from_file_id("file_1");
         assert!(matches!(image.decode(), Err(ImageDecodeError::File)));
     }
@@ -7261,6 +7396,8 @@ pub(crate) mod tests {
         assert_eq!(value["type"], "base64");
         assert_eq!(value["media_type"], "application/pdf");
         assert_eq!(value["data"], "Zm9v");
+        let encoded = DocumentSource::from_pdf(b"foo");
+        assert_eq!(serde_json::to_value(encoded).unwrap(), value);
     }
 
     #[test]
@@ -7300,6 +7437,24 @@ pub(crate) mod tests {
         // Absent citations are elided on the wire (not `"citations": null`).
         let plain = serde_json::to_value(Block::text("hi")).unwrap();
         assert!(plain.get("citations").is_none());
+    }
+
+    /// Text is as it was given, and as it was read, by default.
+    #[cfg(not(feature = "langsan"))]
+    #[test]
+    fn text_is_left_alone_without_langsan() {
+        let given = "a\r\nשלום 👩‍💻\r\nb\u{200b}";
+        let block = Block::text(given);
+        let json = serde_json::to_string(&block).unwrap();
+        let read: Block = serde_json::from_str(&json).unwrap();
+        for block in [block, read] {
+            // Not its `Display`, which is Markdown with that feature, and
+            // has line endings of its own.
+            let Block::Text { text, .. } = block else {
+                unreachable!()
+            };
+            assert_eq!(&*text, given);
+        }
     }
 
     /// What [`Block::Text`] says of the `langsan` feature: the text between

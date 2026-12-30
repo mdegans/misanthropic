@@ -79,21 +79,22 @@ impl ToolBox {
         Self::default()
     }
 
-    /// Create a new, named, [`ToolBox`]. Must be snake case and not empty.
+    /// Create a new, named, [`ToolBox`].
+    ///
+    /// # Errors
+    /// Unless the name is 1 to 128 ASCII letters, digits, `_` and `-`, as the
+    /// API has it for a tool's. That limit is on the whole
+    /// `box__tool__method`, so keep it short.
     pub fn named(
         name: impl Into<Cow<'static, str>>,
     ) -> Result<Self, &'static str> {
         let name = name.into();
 
-        if name.is_empty() {
-            return Err("ToolBox name must not be empty.");
-        }
-
-        if !name
-            .chars()
-            .all(|c| c.is_lowercase() && c.is_alphanumeric() || c == '_')
-        {
-            return Err("ToolBox name must be snake case.");
+        let is_allowed =
+            |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+        if !(1..=128).contains(&name.len()) || !name.bytes().all(is_allowed) {
+            return Err("ToolBox name must be 1 to 128 ASCII letters, \
+                        digits, `_` and `-`.");
         }
 
         Ok(Self {
@@ -123,6 +124,10 @@ impl ToolBox {
     ///   [`Tool`] whose name already exists replaces the earlier tool in place
     ///   (keeping its position). Stale routes from a differing method set are
     ///   not pruned, so treat tool names as unique.
+    ///
+    /// # Panics
+    /// In a debug build, if a *different* tool has a method of the same route.
+    /// In a release build the new one takes it over.
     // Deliberate builder-style name (mirrors `add_boxed`); not `ops::Add::add`.
     #[allow(clippy::should_implement_trait)]
     pub fn add(mut self, tool: impl Tool + 'static) -> Self {
@@ -130,19 +135,15 @@ impl ToolBox {
         self
     }
 
-    /// Add a boxed [`Tool`] to the [`ToolBox`].
-    ///
-    /// # Note:
-    /// - A duplicate [`MethodDef`] (by name) overwrites the earlier route, and a
-    ///   [`Tool`] whose name already exists replaces the earlier tool in place
-    ///   (keeping its position). Stale routes from a differing method set are
-    ///   not pruned, so treat tool names as unique.
+    /// Add a boxed [`Tool`] to the [`ToolBox`]. See [`add`](Self::add) for
+    /// what happens to duplicates, and its debug panic.
     pub fn add_boxed(mut self, tool: Box<dyn Tool + Send>) -> Self {
         self.push_boxed(tool);
         self
     }
 
-    /// Push a [`Tool`] to the [`ToolBox`].
+    /// Push a [`Tool`] to the [`ToolBox`]. Like [`add`](Self::add), on a
+    /// reference.
     pub fn push(&mut self, tool: impl Tool + 'static) {
         self.push_boxed(Box::new(tool));
     }
@@ -160,7 +161,8 @@ impl ToolBox {
         self.push(Typed(tool));
     }
 
-    /// Push a boxed [`Tool`] to the [`ToolBox`].
+    /// Push a boxed [`Tool`] to the [`ToolBox`]. Like
+    /// [`add_boxed`](Self::add_boxed), on a reference.
     pub fn push_boxed(&mut self, mut tool: Box<dyn Tool + Send>) {
         // Build a route per definition. Custom methods are namespaced under
         // this box (`box__tool__method`); a server-declared def (e.g. the
@@ -209,6 +211,8 @@ impl ToolBox {
         // (and the cached prefix up to it).
         match self.tool_index.get(tool.name()) {
             Some(&index) => {
+                // Can't panic, because `tool_index` only holds the places
+                // of what was pushed to `tools`, which only grows.
                 #[allow(unused_variables)] // because of the `log` feature
                 let existing = std::mem::replace(&mut self.tools[index], tool);
                 #[cfg(feature = "log")]
@@ -233,7 +237,7 @@ impl ToolBox {
         name: &str,
     ) -> Option<&mut (dyn Tool + Send + 'static)> {
         let index = *self.tool_index.get(name)?;
-        Some(self.tools[index].as_mut())
+        Some(self.tools.get_mut(index)?.as_mut())
     }
 
     /// Names of all the [`MethodDef`]s in the [`ToolBox`].
@@ -324,7 +328,13 @@ impl ToolBox {
         Ok(unmarked(a)? == unmarked(b)?)
     }
 
-    /// Initialize all tools in the toolbox. Call this once when setting up a conversation.
+    /// Run each tool's [`on_init`](Tool::on_init). [`prepare`](Self::prepare)
+    /// calls this, and installs the definitions too.
+    ///
+    /// # Errors
+    /// If any tool's fails, with all their messages. The others still run, but
+    /// the `prompt` is put back as it was. What they started stays: call
+    /// [`teardown_tools`](Self::teardown_tools).
     pub async fn init_tools(
         &mut self,
         prompt: &mut Prompt,
@@ -356,7 +366,11 @@ impl ToolBox {
         }
     }
 
-    /// Update tool context for the current turn. Call this before each message exchange.
+    /// Run each tool's [`on_turn`](Tool::on_turn). Call this before each turn.
+    ///
+    /// # Errors
+    /// If any tool's fails, with all their messages. The others still run, but
+    /// the `prompt` is put back as it was.
     pub async fn update_turn_context(
         &mut self,
         prompt: &mut Prompt,
@@ -648,6 +662,7 @@ impl Tool for ToolBox {
             tools,
         };
 
+        // Can't panic, because it is strings and `Value`s under string keys.
         serde_json::to_value(state).unwrap()
     }
 
@@ -772,6 +787,20 @@ mod tests {
             toolbox.method_to_tool_name.keys().next().unwrap(),
             "tools__TestTool__test"
         );
+    }
+
+    /// The bug: `box2` was refused, and `café` was not, which the API refuses.
+    #[test]
+    fn a_box_has_a_name_the_api_takes() {
+        let longest = "b".repeat(128);
+        for name in ["box2", "my_box", "My-Box", "2", &longest] {
+            let toolbox = ToolBox::named(name.to_owned()).unwrap();
+            assert_eq!(toolbox.name(), name);
+        }
+        let too_long = "b".repeat(129);
+        for name in ["", "café", "a b", "a.b", "a:b", &too_long] {
+            assert!(ToolBox::named(name.to_owned()).is_err(), "{name:?}");
+        }
     }
 
     #[tokio::test]

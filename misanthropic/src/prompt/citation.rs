@@ -1,5 +1,5 @@
 //! [`Citation`]s, returned in response [`Text`] blocks when a [`Document`] or
-//! [`SearchResult`] has [citations] enabled.
+//! [`SearchResult`] has [citations] enabled, and for web search results.
 //!
 //! [`Text`]: super::message::Block::Text
 //! [`Document`]: super::message::Block::Document

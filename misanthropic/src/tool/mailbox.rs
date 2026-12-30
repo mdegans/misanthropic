@@ -146,7 +146,8 @@ impl Mailbox {
     }
 
     /// Push a [`Notification`], stamping the [`source`](Self::source). Errors
-    /// only if every consumer has dropped — see [`MailboxClosed`].
+    /// only if the consumer has dropped — see [`MailboxClosed`]. Until one
+    /// [subscribes](Self::subscribe), pushes queue without a limit.
     ///
     /// `completes` is the id of the call whose background work this reports,
     /// or [`None`] if no call started it: see [`Notification::completes`]. A

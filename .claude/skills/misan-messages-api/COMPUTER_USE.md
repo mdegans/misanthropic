@@ -10,7 +10,7 @@ typed commands, not a driver for a desktop or a browser.
   task stays inside web pages.
 
 No beta flag, but they need Claude Opus 4.8 or a Claude 5 model. Older models
-take `tool::Computer` instead (`Computer::new(1024, 768)`, `computer_20251124`,
+have no browser use, and take `tool::Computer` for a screen (`Computer::new(1024, 768)`, `computer_20251124`,
 with `Beta::ComputerUse20251124`; for Haiku 4.5
 `.version(ComputerVersion::V20250124)` with `Beta::ComputerUse20250124`), whose
 calls read as the same `Command`s.
@@ -41,6 +41,8 @@ Four rules the API or the model hold you to:
 4. **Resize screenshots yourself** to the model's image limits; coordinates come
    back in the pixels of what you sent.
 
+A backend is an ordinary `Tool` (add the `async-trait` crate to implement one):
+
 ```no_run
 use misanthropic::{
     prompt::message::{Image, MediaType},
@@ -63,7 +65,7 @@ impl Tool for Desktop {
         let command = match Command::try_from(&call) {
             Ok(Command::Known(command)) => command,
             // A newer member, or input that doesn't fit.
-            Ok(Command::Unknown { action, .. }) => {
+            Ok(Command::Other { action, .. }) => {
                 return call.result(format!("Error: can't do {action}.")).error();
             }
             Err(e) => return call.result(e.to_string()).error(),

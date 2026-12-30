@@ -17,7 +17,7 @@ use misanthropic::{
 /// with [`configure`](CommonArgs::configure).
 #[derive(ClapArgs, Debug, Clone)]
 pub struct CommonArgs {
-    /// Model: a wire id (`claude-opus-4-8`) or an alias (`opus`/`sonnet`/
+    /// Model: a wire id (`claude-opus-5-6`) or an alias (`opus`/`sonnet`/
     /// `haiku`). Unknown strings pass through as a custom model.
     #[arg(short, long)]
     pub model: Option<String>,
@@ -56,9 +56,9 @@ impl CommonArgs {
 /// through to [`Model`] (an unknown string becomes a custom model).
 fn resolve_model(s: &str) -> Model {
     match s.to_ascii_lowercase().as_str() {
-        "opus" => Id::Opus48.into(),
-        "sonnet" => Id::Sonnet46.into(),
-        "haiku" => Id::Haiku45.into(),
+        "opus" => Id::Opus56.into(),
+        "sonnet" => Id::Sonnet56.into(),
+        "haiku" => Id::Haiku55.into(),
         other => Model::from(other.to_owned()),
     }
 }

@@ -18,7 +18,45 @@
     clippy::unwrap_used
 )] // What it reads comes from the network: nothing here may panic
 use futures::{Stream, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{future::ready, sync::Arc, time::Duration};
+
+/// How many bytes one event can have, unless [`Parser::with_limit`] says
+/// otherwise: 512 MiB. A `Client` holds as much of any other answer, unless its
+/// `buffer_limit` says otherwise.
+///
+/// It is there for a server that never ends, not to be met. It is chosen by the
+/// largest thing the API can answer with, a [file] of 500 MB, whether that
+/// counts in powers of ten or of two. The largest event is far smaller: a block
+/// that comes whole, such as a fetched PDF, has to fit in the next request, and
+/// a [request] is at most 128 MB.
+///
+/// [file]: <https://platform.claude.com/docs/en/build-with-claude/files#storage-limits>
+/// [request]: <https://platform.claude.com/docs/en/api/overview#request-size-limits>
+pub const DEFAULT_LIMIT: usize = 512 * 1024 * 1024;
+
+// The largest file, with MB as the larger of what it can mean.
+static_assertions::const_assert!(DEFAULT_LIMIT > 500 * 1024 * 1024);
+
+/// An event was longer than the [`Parser`]'s limit. Nothing of it is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a server-sent event is longer than the limit of {limit} bytes")]
+#[non_exhaustive]
+pub struct TooLong {
+    /// The limit, in bytes.
+    pub limit: usize,
+}
+
+/// What can go wrong in a stream of [`events`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error<E> {
+    /// An error of the byte stream's own. What follows it is still read.
+    #[error(transparent)]
+    Stream(E),
+    /// An event was too long. The stream ends here.
+    #[error(transparent)]
+    TooLong(#[from] TooLong),
+}
 
 /// One event, as dispatched by its blank line. Not to be confused with
 /// [`stream::Event`](crate::stream::Event), which is parsed from the
@@ -44,9 +82,9 @@ pub struct Event {
 ///
 /// Chunks may split the stream anywhere, inside a character or a `\r\n` too.
 /// Invalid UTF-8 is replaced with U+FFFD. An event still unfinished when the
-/// stream ends is dropped with the parser. A line, and an event, may be of any
-/// length: cap an untrusted stream before it gets here.
-#[derive(Debug, Default)]
+/// stream ends is dropped with the parser. One that grows longer than the limit
+/// ([`DEFAULT_LIMIT`], or that of [`with_limit`](Self::with_limit)) is an error.
+#[derive(Debug)]
 pub struct Parser {
     /// The current line so far. Bytes, since a chunk can end mid-character.
     line: Vec<u8>,
@@ -56,11 +94,35 @@ pub struct Parser {
     started: bool,
     /// The event so far. The `id` outlives it.
     event: Event,
+    /// The most bytes to hold for an event.
+    limit: usize,
+    /// An event was longer than that.
+    failed: bool,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self::with_limit(DEFAULT_LIMIT)
+    }
 }
 
 impl Parser {
-    /// The [`Event`]s that `bytes` complete, in order.
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<Event> {
+    /// A parser that takes events of up to `limit` bytes: the name, the data,
+    /// the id and the unfinished line together. `usize::MAX` is no limit.
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            line: Vec::new(),
+            after_cr: false,
+            started: false,
+            event: Event::default(),
+            limit,
+            failed: false,
+        }
+    }
+
+    /// The [`Event`]s that `bytes` complete, in order. If one is [`TooLong`],
+    /// that comes last, and is all that any later call returns.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Result<Event, TooLong>> {
         let mut events = Vec::new();
         // Each piece is a line with its ending, except that the last may have
         // none yet
@@ -69,16 +131,75 @@ impl Parser {
             if std::mem::take(&mut self.after_cr) && piece == b"\n" {
                 continue;
             }
-            match piece.split_last() {
-                Some((end @ (b'\r' | b'\n'), line)) => {
-                    self.line.extend_from_slice(line);
-                    self.after_cr = *end == b'\r';
-                    events.extend(self.end_line());
-                }
-                _ => self.line.extend_from_slice(piece),
+            let (line, end) = match piece.split_last() {
+                Some((end @ (b'\r' | b'\n'), line)) => (line, Some(*end)),
+                _ => (piece, None),
+            };
+            // Before the line is copied
+            if self.failed || self.held_with(line) > self.limit {
+                let limit = self.limit;
+                *self = Self {
+                    failed: true,
+                    ..Self::with_limit(limit)
+                };
+                events.push(Err(TooLong { limit }));
+                break;
+            }
+            self.line.extend_from_slice(line);
+            if let Some(end) = end {
+                self.after_cr = end == b'\r';
+                events.extend(self.end_line().map(Ok));
             }
         }
         events
+    }
+
+    /// The [`Event`]s in a stream of byte chunks: [`events`], with this
+    /// parser's limit.
+    pub fn events<S, B, E>(
+        mut self,
+        bytes: S,
+    ) -> impl Stream<Item = Result<Event, Error<E>>>
+    where
+        S: Stream<Item = Result<B, E>>,
+        B: AsRef<[u8]>,
+    {
+        bytes
+            .fuse()
+            .flat_map(move |chunk| {
+                let events = match chunk {
+                    Ok(chunk) => self.push(chunk.as_ref()),
+                    Err(error) => {
+                        return futures::stream::iter(vec![Some(Err(
+                            Error::Stream(error),
+                        ))]);
+                    }
+                };
+                // A `None` after the error of a long event ends the stream
+                let end = events.last().is_some_and(Result::is_err);
+                let events = events
+                    .into_iter()
+                    .map(|event| Some(event.map_err(Error::from)))
+                    .chain(end.then_some(None));
+                futures::stream::iter(events.collect::<Vec<_>>())
+            })
+            .scan((), |_, event| ready(event))
+    }
+
+    /// How many bytes the event so far has, with `more` of its current line.
+    fn held_with(&self, more: &[u8]) -> usize {
+        let Event {
+            event, data, id, ..
+        } = &self.event;
+        [
+            event.len(),
+            data.len(),
+            id.len(),
+            self.line.len(),
+            more.len(),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
     }
 
     /// Read the finished line; a blank one dispatches the event.
@@ -140,27 +261,24 @@ impl Parser {
 }
 
 /// The [`Event`]s in a stream of byte chunks, such as
-/// [`reqwest::Response::bytes_stream`]. The stream's own errors pass through;
-/// parsing adds none.
-pub fn events<S, B, E>(bytes: S) -> impl Stream<Item = Result<Event, E>>
+/// [`reqwest::Response::bytes_stream`]. The stream's own errors pass through.
+/// An event of more than [`DEFAULT_LIMIT`] bytes ends it in
+/// [`Error::TooLong`]; for another limit, see [`Parser::events`].
+///
+/// A server can go on for as long as it likes with comments, or anything else
+/// that makes no event: put a time limit on the wait for one if that matters.
+pub fn events<S, B, E>(bytes: S) -> impl Stream<Item = Result<Event, Error<E>>>
 where
     S: Stream<Item = Result<B, E>>,
     B: AsRef<[u8]>,
 {
-    let mut parser = Parser::default();
-    bytes.fuse().flat_map(move |chunk| {
-        futures::stream::iter(match chunk {
-            Ok(chunk) => {
-                parser.push(chunk.as_ref()).into_iter().map(Ok).collect()
-            }
-            Err(error) => vec![Err(error)],
-        })
-    })
+    Parser::default().events(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
 
     fn message(data: &str) -> Event {
         Event {
@@ -170,8 +288,16 @@ mod tests {
         }
     }
 
-    fn read<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Vec<Event> {
-        let mut parser = Parser::default();
+    type Read = Result<Event, TooLong>;
+
+    fn read<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Vec<Read> {
+        read_with(Parser::default(), chunks)
+    }
+
+    fn read_with<'a>(
+        mut parser: Parser,
+        chunks: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Vec<Read> {
         chunks.into_iter().flat_map(|c| parser.push(c)).collect()
     }
 
@@ -180,6 +306,7 @@ mod tests {
     #[track_caller]
     fn check(wire: impl AsRef<[u8]>, expected: &[Event]) {
         let wire = wire.as_ref();
+        let expected: Vec<Read> = expected.iter().cloned().map(Ok).collect();
         assert_eq!(read([wire]), expected, "whole");
         for at in 0..=wire.len() {
             let (a, b) = wire.split_at(at);
@@ -295,8 +422,8 @@ mod tests {
     #[test]
     fn a_carriage_return_dispatches_without_waiting() {
         let mut parser = Parser::default();
-        assert_eq!(parser.push(b"data: a\r\n\r"), [message("a")]);
-        assert_eq!(parser.push(b"\ndata: b\r\r"), [message("b")]);
+        assert_eq!(parser.push(b"data: a\r\n\r"), [Ok(message("a"))]);
+        assert_eq!(parser.push(b"\ndata: b\r\r"), [Ok(message("b"))]);
     }
 
     #[test]
@@ -351,7 +478,7 @@ mod tests {
         let events = read([b"id: 1\ndata: a\n\ndata: b\n\n".as_slice()]);
         assert!(matches!(
             events.as_slice(),
-            [a, b] if Arc::ptr_eq(&a.id, &b.id)
+            [Ok(a), Ok(b)] if Arc::ptr_eq(&a.id, &b.id)
         ));
     }
 
@@ -391,6 +518,76 @@ mod tests {
         let chunks = [Ok("data: a\n\nda"), Err("reset"), Ok("ta: b\n\n")];
         let events: Vec<_> =
             events(futures::stream::iter(chunks)).collect().await;
-        assert_eq!(events, [Ok(message("a")), Err("reset"), Ok(message("b"))]);
+        let reset = Err(Error::Stream("reset"));
+        assert_eq!(events, [Ok(message("a")), reset, Ok(message("b"))]);
+    }
+
+    /// The name, the data, the id and the line all count, however the stream is
+    /// cut. What came before the long event is still read, nothing after it is.
+    #[test]
+    fn a_long_event_is_an_error() {
+        const LIMIT: usize = 20;
+        for long in [
+            // One line that never ends, and one that does
+            "data: 789012345678901",
+            "data: 789012345678901\n\ndata: b\n\n",
+            // A comment, held until its end too
+            ": 3456789012345678901\n\ndata: b\n\n",
+            // Short lines, each with the newline that is kept for it
+            "data: 1234567\ndata: 9012345\n\ndata: b\n\n",
+            &("data\n".repeat(18) + "\ndata: b\n\n"),
+            // A name or an id, with the line after it
+            "event: 1234567890\ndata: 56789\n\ndata: b\n\n",
+            "id: 1234567890\ndata: 56789\n\ndata: b\n\n",
+        ] {
+            let wire = format!("data: a\n\n{long}");
+            for size in 1..=wire.len() {
+                let chunks = wire.as_bytes().chunks(size);
+                let mut events = read_with(Parser::with_limit(LIMIT), chunks);
+                // Each later chunk gives the error again
+                events.dedup();
+                assert_eq!(
+                    events,
+                    [Ok(message("a")), Err(TooLong { limit: LIMIT })],
+                    "{long:?} in chunks of {size}"
+                );
+            }
+        }
+    }
+
+    /// The limit is for one event, not for the stream, and can be met.
+    #[test]
+    fn an_event_at_the_limit_is_read() {
+        let wire = "data: 7890\n\n: 34567890\n\n".repeat(5);
+        let events = read_with(Parser::with_limit(10), [wire.as_bytes()]);
+        assert_eq!(events, vec![Ok(message("7890")); 5]);
+    }
+
+    /// Invalid bytes grow threefold as they are replaced: that counts.
+    #[test]
+    fn replaced_bytes_count() {
+        let wire = b"data:\xFF\xFF\xFF\xFF\n\n".as_slice();
+        assert_eq!(
+            read_with(Parser::with_limit(10), [wire]),
+            [Err(TooLong { limit: 10 })]
+        );
+    }
+
+    /// The stream ends with the error, without waiting for the server.
+    #[test]
+    fn a_long_event_ends_the_stream() {
+        let first = Ok::<_, &str>("data: a\n\ndata: 78901");
+        let bytes =
+            futures::stream::iter([first]).chain(futures::stream::pending());
+        let events = Parser::with_limit(10).events(bytes).collect();
+        let error = TooLong { limit: 10 };
+        assert_eq!(
+            events.now_or_never(),
+            Some(vec![Ok(message("a")), Err(error.into())])
+        );
+        assert_eq!(
+            error.to_string(),
+            "a server-sent event is longer than the limit of 10 bytes"
+        );
     }
 }

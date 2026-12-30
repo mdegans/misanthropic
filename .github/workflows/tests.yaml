@@ -55,8 +55,9 @@ jobs:
   # tagged yet), so the gate checks both halves before anything merges:
   #
   # 1. **That a merge will release.** A PR that changes what the crates or the
-  #    misan-bashd image (bashd/, Dockerfile) ship must carry a version not yet
-  #    released, with its CHANGELOG section;
+  #    misan-bashd image (bashd/, Dockerfile, and Cargo.lock, which it builds
+  #    with) ship must carry a version not yet released, with its CHANGELOG
+  #    section;
   #    otherwise the merge ships nothing and whoever waits on it waits for a
   #    release that never comes (#168 merged at the already-published
   #    alpha.21). A PR that changes no shipped file (CI, docs, tests)
@@ -80,7 +81,7 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           SHIPPED=$(git diff --name-only "$BASE"...HEAD -- \
-            Cargo.toml \
+            Cargo.toml Cargo.lock \
             misanthropic/Cargo.toml misanthropic/src misanthropic/build.rs \
             misanthropic-derive/Cargo.toml misanthropic-derive/src \
             bashd Dockerfile)
@@ -90,7 +91,7 @@ jobs:
           fi
           echo "Shipped files changed:"; echo "$SHIPPED"
           if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-            echo "::error::This PR changes what a release ships, but v$VERSION is already released, so merging would publish nothing. Bump the workspace version (and the misanthropic-derive pin) in this PR, as a chore(release) commit does."
+            echo "::error::This PR changes what a release ships, but v$VERSION is already released, so merging would publish nothing. Bump the workspace version (and the misanthropic-derive pin) in this PR, as a chore(release) commit does. A change to Cargo.lock alone needs this too: the misan-bashd image is built from it."
             exit 1
           fi
           if ! grep -qF "## [$VERSION]" CHANGELOG.md; then
@@ -177,9 +178,9 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo test -p misanthropic --verbose --no-default-features
 
-      # `json-schema` without defaults: its impls without `langsan` (`CowStr`
-      # is a plain `Cow`) or `batch`. The per-feature loop below only tests
-      # it on top of the defaults. See `just test-no-default`.
+      # `json-schema` without defaults: its impls without `batch`. The
+      # per-feature loop below only tests it on top of the defaults. See
+      # `just test-no-default`.
       - name: Test JSON Schema Without Default Features
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -204,39 +205,15 @@ jobs:
           CHAT_BACKEND_STRICT: "1"
         run: cargo test -p chat-backend --verbose
 
-      # Test every feature individually so a missing cfg-gate can't hide
-      # behind feature unification. The list comes from the [features] table
-      # itself (the authoritative set, per CLAUDE.md) so it can't go stale.
+      # The all-features run has `langsan`, which rewrites text; this loop is
+      # where the default features, text left as it is, are tested.
       # Ubuntu only: a missing cfg-gate is not OS-specific, and this loop was
       # the long pole on every leg (Windows 39 min, macOS 20, Ubuntu 13).
       # macOS and Windows still build and run the all-features suite, which
-      # is where OS-specific breakage shows.
-      #
-      # Each feature links its own test binaries, which filled the runner's
-      # disk by the last feature: build them without debug info, and drop the
-      # crate's own artifacts when free space runs low. Not after every
-      # feature: many features (those already in `default`, plus the dev
-      # self-dependency's `log`/`chat`) build the same feature set, and a
-      # clean would throw that reuse away (~4 min on this leg).
+      # is where OS-specific breakage shows. See `just test-features`.
       - name: Test each feature individually
         if: matrix.os == 'ubuntu-latest'
-        shell: bash
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-        run: |
-          features=$(cargo metadata --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "misanthropic")
-                   | .features | keys[]' |
-            grep -vxE 'default|__skills')
-          for f in $features; do
-            echo "::group::feature: $f"
-            cargo test -p misanthropic --features "$f" || exit 1
-            # Under 4 GiB free: clear this crate's artifacts (deps stay).
-            if [ "$(df --output=avail -k . | tail -1)" -lt 4194304 ]; then
-              cargo clean -p misanthropic
-            fi
-            echo "::endgroup::"
-          done
+        run: ./features.sh
 
       # Doc-tests the agent skill files so their code blocks can't drift from
       # the public API. Runs only the doctests (the skill_docs module is doc-only).

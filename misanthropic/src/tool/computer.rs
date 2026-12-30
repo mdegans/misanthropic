@@ -112,7 +112,7 @@ pub enum ComputerToolsetVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for [computer use] ([`ServerMethodDef::ComputerToolset`]):
@@ -184,7 +184,7 @@ pub enum ComputerVersion {
     /// Any other version, by its wire `type`. A config loaded with one keeps
     /// only the parameters this crate knows.
     #[serde(untagged)]
-    Custom(Cow<'static, str>),
+    Other(Cow<'static, str>),
 }
 
 /// Configuration for the beta [computer use tool]
@@ -300,7 +300,7 @@ impl Computer {
 /// [`ComputerToolset`]'s member call or a [`Computer`]'s.
 ///
 /// A known/unknown union, like the other client-executed tools' commands. A
-/// known action with input it doesn't take is [`Unknown`](Self::Unknown) too,
+/// known action with input it doesn't take is [`Other`](Self::Other) too,
 /// so answer that with an error rather than a panic.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(any(feature = "partial-eq", test), derive(PartialEq))]
@@ -310,7 +310,7 @@ pub enum Command {
     Known(Known),
     /// An unrecognized command, kept verbatim so it round-trips. Handle it
     /// yourself or return an error to the model.
-    Unknown {
+    Other {
         /// The raw `action`: a member's name.
         action: Cow<'static, str>,
         /// The command's remaining fields.
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn what_is_no_known_command() {
         let unknown = |call: &Use| match Command::try_from(call).unwrap() {
-            Command::Unknown { action, .. } => action.into_owned(),
+            Command::Other { action, .. } => action.into_owned(),
             known => panic!("{known:?}"),
         };
         let member = |name: &'static str, input: &str| {
@@ -735,7 +735,7 @@ mod tests {
         assert!(matches!(
             def,
             ServerMethodDef::ComputerToolset(ComputerToolset {
-                version: ComputerToolsetVersion::Custom(_),
+                version: ComputerToolsetVersion::Other(_),
                 ..
             })
         ));

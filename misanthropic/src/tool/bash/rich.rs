@@ -50,7 +50,7 @@ pub struct Run {
     #[serde(default)]
     pub background: Option<bool>,
     /// Kill the command and report a timeout if it runs longer than this many
-    /// seconds.
+    /// seconds. 0 is no limit, as is leaving it out.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -63,7 +63,7 @@ pub struct Restart {}
 /// Args for `check_output`: which background job to inspect.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CheckOutput {
-    /// The id of the background job whose output so far to return.
+    /// The id of the background job whose new output to return.
     pub job: u64,
 }
 
@@ -154,11 +154,11 @@ impl RichBash {
 
 #[tool(name = "bash")]
 impl RichBash {
-    /// Run a shell command. Files persist between commands, but each gets a
-    /// fresh shell: set the variables and working directory it needs in the
-    /// command itself. For anything long-running, set `background: true` —
-    /// you'll be notified when it finishes, so you don't have to wait or
-    /// poll.
+    /// Run a shell command. Each gets a fresh shell: shell state (variables,
+    /// functions, and the working directory unless the sandbox is set to keep
+    /// it) doesn't persist between commands, so keep state in files. For
+    /// anything long-running, set `background: true` — you'll be notified when
+    /// it finishes, so you don't have to wait or poll.
     #[method]
     async fn run(
         &mut self,
@@ -185,8 +185,9 @@ impl RichBash {
         }
     }
 
-    /// Reset the session: stop all background jobs and return to the default
-    /// working directory.
+    /// Reset the session: stop all background jobs and whatever else your
+    /// commands left running (except what you started with `setsid`), and
+    /// return to the default working directory.
     #[method]
     async fn restart(&mut self, _args: Restart) -> Result<Content, Content> {
         match self.sandbox.restart().await {
@@ -195,8 +196,10 @@ impl RichBash {
         }
     }
 
-    /// Get a background job's output so far. You're notified automatically when
-    /// the job finishes, so use this only to peek at a still-running job.
+    /// Get what a background job has written since you last checked it (the
+    /// first time: all of it so far). Earlier output is not repeated. You're
+    /// notified automatically when the job finishes, so use this only to peek
+    /// at a still-running job.
     #[method]
     async fn check_output(
         &mut self,
@@ -421,6 +424,34 @@ mod tests {
                 "bash__run"
             ]
         );
+    }
+
+    /// What the model reads before it relies on a variable it set.
+    #[test]
+    fn run_says_that_shell_state_is_lost() {
+        let defs = RichBash::new(Fake::default()).definitions();
+        let run = defs.iter().find(|def| def.name() == "bash__run").unwrap();
+        let run = serde_json::to_value(run).unwrap();
+        let description = run["description"].as_str().unwrap();
+        assert!(
+            description.contains("doesn't persist between commands"),
+            "{description}"
+        );
+        assert!(description.contains("keep state in files"));
+    }
+
+    /// The bug: `check_output` promised the output so far, and gives only what
+    /// is new, so a model took the rest for lost.
+    #[test]
+    fn check_output_says_that_it_is_only_what_is_new() {
+        let defs = RichBash::new(Fake::default()).definitions();
+        let check = defs.iter().find(|def| def.name() == "bash__check_output");
+        let check = serde_json::to_value(check.unwrap()).unwrap();
+        let description = check["description"].as_str().unwrap();
+        assert!(description.contains("since you last"), "{description}");
+        assert!(description.contains("not repeated"), "{description}");
+        let job = &check["input_schema"]["properties"]["job"]["description"];
+        assert!(job.as_str().unwrap().contains("new output"), "{job}");
     }
 
     #[tokio::test]

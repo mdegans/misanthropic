@@ -5,14 +5,15 @@
 //! here so each backend keeps only its own tool-specific error strings and
 //! directory presentation.
 //!
-//! Everything here is pure (no I/O, no async): each function takes an
+//! All but [`symlink_below`] is pure (no I/O, no async): each function takes an
 //! already-read string or a path and returns plain data, leaving the typed
 //! errors and trained, model-facing strings to the caller.
 
 use std::path::{Component, Path, PathBuf};
 
 /// Map a model-supplied `path` onto `root`, returning `None` if it would escape
-/// the jail (via `..`, an absolute path, or a virtual-root lookalike).
+/// the jail (via `..`, an absolute path, or a virtual-root lookalike). This is
+/// by the text of the path alone: see [`symlink_below`] for the rest.
 ///
 /// `virtual_root` is the wire root the model addresses files under when the
 /// tool uses one (the memory tool's `/memories`); pass `None` when paths are
@@ -46,6 +47,32 @@ pub(crate) fn resolve_jailed(
         .components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
         .then(|| root.join(rel))
+}
+
+/// The first symbolic link on the way from `root` to `path`, `path` itself
+/// included, whether it leads anywhere or not. `root` may be one, or be under
+/// one: it is the caller's. `None` if `path` is not under it.
+///
+/// Whoever else writes below `root` can put a link there right after this has
+/// looked.
+pub(crate) async fn symlink_below(
+    root: &Path,
+    path: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    let mut at = root.to_path_buf();
+    for part in path.strip_prefix(root).unwrap_or(Path::new("")) {
+        at.push(part);
+        match tokio::fs::symlink_metadata(&at).await {
+            Ok(meta) if meta.is_symlink() => return Ok(Some(at)),
+            Ok(_) => {}
+            // Then there is nothing below it either.
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 /// Render `content` with 6-wide, right-aligned, 1-indexed line numbers and a
@@ -127,9 +154,18 @@ pub(crate) fn with_line_numbers_capped(
 /// None (`[]`), unique (one entry), or ambiguous (several) drives the caller's
 /// `str_replace` branch and its error message.
 pub(crate) fn match_lines(content: &str, needle: &str) -> Vec<usize> {
+    let mut breaks = content.match_indices('\n').map(|(at, _)| at).peekable();
+    let mut line = 1;
     content
         .match_indices(needle)
-        .map(|(offset, _)| content[..offset].matches('\n').count() + 1)
+        .map(|(offset, _)| {
+            // One pass over the file for all matches, which may be as many as
+            // it has characters.
+            while breaks.next_if(|at| *at < offset).is_some() {
+                line += 1;
+            }
+            line
+        })
         .collect()
 }
 
@@ -145,8 +181,8 @@ pub(crate) fn insert_after(
 ) -> Option<String> {
     let insert_line = usize::try_from(insert_line).ok()?;
     let lines: Vec<&str> = content.split_inclusive('\n').collect();
-    let before = lines.get(..insert_line)?.concat();
-    let after = &content[before.len()..];
+    let (before, after) = lines.split_at_checked(insert_line)?;
+    let (before, after) = (before.concat(), after.concat());
 
     let ending = match lines.first() {
         Some(line) if line.ends_with("\r\n") => "\r\n",
@@ -163,7 +199,7 @@ pub(crate) fn insert_after(
 }
 
 /// Why a call to one of a tool's own commands (`names`) didn't parse as `K`,
-/// from the fields its `Unknown` arm kept. `None` if `command` isn't one, so
+/// from the fields its `Other` arm kept. `None` if `command` isn't one, so
 /// that only such a command is called unsupported.
 pub(crate) fn malformed<K: serde::de::DeserializeOwned>(
     names: &[&str],
@@ -290,6 +326,20 @@ mod tests {
         assert_eq!(match_lines("dup\ndup\nx\n", "dup"), vec![1, 2]);
         assert_eq!(match_lines("a\nb\nc\n", "b"), vec![2]);
         assert!(match_lines("a\nb\n", "zzz").is_empty());
+        assert_eq!(match_lines("é\né é\n", "é"), vec![1, 2, 2]);
+        assert_eq!(match_lines("a\n\nb", "\n"), vec![1, 2]);
+    }
+
+    /// The bug: the lines before each match were counted anew, so a text that
+    /// is on every line took time by the square of the file's length.
+    #[test]
+    fn match_lines_takes_one_pass() {
+        let n = 1_000_000;
+        let lines = match_lines(&"a\n".repeat(n), "a");
+        assert_eq!((lines.len(), lines.last()), (n, Some(&n)));
+        let listed = crate::tool::list_lines(&lines);
+        assert!(listed.ends_with("99, 100 and 999900 more"), "{listed}");
+        assert_eq!(crate::tool::list_lines(&[1, 3]), "1, 3");
     }
 
     #[test]

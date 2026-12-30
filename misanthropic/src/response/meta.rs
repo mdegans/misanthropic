@@ -62,7 +62,7 @@ pub struct Meta {
 }
 
 impl Meta {
-    /// Leave out every id that quotes the credential: none is one.
+    /// Leave out every id that quotes a secret that was `sent`: none is one.
     pub(crate) fn leave_out(&mut self, sent: &crate::key::Sent) {
         let quoted = || Cow::Borrowed(crate::key::Sent::QUOTED);
         for id in [&mut self.request_id, &mut self.organization_id] {

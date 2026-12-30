@@ -2,10 +2,11 @@
 //! [cache prefix](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching).
 //!
 //! The Anthropic prompt cache is keyed on the prefix: `tools` → `system` →
-//! `messages`, in that order.  Mutating any field that participates in the
-//! prefix (tools, system, tool_choice, thinking, model) after a cache entry
-//! has been written silently invalidates the cache and turns every subsequent
-//! request into a full-price cache *write* instead of a cheap *read*.
+//! `messages`, in that order. Mutating any field that participates in the
+//! prefix (tools, system, tool_choice, thinking, output_config, model, speed)
+//! after a cache entry has been written silently invalidates the cache and
+//! turns every subsequent request into a full-price cache *write* instead of a
+//! cheap *read*.
 //!
 //! [`CachedPrompt`] makes this class of bug a compile error: the inner
 //! [`Prompt`] is private, and only operations that preserve the cache prefix
@@ -54,12 +55,13 @@
 //!
 //! | Field | Invalidates |
 //! |---|---|
-//! | `tools` / `methods` | Everything |
+//! | `tools` | Everything |
 //! | `system` | System + messages cache |
 //! | `tool_choice` | Messages cache |
-//! | `thinking` | Messages cache |
+//! | `thinking` | Messages cache; on some models everything |
+//! | `output_config` | Messages cache; on some models everything |
 //! | `model` | Everything (different model = different cache) |
-//! | `speed` | Everything (as for `model`) |
+//! | `speed` | System + messages cache |
 //!
 //! A [message thread] fixes most of these too. [`Prompt::on_thread`] works on
 //! a [`CachedPrompt`] as it is, and returns the request to send; turn on
@@ -153,14 +155,7 @@ use super::{CacheError, Diagnostics, Message, Prompt, TurnOrderError};
 ///
 /// # Why `From` does not add a breakpoint
 ///
-/// An earlier design made `From<Prompt>` call [`Prompt::cache`] under the
-/// hood. That turned `.into()` into a subtle footgun: a caller who had
-/// already placed an explicit 1-hour marker (via `.cache_1h()` or an inline
-/// `cache_control`) and then wrote `.into()` would silently have that marker
-/// overwritten with a default 5-minute one — producing an Anthropic-side
-/// "`ttl='1h' ... must not come after ttl='5m'`" error at submit time.
-///
-/// The current design splits the two intents apart:
+/// A conversion shouldn't change what is sent, so the two intents are apart:
 ///
 /// - **Freeze, don't mark**: `Prompt::into()` / `CachedPrompt::from(prompt)`.
 ///   Exactly preserves whatever `cache_control` markers the caller placed.
@@ -253,13 +248,14 @@ impl CachedPrompt {
 impl CachedPrompt {
     /// Append a [`Message`] to the conversation.
     ///
-    /// This is always cache-safe: new messages are appended after the prefix,
-    /// and the API's 20-block lookback finds earlier cache entries.
+    /// This is always cache-safe: new messages are appended after the prefix.
+    /// The API's lookback finds an earlier cache entry within 20 blocks of a
+    /// breakpoint, so add one ([`cache`](Self::cache)) at least that often.
     ///
     /// # Errors
     ///
-    /// Returns [`TurnOrderError`] if the turn order would be violated
-    /// (consecutive same-role turns, or a misplaced system turn).
+    /// [`TurnOrderError`] if the message can't go here, as for
+    /// [`Prompt::push_message`]; the prompt is unchanged.
     pub fn push_message<M>(
         &mut self,
         message: M,
@@ -322,12 +318,14 @@ impl CachedPrompt {
     /// 4-marker budget by evicting older message-level breakpoints.
     ///
     /// The window lands on indices `[len-1, len-3, …, len-1 - 2(n-1)]`,
-    /// skipping any position that would fall before message 0. The 2-step
-    /// spacing matches the typical "push assistant + push user_results
-    /// per round" cadence: when this method is called again after another
-    /// such pair is pushed, the new `len-1 - 2k` aligns with the previous
-    /// call's `len-1 - 2(k-1)`, so an already-marked message gets re-marked
-    /// (a no-op when present) rather than the marker jumping role.
+    /// skipping any position that would fall before message 0. A message that
+    /// takes no marker passes its place to the one before it, as in
+    /// [`Prompt::cache_windowed`]. The 2-step spacing matches the typical "push
+    /// assistant + push user_results per round" cadence: when this method is
+    /// called again after another such pair is pushed, the new `len-1 - 2k`
+    /// aligns with the previous call's `len-1 - 2(k-1)`, so an already-marked
+    /// message gets re-marked (a no-op when present) rather than the marker
+    /// jumping role.
     ///
     /// This pins the rolling window to the role of the trailing message at
     /// the *first* call's marker site. Subsequent calls in the same cadence
@@ -343,16 +341,16 @@ impl CachedPrompt {
     /// window gets what is left, newest position first, and older
     /// message-level markers are evicted to fit.
     ///
-    /// A position already carrying a `cache_control` marker is left alone
-    /// (its existing TTL is preserved); only freshly marked positions take
-    /// the requested `cache_control`.
+    /// A position already carrying a `cache_control` marker at its end is left
+    /// alone (its existing TTL is preserved); only freshly marked positions
+    /// take the requested `cache_control`.
     ///
     /// # Typical usage
     ///
-    /// Call [`cache`] once after building the initial prompt to mark the
-    /// `tools` / `system` prefix, then `cache_windowed(2)` after each
-    /// tool-use round. With 1 prefix marker + 2 message markers this fits
-    /// inside the 4-budget with one slot left over.
+    /// Call [`cache`] once, before adding messages, to mark the `tools` /
+    /// `system` prefix, then `cache_windowed(2)` after each tool-use round.
+    /// With 1 prefix marker + 2 message markers this fits inside the 4-budget
+    /// with one slot left over.
     ///
     /// Uses the default 5-minute ephemeral TTL. For 1-hour TTL use
     /// [`cache_windowed_1h`](CachedPrompt::cache_windowed_1h), or pass
@@ -497,7 +495,7 @@ impl CachedPrompt {
 /// `Deref` provides read-only access to all [`Prompt`] fields.
 ///
 /// There is intentionally **no** `DerefMut` — preventing direct mutation of
-/// cache-prefix fields like `tool_choice` and `methods`.
+/// cache-prefix fields like `tool_choice` and `tools`.
 impl Deref for CachedPrompt {
     type Target = Prompt;
 

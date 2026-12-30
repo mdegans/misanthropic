@@ -8,7 +8,8 @@
 //! constrained ([`TurnOrderError`]: must follow a user turn, can't open the
 //! conversation); the demo exercises rejected cases offline. Never place
 //! untrusted content in a system turn — use [`tool::Result`] blocks instead.
-//! Available on [Opus 4.8] and later. See [the docs] for the rest.
+//! For [Opus 4.8] and the Claude 5 models, but not Sonnet 5, which ignores the
+//! turn without an error. See [the docs] for the rest.
 //!
 //! ```sh
 //! cargo run --features client --example mid_conversation_system

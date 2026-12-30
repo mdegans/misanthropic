@@ -2,8 +2,10 @@
 //! of code generic over one, plus [`Reply`] builders for the canned
 //! [`response::Message`]s it hands back.
 //!
-//! Every [`send`](Transport::send) is recorded as the JSON that would have
-//! hit the wire, in call order, and answered from a FIFO script of
+//! Needs the `mock` feature.
+//!
+//! Every [`send`](Transport::send) is recorded as the JSON the prompt
+//! serializes to, in call order, and answered from a FIFO script of
 //! [`Outcome`]s — falling back to a closure, if one was given with
 //! [`MockTransport::with`]. An exhausted script with no fallback **panics**:
 //! a missing reply is a bug in the test, and an error could be swallowed by
@@ -27,12 +29,12 @@
 //! assert_eq!(reply.usage.cache_read_input_tokens, Some(100));
 //! assert!(mock.send(&prompt).await?.tool_use().is_some());
 //! let err = mock.send(&prompt).await.unwrap_err();
+//! assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(3)));
 //! assert!(matches!(
 //!     err,
-//!     misanthropic::client::Error::Anthropic(AnthropicError::Overloaded {
-//!         retry_after: Some(3),
-//!         ..
-//!     })
+//!     misanthropic::client::Error::Anthropic(
+//!         AnthropicError::Overloaded { .. }
+//!     )
 //! ));
 //!
 //! assert_eq!(mock.len(), 3);
@@ -69,12 +71,13 @@ type Responder<P> = Box<dyn Fn(&P) -> Outcome + Send + Sync>;
 ///
 /// `P` is the prompt type served — [`Prompt`] by default, or
 /// [`CachedPrompt`](crate::CachedPrompt). Share one between tasks by
-/// reference or through an [`Arc`](std::sync::Arc); both satisfy
-/// `T: Transport<P>`.
+/// reference, or through an [`Arc`](std::sync::Arc), which is a
+/// [`Transport`] too. Its [`models`](Transport::models) are always empty.
 ///
-/// It records what the API would get, the token of an
-/// [`McpServer`](tool::McpServer) in the clear included: give a test a made-up
-/// one, or don't print [`requests`](Self::requests). ([`Debug`] shows none.)
+/// It records a prompt as it serializes, not all that a
+/// [`Client`](crate::Client) would send: `stream` is as the prompt has it,
+/// and the token of an [`McpServer`](tool::McpServer) is left out, unless it
+/// is [`serialized`](crate::key::Token::serialized).
 pub struct MockTransport<P = Prompt> {
     script: Mutex<VecDeque<Outcome>>,
     responder: Option<Responder<P>>,
@@ -246,12 +249,12 @@ impl<P> MockTransport<P> {
         self
     }
 
-    /// Every request so far, as wire JSON, in the order the sends started.
+    /// Every request so far, as JSON, in the order the sends started.
     pub fn requests(&self) -> Vec<serde_json::Value> {
         lock(&self.requests).clone()
     }
 
-    /// The most recent request, as wire JSON.
+    /// The most recent request, as JSON.
     pub fn last(&self) -> Option<serde_json::Value> {
         lock(&self.requests).last().cloned()
     }
@@ -386,7 +389,7 @@ pub struct Reply {
 }
 
 /// A reply of `text`, stopping at [`EndTurn`](StopReason::EndTurn).
-pub fn text(text: impl Into<crate::CowStr>) -> Reply {
+pub fn text(text: impl Into<crate::Text>) -> Reply {
     message(
         response::Message::builder(
             model::Model::default(),
@@ -419,7 +422,7 @@ pub fn refusal(
 
 /// A reply of `partial` text, cut off at
 /// [`MaxTokens`](StopReason::MaxTokens).
-pub fn max_tokens(partial: impl Into<crate::CowStr>) -> Reply {
+pub fn max_tokens(partial: impl Into<crate::Text>) -> Reply {
     text(partial).stop_reason(StopReason::MaxTokens)
 }
 
@@ -435,35 +438,31 @@ pub fn error(error: impl Into<client::Error>) -> Outcome {
     Outcome::Error(error.into())
 }
 
-/// A scripted failure as the [`Client`](crate::Client) reports a non-OK
-/// `status` response: the [`AnthropicError`] variant the API sends for
-/// it, carrying `retry_after` (seconds); any other status becomes
-/// [`AnthropicError::Unknown`] with the status as its code.
+/// A scripted failure with the [`AnthropicError`] variant the API sends for
+/// `status`, carrying `retry_after` (seconds): for 400, 401, 402, 403, 404,
+/// 409, 413, 429, 500, 504 and 529. Any other status becomes
+/// [`AnthropicError::Other`] with the status as its code.
 pub fn http_error(status: u16, retry_after: Option<u32>) -> Outcome {
     let message = format!("mock HTTP {status}");
     let mut info = Box::<ErrorInfo>::default();
-    if !matches!(status, 429 | 529) {
-        info.retry_after = retry_after;
+    info.retry_after = retry_after;
+    // These two kinds don't imply their status.
+    if matches!(status, 402 | 504) {
+        info.status = std::num::NonZeroU16::new(status);
     }
     error(match status {
         400 => AnthropicError::InvalidRequest { message, info },
         401 => AnthropicError::Authentication { message, info },
+        402 => AnthropicError::Billing { message, info },
         403 => AnthropicError::Permission { message, info },
         404 => AnthropicError::NotFound { message, info },
         409 => AnthropicError::Conflict { message, info },
         413 => AnthropicError::RequestTooLarge { message, info },
-        429 => AnthropicError::RateLimit {
-            message,
-            retry_after,
-            info,
-        },
+        429 => AnthropicError::RateLimit { message, info },
         500 => AnthropicError::API { message, info },
-        529 => AnthropicError::Overloaded {
-            message,
-            retry_after,
-            info,
-        },
-        code => AnthropicError::Unknown {
+        504 => AnthropicError::Timeout { message, info },
+        529 => AnthropicError::Overloaded { message, info },
+        code => AnthropicError::Other {
             code: std::num::NonZeroU16::new(code),
             message,
             info,
@@ -484,7 +483,7 @@ fn empty() -> Reply {
 
 impl Reply {
     /// Append a text block.
-    pub fn text(mut self, text: impl Into<crate::CowStr>) -> Self {
+    pub fn text(mut self, text: impl Into<crate::Text>) -> Self {
         self.message.inner.content.push(text.into());
         self
     }
@@ -727,16 +726,43 @@ mod tests {
         assert_eq!(overloaded.status().map(|s| s.get()), Some(529));
         assert_eq!(overloaded.retry_after(), None);
 
-        // No variant for 502: the status survives on `Unknown`.
+        // No variant for 502: the status survives on `Other`.
         let gateway = anthropic(block_on(mock.send(&prompt("c"))).unwrap_err());
         assert_eq!(gateway.status().map(|s| s.get()), Some(502));
         let second = std::time::Duration::from_secs(1);
         assert_eq!(gateway.retry_after(), Some(second));
-        assert!(matches!(gateway, AnthropicError::Unknown { .. }));
+        assert!(matches!(gateway, AnthropicError::Other { .. }));
 
         let bad = anthropic(block_on(mock.send(&prompt("d"))).unwrap_err());
         assert_eq!(bad.status().map(|s| s.get()), Some(400));
         assert_eq!(mock.len(), 4, "failed sends are recorded too");
+    }
+
+    /// The bug: 402 and 504 were an `Other`, where a client has kinds for them.
+    #[test]
+    fn http_errors_are_of_the_kind_a_client_gives() {
+        for (status, kind) in [
+            (400, "invalid_request_error"),
+            (401, "authentication_error"),
+            (402, "billing_error"),
+            (403, "permission_error"),
+            (404, "not_found_error"),
+            (409, "conflict_error"),
+            (413, "request_too_large"),
+            (429, "rate_limit_error"),
+            (500, "api_error"),
+            (504, "timeout_error"),
+            (529, "overloaded_error"),
+        ] {
+            let mock = MockTransport::new().then(http_error(status, None));
+            match block_on(mock.send(&prompt("a"))).unwrap_err() {
+                client::Error::Anthropic(error) => {
+                    assert_eq!(error.kind(), kind);
+                    assert_eq!(error.status().map(|s| s.get()), Some(status));
+                }
+                other => panic!("expected an AnthropicError, got {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -30,9 +30,12 @@ skill.
 
 ```toml
 [dependencies]
-misanthropic = "1.0.0-alpha.2"
+misanthropic = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-futures = "0.3"  # needed for TryStreamExt, StreamExt
+futures = "0.3" # for `TryStreamExt`
+# For tool arguments and structured output:
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
 ```
 
 ## Quick start — streaming text
@@ -57,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stream = client
         .stream(
             Prompt::default()
-                .model(Id::Sonnet46)
+                .model(Id::Sonnet56)
                 .system("You are a helpful assistant.")
                 .add_message((Role::User, "Write a haiku about Rust."))?,
         )
@@ -73,11 +76,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-> **Note:** there is no `filter_rate_limit` combinator. Rate limiting is
-> applied *before* the request is sent (a token bucket inside the `Client`),
-> so the stream you receive does not normally carry transient
-> `RateLimit`/`Overloaded` events to filter out. Handle any error item the
-> stream yields like any other `Result::Err`.
+**`.text()` doesn't say why the model stopped.** A reply cut off at
+`max_tokens`, or refused, ends like a whole one. Where that matters, use
+`.with_message()` (below) and check the message's `stop_reason`. Thinking counts
+toward `max_tokens`, and newer models think by default: leave room for it.
+
+The client doesn't retry. A request that is refused (a rate limit, say) is an
+error of `client.stream(…)` itself; the API can also send an error, such as
+`Overloaded`, partway through the stream.
 
 ## Print tokens as they arrive
 
@@ -85,16 +91,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 use futures::TryStreamExt;
 use misanthropic::{Id, Client, Prompt, prompt::message::Role, stream::FilterExt};
 
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-// Read the key from a file, never from an environment variable.
-let mut key = std::fs::read_to_string("api.key")?;
-key.truncate(key.trim_end().len()); // drop the trailing newline
-let client = Client::new(key)?;
-
+# async fn run(client: Client) -> Result<(), Box<dyn std::error::Error>> {
 let stream = client
     .stream(
         Prompt::default()
-            .model(Id::Sonnet46)
+            .model(Id::Sonnet56)
             .add_message((Role::User, "Tell me a joke."))?,
     )
     .await?
@@ -109,39 +110,6 @@ let full: String = stream
     .try_collect()
     .await?;
 println!(); // final newline
-# Ok(())
-# }
-```
-
-## Using `json!` for the request
-
-`Client::stream` accepts anything `Serialize`:
-
-```no_run
-use futures::TryStreamExt;
-use misanthropic::{Client, json, prompt::message::Role, stream::FilterExt};
-
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-// Read the key from a file, never from an environment variable.
-let mut key = std::fs::read_to_string("api.key")?;
-key.truncate(key.trim_end().len()); // drop the trailing newline
-let client = Client::new(key)?;
-
-let stream = client
-    .stream(json!({
-        "model": "claude-sonnet-4-6",
-        "max_tokens": 4096,
-        "system": "You are a website generator.",
-        "messages": [{
-            "role": Role::User,
-            "content": "Build me a landing page for a coffee shop.",
-        }],
-    }))
-    .await?
-    .text();
-
-let html: String = stream.try_collect().await?;
-std::fs::write("output.html", &html)?;
 # Ok(())
 # }
 ```
@@ -164,27 +132,9 @@ the methods compose by chaining.
 | `.deny_unknown()` | `Stream<Result<Event, Error>>` | Ends the stream with `Error::Unknown` at the first thing this crate would keep without understanding. Put it *before* `with_message`. |
 | `.json_items::<T>()` | `Stream<Result<T, Error>>` | Typed `with_json`: each element deserialized to `T`. Pair with `structured_output::<Items<T>>()`. |
 
-### Chaining
-
-```rust
-# use misanthropic::stream::FilterExt;
-# fn f(stream: impl misanthropic::stream::FilterExt) {
-// Only text pieces:
-let text_stream = stream.text();
-# }
-```
-
-```rust
-# use misanthropic::stream::FilterExt;
-# fn f(stream: impl misanthropic::stream::FilterExt) {
-// Assembled tool-use events (for display — see "Streaming with tool use"):
-let events = stream.with_tool_use();
-# }
-```
-
-Errors pass through every combinator. A stream that ends before `message_stop`
-ends with `Error::Unfinished`, so collecting `.text()` never passes half an
-answer for a whole one.
+Errors pass through every combinator. A stream that breaks off before
+`message_stop` ends with `Error::Unfinished`, so collecting `.text()` fails too
+when the connection is lost.
 
 ### Types newer than the crate
 
@@ -244,10 +194,7 @@ let events = Stream::replay(include_str!(
 
 ## Raw event types (`stream::Event`)
 
-Every `Event` variant, shown as a `match`. `Event` is `#[non_exhaustive]`, so
-outside the crate a `_` arm is required; the **drift guard** is the unit test
-`skill_docs::tests`, which fails when an `Event` variant (a new server event, say)
-isn't named in this list.
+Every `Event` (`#[non_exhaustive]`, hence the `_` arm):
 
 ```rust
 use misanthropic::stream::Event;
@@ -276,9 +223,7 @@ match event {
 
 ## Delta types (`stream::Delta`)
 
-A `match` over every `Delta` kind (`#[non_exhaustive]`, hence the `_` arm) —
-also drift-guarded by `skill_docs::tests`, so a new delta kind (Anthropic adds
-these over time) fails the tests until it is documented here.
+Every `Delta` (`#[non_exhaustive]` too):
 
 ```rust
 use misanthropic::stream::Delta;
@@ -288,7 +233,8 @@ use misanthropic::stream::Delta;
 match delta {
     Delta::Text { text } => {}                    // text content
     Delta::Json { partial_json } => {}            // tool input JSON fragment
-    // Extended thinking (Sonnet 3.7+). With `Beta::ThinkingTokenCount`,
+    // Thinking. The text is empty on newer models, unless asked for with
+    // `ThinkingDisplay::Summarized`. With `Beta::ThinkingTokenCount`,
     // `delta.estimated_tokens()` shows progress while there is no text.
     Delta::Thought { thinking, signature, .. } => {}
     Delta::RedactedThought { signature } => {}
@@ -303,9 +249,7 @@ match delta {
 
 ## Stream error types (`stream::Error`)
 
-Errors carry the offending SSE event for context where applicable. Every
-variant, as a `match` (`#[non_exhaustive]`, hence the `_` arm; `skill_docs::tests`
-fails until a new variant is named here):
+Every `Error` (`#[non_exhaustive]` too):
 
 ```rust
 use misanthropic::stream::Error;
@@ -320,6 +264,7 @@ match error {
     Error::Delta { error } => {}                    // a delta could not be applied
     Error::JsonAssembly { message, index } => {}    // with_json(): bad element or truncated block
     Error::Unfinished => {}                         // it ended before message_stop: cut short
+    Error::TooLong { error } => {}                  // one event over the limit of error.limit bytes
     Error::Unknown { error } => {}                  // deny_unknown(): what it was, by name
     _ => {}                                         // #[non_exhaustive]
 }
@@ -374,15 +319,11 @@ impl Calculator {
     }
 }
 
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-// Read the key from a file, never from an environment variable.
-let mut key = std::fs::read_to_string("api.key")?;
-key.truncate(key.trim_end().len()); // drop the trailing newline
-let client = Client::new(key)?;
+# async fn run(client: Client) -> Result<(), Box<dyn std::error::Error>> {
 let mut calculator = Calculator;
 
 let mut chat = Prompt::default()
-    .model(Id::Sonnet46)
+    .model(Id::Sonnet56)
     .add_message((Role::User, "What is 123 * 456?"))?;
 
 for definition in calculator.definitions() {
@@ -436,12 +377,7 @@ stream while still processing events as they arrive:
 use futures::TryStreamExt;
 use misanthropic::{stream::{Event, FilterExt}, Client, Prompt, prompt::message::Role};
 
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-// Read the key from a file, never from an environment variable.
-let mut key = std::fs::read_to_string("api.key")?;
-key.truncate(key.trim_end().len()); // drop the trailing newline
-let client = Client::new(key)?;
-
+# async fn run(client: Client) -> Result<(), Box<dyn std::error::Error>> {
 let stream = client
     .stream(Prompt::default().add_message((Role::User, "Hello!"))?)
     .await?
@@ -488,14 +424,9 @@ struct Fact {
     confidence: String,
 }
 
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-// Read the key from a file, never from an environment variable.
-let mut key = std::fs::read_to_string("api.key")?;
-key.truncate(key.trim_end().len()); // drop the trailing newline
-let client = Client::new(key)?;
-
+# async fn run(client: Client) -> Result<(), Box<dyn std::error::Error>> {
 let prompt = Prompt::default()
-    .model(Id::Haiku45)
+    .model(Id::Haiku55)
     .structured_output::<Items<Fact>>()
     .add_message((Role::User, "Three facts about crabs."))?;
 
@@ -524,16 +455,19 @@ response `bytes_stream()` with `misanthropic::sse::events`. The `Stream` type
 implements `futures::Stream` and handles SSE parsing, per-event JSON
 deserialization, and error extraction automatically.
 
+One event can have 512 MiB (`sse::DEFAULT_LIMIT`), which no answer of
+Anthropic's reaches. A longer one, from a server that never ends it, ends the
+stream in `Error::TooLong`. `Client::buffer_limit(bytes)` changes that, to take
+less from a server you don't trust. It is also the limit on an answer that isn't
+streamed.
+
 ## Key design notes
 
-- **`Stream` is `Send`** — it can be moved across tasks.
-- **Rate limiting** is applied *before* the request (a client-side token
-  bucket); there is no in-stream rate-limit filter to apply.
-- **`FilterExt`** is auto-implemented for any
-  `Stream<Item = Result<Event, Error>> + Sized + Send`, so combinators chain.
-- **Error items in the stream** are Anthropic API errors delivered via SSE,
-  carrying the raw `sse::Event`. HTTP-level errors are returned
-  from `client.stream()` itself, before the stream begins.
-- **Owned data, no lifetimes** — `Delta`, assembled `Message`/`tool::Use`, and
-  the other public types own their data and carry no lifetime parameter, so
-  they are already `'static`. There is no `.into_static()` to call.
+- **`Stream` is `Send`**, and `Delta`, `Message` and `tool::Use` own their data,
+  so all of them can go to another task.
+- **`stream.meta()`** has the `request_id` to quote to support, and the rate
+  limits. Call it before a combinator takes the stream.
+- **Raw JSON** works in place of a `Prompt`: `Client::stream` takes anything
+  `Serialize`.
+- **Examples**, in `misanthropic/examples/`: `website_wizard` and
+  `triage_stream`.

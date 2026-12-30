@@ -12,20 +12,17 @@ is a ready-made filesystem backend, jailed to a working directory — any file
 type (no extension allowlist, unlike the markdown-jailed memory backend):
 
 ```no_run
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+# async fn run(client: misanthropic::Client) -> Result<(), Box<dyn std::error::Error>> {
 use misanthropic::{
-    Client, Prompt,
+    Id, Prompt,
     prompt::message::{Role, UserMessage},
     tool::{TextEditor, Tool, text_editor::FsEditorBackend},
 };
 
-// Read the key from a file, never from an environment variable.
-let mut key = std::fs::read_to_string("api.key")?;
-key.truncate(key.trim_end().len()); // drop the trailing newline
-let client = Client::new(key)?;
 let mut editor = FsEditorBackend::new("./workspace").await?; // jailed to dir
 
 let mut chat = Prompt::default()
+    .model(Id::Sonnet56)
     .add_tool(TextEditor::latest())                   // predefined, no schema
     .add_message((Role::User, "Fix the syntax error in primes.py."))?;
 
@@ -50,12 +47,15 @@ println!("{}", answer.inner.content);
 ```
 
 The model's `tool_use` input deserializes into a typed `text_editor::Command`
-(`view`/`create`/`str_replace`/`insert`, plus an `Unknown` catch-all — e.g. the
+(`view`/`create`/`str_replace`/`insert`, plus an `Other` catch-all — e.g. the
 `undo_edit` of an older version, dropped from `text_editor_20250728`, still
 round-trips). `FsEditorBackend` handles dispatch for you; implement `Tool`
 yourself to edit a different store. Optional truncation of large `view`s:
 `FsEditorBackend::new(dir).await?.with_max_characters(10_000)` (also advertised
-on the definition as `max_characters`).
+on the definition as `max_characters`). It follows no symbolic link below the
+directory (`EditorError::Symlink`), which holds against the model, but not against
+another program that writes there at the same moment, such as a shell you give the
+model.
 
 Like the memory backend, it drops into a `ToolBox`: the box installs the
 predefined def and routes the bare `"str_replace_based_edit_tool"` `tool_use`

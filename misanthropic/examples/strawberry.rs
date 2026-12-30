@@ -138,9 +138,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         chat.push_message(message)?;
         println!("{}", chat.markdown_verbose().unwrap());
     } else {
-        // Just print the message content. The response `Message` contains the
-        // `request::Message` with a `Role` and `Content`. The message can also
-        // be printed directly, but this will include the `Role` header.
+        // Just print the message content. The response `Message` contains a
+        // `prompt::AssistantMessage` with a role and `Content`. The message can
+        // also be printed directly, but this will include the role's header.
         println!("{}", message.inner.content);
     }
 

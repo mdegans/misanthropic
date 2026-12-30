@@ -185,6 +185,7 @@ impl Prompt {
         // Every field by name: a new one must be classified here. Only what
         // the API takes from the `Create` request alone is left out.
         Self {
+            // In range: `last_reply` is an index, so this is at most the length.
             messages: self.messages[last_reply + 1..].to_vec(),
             system: None,
             tools: None,

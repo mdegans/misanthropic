@@ -397,7 +397,30 @@ async fn an_echoed_credential_is_left_out() {
         }
     }
     let logged = LOGGED.lock().unwrap();
-    assert!(logged.contains("[left out: it quotes the credential]"));
+    assert!(logged.contains("[left out: it quotes a secret]"));
+}
+
+/// Nor is a key in the query of the base URL.
+#[tokio::test]
+async fn no_key_in_a_query_is_logged() {
+    capture();
+    let api = MockServer::start().await;
+    let base = format!("{}/keyed?code=QUERYS3CRET0123456789", api.uri());
+    let client = Client::new("k".repeat(108))
+        .unwrap()
+        .base_url(base)
+        .unwrap();
+    client.message(Prompt::user("Hi.")).await.unwrap_err();
+    client.models().await.unwrap_err();
+    let logged = LOGGED.lock().unwrap();
+    // The mock server logs what it got, so not by the key alone.
+    let base = format!("({}/keyed/v1/", api.uri());
+    for line in [
+        format!("POST{base}messages?code=%5BREDACTED%5D)"),
+        format!("GET{base}models?code=%5BREDACTED%5D&limit=1000)"),
+    ] {
+        assert!(logged.contains(&line), "{line} not in {logged}");
+    }
 }
 
 /// The public start of a credential is no secret, and a message that names it

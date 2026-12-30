@@ -2,8 +2,8 @@
 //! [`Block`] inside a [`Prompt`].
 //!
 //! The motivating use is cache-breakpoint placement: [`Prompt::indices`] yields
-//! every addressable position in Anthropic's cache-prefix order (tools →
-//! system → messages), and [`Prompt::get_mut`] resolves one to a `&mut Block`
+//! every addressable position (all but server tools) in Anthropic's
+//! cache-prefix order (tools → system → messages), and [`Prompt::get_mut`] resolves one to a `&mut Block`
 //! (or `&mut CustomMethodDef`) so a [`CacheControl`] can be dropped on it.
 //!
 //! [`CacheControl`]: crate::prompt::message::CacheControl
@@ -105,7 +105,8 @@ impl crate::markdown::ToMarkdown for IndexRef<'_> {
 
 impl Prompt {
     /// Resolve an [`Index`] to a shared reference, or [`None`] if it is out of
-    /// bounds (or addresses [`Prompt::system`] / [`Prompt::tools`] when absent).
+    /// bounds (or addresses [`Prompt::system`] / [`Prompt::tools`] when absent,
+    /// or a server tool).
     pub fn get(&self, index: Index) -> Option<IndexRef<'_>> {
         match index {
             Index::Method(MethodIndex(i)) => self
@@ -124,7 +125,8 @@ impl Prompt {
     }
 
     /// Resolve an [`Index`] to a mutable reference, or [`None`] if it is out of
-    /// bounds (or addresses [`Prompt::system`] / [`Prompt::tools`] when absent).
+    /// bounds (or addresses [`Prompt::system`] / [`Prompt::tools`] when absent,
+    /// or a server tool).
     pub fn get_mut(&mut self, index: Index) -> Option<IndexMut<'_>> {
         match index {
             Index::Method(MethodIndex(i)) => self
@@ -146,7 +148,8 @@ impl Prompt {
     }
 
     /// Iterate over every addressable [`Index`] in cache-prefix order:
-    /// tools, then system blocks, then message blocks.
+    /// custom tools, then system blocks, then message blocks. Server tools have
+    /// no [`Index`] and are left out.
     pub fn indices(&self) -> impl Iterator<Item = Index> + '_ {
         // Only custom tools are addressable as a `MethodIndex`; server tools
         // carry their own `cache_control` and are skipped here.

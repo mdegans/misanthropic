@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 ///     .thinking(Thinking::adaptive().display(ThinkingDisplay::Titles));
 /// ```
 ///
-/// [`Adaptive`] is recommended on Claude 4 and *required* on Opus 4.7 and
-/// newer; the fixed-budget [`Enabled`] mode is deprecated and rejected by
-/// those models.
+/// Use [`Adaptive`] on Claude 4.6 and later. The fixed-budget [`Enabled`] is
+/// for the models before that, which reject [`Adaptive`] (Haiku 4.5 and Opus
+/// 4.5, say). It is deprecated on Claude 4.6 and rejected by 4.7 and later.
+/// With no setting at all, Claude 5 and later still think.
 ///
 /// [`Prompt`]: crate::Prompt
 /// [`Prompt::thinking`]: crate::Prompt::thinking
@@ -29,8 +30,8 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum Thinking {
-    /// The model decides when and how much to think per request. Recommended
-    /// on Claude 4 and required on Opus 4.7 and newer. Interleaved thinking
+    /// The model decides when and how much to think per request. For Claude
+    /// 4.6 and later: older models answer with a 400. Interleaved thinking
     /// between tool calls is enabled automatically.
     #[non_exhaustive]
     Adaptive {
@@ -42,9 +43,9 @@ pub enum Thinking {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_binding: Option<BlockBinding>,
     },
-    /// Fixed token budget. **Deprecated** by the API and rejected by Opus 4.7
-    /// and newer — prefer [`Adaptive`]. Still valid on Sonnet 3.7 and older
-    /// Claude 4 models.
+    /// Fixed token budget, the only thinking of the models before Claude 4.6
+    /// (from Sonnet 3.7 on). Deprecated on Claude 4.6, where [`Adaptive`]
+    /// works too, and rejected by 4.7 and later.
     ///
     /// [`Adaptive`]: Self::Adaptive
     #[non_exhaustive]
@@ -61,11 +62,13 @@ pub enum Thinking {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_binding: Option<BlockBinding>,
     },
-    /// Extended thinking explicitly disabled. Models that always think
-    /// reject it, and Sonnet 5.5 takes [`BetweenTools`](Self::BetweenTools)
-    /// instead: see [turning off thinking].
+    /// Extended thinking explicitly disabled. Models that always think reject
+    /// it, Opus 5 and Haiku 5.5 take it at [`Effort::High`] or below, and
+    /// Sonnet 5.5 takes [`BetweenTools`](Self::BetweenTools) instead: see
+    /// [turning off thinking].
     ///
     /// [turning off thinking]: <https://platform.claude.com/docs/en/build-with-claude/thinking/turn-off>
+    /// [`Effort::High`]: crate::prompt::Effort::High
     Disabled,
     /// No thinking up front; the short [progress updates] written between
     /// tool calls still arrive as thinking blocks. Only for Sonnet 5.5, in
@@ -195,11 +198,11 @@ pub enum PrefixMismatchBehavior {
 #[cfg_attr(feature = "json-schema", schemars(rename = "ThinkingDisplay"))]
 #[non_exhaustive]
 pub enum Display {
-    /// Summarized thinking text. Default on Claude 4 models except Opus 4.7
-    /// and newer. Billed for the full thinking tokens, not the summary.
+    /// Summarized thinking text. Default before Claude 4.7. Billed for the full
+    /// thinking tokens, not the summary.
     Summarized,
     /// Empty thinking with an encrypted signature for multi-turn continuity.
-    /// Default on Opus 4.7 and newer.
+    /// Default on Claude 4.7 and later.
     Omitted,
     /// Text only in the blocks that are [progress updates]: short notes for
     /// the user, each right before a tool call. Reasoning stays empty. Needs

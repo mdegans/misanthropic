@@ -17,9 +17,46 @@ categories = [
     "web-programming::http-client",
 ]
 
+# Every feature but `__skills` and `blallama`, which are for this crate's own
+# tests (`tests/docs_rs.rs` sees to it). docs.rs sets `--cfg docsrs`, for which
+# the docs say what needs which feature. `just doc-rs` builds this set.
 [package.metadata.docs.rs]
 cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
-features = ["chat", "json-schema"]
+features = [
+    "bash",
+    "bash-container",
+    "batch",
+    "browser",
+    "chat",
+    "client",
+    "computer",
+    "cot",
+    "derive",
+    "dioxus",
+    "gif",
+    "html",
+    "image",
+    "jpeg",
+    "json-schema",
+    "langsan",
+    "log",
+    "markdown",
+    "memory",
+    "memory-fs",
+    "mock",
+    "notepad",
+    "openai",
+    "partial-eq",
+    "png",
+    "rustls-tls",
+    "schema-inline",
+    "schema-order",
+    "schema-order-check",
+    "text-editor",
+    "text-editor-fs",
+    "tokio",
+    "webp",
+]
 
 [dependencies]
 # For base64 encoding/decoding, obvs.
@@ -262,7 +299,6 @@ misanthropic = { path = ".", default-features = false, features = [
 # rustls because I am sick of getting Dependabot alerts for OpenSSL.
 default = [
     "rustls-tls",
-    "langsan",
     "client",
     "batch",
     "derive",
@@ -294,12 +330,15 @@ chat = ["log"]
 rustls-tls = ["reqwest/rustls", "dep:webpki-root-certs"]
 # Use `pulldown-cmark` for markdown parsing and `pulldown-cmark-to-cmark` for
 # converting to CommonMark.
-markdown = ["pulldown-cmark/serde", "dep:pulldown-cmark-to-cmark"]
+markdown = ["dep:pulldown-cmark", "dep:pulldown-cmark-to-cmark"]
 # Utilities for converting prompts and messages to HTML. Enables `markdown`.
-html = ["markdown", "xml-rs"]
+html = ["markdown", "dep:xml-rs"]
 # Derive PartialEq for all structs and enums.
 partial-eq = []
-# Input and output sanitization
+# Input and output sanitization: replaces everything from the first disallowed
+# character of a text to the last, so two `\r` can take most of a document with
+# them. Off by default for that, and because a changed prompt is a cache miss.
+# Cargo adds features up, so one crate that turns it on does for the whole build.
 langsan = ["dep:langsan"]
 # Support for parsing chain of thought XML tags.
 cot = []

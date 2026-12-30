@@ -9,8 +9,8 @@
 //! ([`CodeExecutionToolResult`]) enters the model's context. Two differences
 //! from ordinary tool use: each resume must target the same container
 //! ([`response.container`] → [`Prompt::container`]); the answering user turn
-//! must contain *only* `tool_result` blocks. Needs Opus/Sonnet 4.5+ (not
-//! Haiku).
+//! must contain *only* `tool_result` blocks. Claude Haiku 4.5 can't
+//! do it.
 //!
 //! ```sh
 //! cargo run --features client --example programmatic_tool_calling
