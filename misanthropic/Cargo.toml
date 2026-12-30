@@ -340,7 +340,9 @@ partial-eq = []
 # them. Off by default for that, and because a changed prompt is a cache miss.
 # Cargo adds features up, so one crate that turns it on does for the whole build.
 langsan = ["dep:langsan"]
-# Support for parsing chain of thought XML tags.
+# Tell thoughts from speech in the text of models that write `<think>` tags, as
+# some on other servers do. It only reads text. Not for Claude, which has thinking
+# blocks, and may decline a prompt that asks for its reasoning in such tags.
 cot = []
 # Batch support. By default this is on but it breaks wasm, FYI.
 batch = ["client"]
@@ -414,8 +416,8 @@ derive = ["dep:misanthropic-derive"]
 # alphabetically, by swapping `serde_json::Map`'s `BTreeMap` backend for an
 # `IndexMap`. On by default: Anthropic's constrained decoders (structured
 # output, and tool use with `strict`) generate fields in `properties` order,
-# so without this a schema whose fields are ordered to put reasoning before
-# conclusions gets that order enforced *backwards*. Measured, not assumed —
+# so without this a schema whose fields are ordered to put an explanation before
+# a decision gets that order enforced *backwards*. Measured, not assumed —
 # see the `live_generation_order` probe in `src/prompt/output.rs`.
 #
 # One caveat, and it is not small: `serde_json/preserve_order` is an
@@ -447,7 +449,7 @@ schema-inline = []
 # `properties` order; an engine following the structured-outputs docs hoists
 # required properties first. Required-before-optional is the one layout they
 # all generate identically — and field order changes what the model generates
-# (reasoning fields must precede answer fields), an effect that isn't always
+# (an explanation should precede the decision), an effect that isn't always
 # obvious and is stronger on smaller models.
 #
 # On by default, it checks only what you *author*: `#[derive(ToolArgs)]` fails

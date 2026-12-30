@@ -188,7 +188,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Role::Assistant, "Elegant syntax\rPowerful and versatile\nPython, my delight.").into(),
             (Role::User, "Count the number of r's in 'strawberry'").into(),
             (Role::Assistant, Content(vec![
-                    r#"<thinking>I can't do that myself, but I can run a Python script to count the number of r's in "strawberry". The user did not specify case sensitivity so I will default to case insensitive.</thinking>"#.into(),
                     tool::Use::new(
                         "python",
                         json!({
@@ -202,7 +201,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Role::Assistant, r#"The number of r's in "strawberry" is 3.""#).into(),
             (Role::User, "List the permutations of the first four letters of the alphabet.").into(),
             (Role::Assistant, Content(vec![
-                    r#"<thinking>This request is complex enough to need Python. I should use the itertools module for this.</thinking>"#.into(),
                     tool::Use::new(
                         "python",
                         json!({

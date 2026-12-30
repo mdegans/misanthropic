@@ -1028,8 +1028,7 @@ pub enum Id {
     /// Haiku 4.5 2025-10-01
     #[serde(rename = "claude-haiku-4-5-20251001")]
     Haiku45_20251001,
-    /// Haiku 4.5 (latest). This is the default model.
-    #[default]
+    /// Haiku 4.5 (latest).
     #[serde(rename = "claude-haiku-4-5")]
     Haiku45,
     /// Sonnet 4.5 2025-09-29. Retired on Anthropic's API (2026-11-30);
@@ -1106,6 +1105,8 @@ pub enum Id {
     Sonnet55,
     /// Haiku 5.5. 1M context, up to 128k output tokens. Supports
     /// [mid-conversation system messages](crate::prompt::message::Role::System).
+    /// This is the default model.
+    #[default]
     #[serde(rename = "claude-haiku-5-5")]
     Haiku55,
     /// Fable 5.2. 1M context, up to 128k output tokens. Supports
@@ -1736,8 +1737,8 @@ mod tests {
 
     #[test]
     fn test_default_model() {
-        assert_eq!(Id::default(), Id::Haiku45);
-        assert_eq!(Model::default(), Id::Haiku45);
+        assert_eq!(Id::default(), Id::Haiku55);
+        assert_eq!(Model::default(), Id::Haiku55);
     }
 
     #[cfg(feature = "client")]

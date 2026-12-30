@@ -73,8 +73,8 @@ pub trait ToolArgs:
     /// [`strict`](CustomMethodDef::strict), enabling [strict tool use] — the
     /// API validates arguments against the schema exactly and the constrained
     /// decoder emits fields in `properties` (declaration) order, so an args
-    /// struct that declares its reasoning field first is guaranteed to reason
-    /// before it commits. Defaults to `false`. Set it on a `#[tool]` impl with
+    /// struct that declares a short explanation before a decision gets them in
+    /// that order. Defaults to `false`. Set it on a `#[tool]` impl with
     /// `#[tool(strict)]` (every method) or `#[method(strict)]` (one method),
     /// or on a `#[derive(ToolArgs)]` type with `#[tool(strict)]`.
     ///
@@ -606,7 +606,7 @@ mod tests {
     ///
     /// This matters more for tools than for structured output: Anthropic's
     /// constrained decoder follows `properties` order under `strict`, so a
-    /// tool whose args are ordered to put reasoning before the commitment
+    /// tool whose args are ordered to put an explanation before the decision
     /// would otherwise have that order enforced backwards.
     #[test]
     #[cfg(feature = "schema-order")]

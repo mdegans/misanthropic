@@ -41,6 +41,8 @@ mod tests {
         include_str!("../../.claude/skills/misan-messages-api/SKILL.md");
     const STREAMING: &str =
         include_str!("../../.claude/skills/misan-streaming-api/SKILL.md");
+    const LOOPS: &str =
+        include_str!("../../.claude/skills/misan-messages-api/AGENT_LOOPS.md");
 
     /// Every one of `variants` is named as `{prefix}::{Variant}` in `doc`.
     fn named(doc: &str, prefix: &str, variants: &[&str]) {
@@ -57,10 +59,15 @@ mod tests {
     /// a new variant no longer fails the doc-test; it fails here instead.
     #[test]
     fn every_variant_is_named_in_the_skills() {
-        use crate::{client::AnthropicError, response::StopReason, stream};
+        use crate::{
+            client::AnthropicError,
+            response::{Disposition, StopReason},
+            stream,
+        };
 
         named(MESSAGES, "AnthropicError", AnthropicError::VARIANTS);
         named(MESSAGES, "StopReason", StopReason::VARIANTS);
+        named(LOOPS, "Disposition", Disposition::VARIANTS);
         named(STREAMING, "Event", stream::Event::VARIANTS);
         named(STREAMING, "Delta", stream::Delta::VARIANTS);
         named(STREAMING, "Error", stream::Error::VARIANTS);

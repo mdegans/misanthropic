@@ -40,7 +40,7 @@
 //! [`Block::Other`]: crate::prompt::message::Block::Other
 //! [`Prompt::has_unknown`]: crate::Prompt::has_unknown
 //! [`is_error`]: crate::tool::Result::is_error()
-//! [`reasoning_effort`]: ChatCompletionRequest::reasoning_effort
+//! [`reasoning_effort`]: crate::openai::ChatCompletionRequest::reasoning_effort
 
 use std::collections::BTreeMap;
 

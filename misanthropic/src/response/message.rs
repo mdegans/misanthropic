@@ -919,8 +919,9 @@ impl StopReason {
 /// finer policy). Pure classification: *how* to handle a clip or a pause is
 /// driver policy.
 ///
-/// Deliberately exhaustive (no `#[non_exhaustive]`): a new disposition should
-/// break every driver's `match` at compile time, not slip past a `_` arm.
+/// `#[non_exhaustive]`, as the API keeps finding new ways to stop. In the `_`
+/// arm, do as for [`Other`](Self::Other): don't seat the turn, parse it or
+/// dispatch its calls. Name the rest, so that nothing you know ends up there.
 ///
 /// # Example
 ///
@@ -1012,6 +1013,8 @@ impl StopReason {
 ///             }
 ///             break;
 ///         }
+///         // A disposition newer than this code: as for `Other`.
+///         _ => break,
 ///     }
 /// }
 ///
@@ -1030,6 +1033,8 @@ impl StopReason {
 ///
 /// [`Prompt::seat_with`]: crate::Prompt::seat_with
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, derive_more::IsVariant)]
+#[cfg_attr(test, derive(strum::VariantNames))]
+#[non_exhaustive]
 pub enum Disposition {
     /// [`PauseTurn`](StopReason::PauseTurn): a server tool is still running.
     /// Seat the turn (answering any client calls it makes — [programmatic

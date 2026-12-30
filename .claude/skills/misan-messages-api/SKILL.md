@@ -104,9 +104,12 @@ The other examples here take the `client` as given.
 
 ## The `Prompt` builder
 
-`Prompt` is the request type. It defaults to `Id::Haiku45` (Claude Haiku 4.5)
-and `max_tokens` 4096, so **set the model**, and more tokens for one that thinks
-(see *Thinking*). All fields are public; the builder methods return `Self`.
+`Prompt` is the request type. It defaults to `Id::Haiku55` (Claude Haiku 5.5)
+and `max_tokens` 4096, so **set the model**, and more tokens for one that thinks,
+as Haiku 5.5 does unless told not to (see *Thinking*). It is
+`#[non_exhaustive]`: start from `Prompt::default()` or `Prompt::user(…)`, not a
+struct expression. The builder methods return `Self`, and the fields are public,
+so `prompt.system = None` works too.
 
 ```rust
 use misanthropic::{Id, Prompt, prompt::message::Role};

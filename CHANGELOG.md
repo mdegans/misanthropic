@@ -58,7 +58,8 @@ them is about, one thing differs on the wire: a `User-Agent` header.
   `stream::Error::TooLong`, and both name the limit and
   `Client::buffer_limit`, which sets another. Of a failed answer, 64 KiB are
   read, and its error says so if there was more.
-- **Errors and the log no longer quote the other secrets of a request.** Only the
+- **What a server sends back in an error is scrubbed of all the request's secrets**,
+  in case it ever echoes one, before it reaches an `Error` or the log. Only the
   client's own credential was looked for by its value. The tokens and URLs of
   MCP servers, and the fallback credit and resumption tokens, were known by
   their names in JSON alone, and not at all in an `AnthropicError` or an error of
@@ -157,6 +158,22 @@ them is about, one thing differs on the wire: a `User-Agent` header.
   `sse::events` yields; for a stream of your own, `map_err(sse::Error::Stream)`.
   New: `Parser::with_limit`, `Parser::events`, `sse::DEFAULT_LIMIT` and
   `stream::Error::TooLong`.
+- **The default model is Haiku 5.5**, where it was Haiku 4.5: `Id::default()`,
+  `Model::default()` and `Prompt::default()`. It costs a tenth as much for
+  prompts up to 100,000 tokens, but is another model. It counts about 30% more
+  tokens for the same text. It thinks unless told not to, which counts toward
+  `max_tokens` (4096 by default). It refuses a prefilled reply, and a
+  `temperature`, `top_p` or `top_k` other than the default, and may decline a
+  prompt that asks for its reasoning in the reply. For the model there was,
+  `.model(Id::Haiku45)`.
+- **`Prompt` is `#[non_exhaustive]`**, as the API adds fields to it. For
+  `Prompt { system, ..Default::default() }` write
+  `Prompt::default().system(…)`. Every field has a builder method, the new
+  `Prompt::thread` among them (`cache_control` is set by `auto_cache`). The
+  fields stay public, to be set in a `mut` prompt.
+- **`Disposition` is `#[non_exhaustive]`**: a `match` on it needs a `_` arm.
+  Name the cases you know, and in that arm do as for `Disposition::Other`:
+  neither seat the turn nor run its calls.
 - **`Client` is `#[non_exhaustive]`, and has new public fields.** They
   are `buffer_limit`, and `base`: the last `base_url`, so that the next one can
   take it out again. You can't build one by its fields any more, with `..client`
@@ -322,7 +339,13 @@ them is about, one thing differs on the wire: a `User-Agent` header.
   job timed out. `ExecResult::render_poll` renders a look at a job.
 - `Client::request` returns a whole message as one if a server ignores `stream:
   true`; `Client::stream` is then an `Error::UnexpectedResponse`.
-- The `python` and `website_wizard` examples use current models.
+- The `python` and `website_wizard` examples use current models, and `python` no
+  longer shows the model replies with `<thinking>` tags.
+- The docs no longer suggest the `cot` feature, with a system prompt that asks for
+  `<thinking>` tags, in place of `Prompt::thinking`. Current Claude models may
+  decline such a prompt. The feature, which is off by default, only reads the tags
+  that models on other servers write, and its docs now warn against using it with
+  Anthropic's.
 - `just fuzz` runs twelve targets, from two: whole replies and errors, prompts,
   `with_json`, OpenAI chunks, thoughts, Markdown and HTML, tool commands, the
   filesystem tools and the client over a socket are new. `just fuzz-night` goes

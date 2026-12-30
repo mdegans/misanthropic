@@ -1305,7 +1305,8 @@ mod tests {
         assert!(archive.windows(path.len()).any(|name| name == path));
 
         let answer = answer.unwrap();
-        assert!(answer.to_string().contains("florp"), "{answer:#?}");
+        let said = answer.to_string().to_lowercase();
+        assert!(said.contains("florp"), "{answer:#?}");
         let container = answer.container.as_ref().unwrap();
         let loaded = &container.skills.as_ref().unwrap()[0];
         assert_eq!(loaded, &Skill::custom(&skill).version(&first));

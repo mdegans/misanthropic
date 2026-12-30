@@ -60,11 +60,10 @@ fn options(thinking: bool, tool_calls: bool, system: bool) -> Options {
 /// What to render: the view's messages and the turn in progress, as a
 /// [`Prompt`] so the crate's renderer can draw it.
 fn shown(view: &View) -> Prompt {
-    Prompt {
-        system: view.system.clone(),
-        messages: view.messages.clone(),
-        ..Prompt::default()
-    }
+    let mut prompt = Prompt::default();
+    prompt.system = view.system.clone();
+    prompt.messages = view.messages.clone();
+    prompt
 }
 
 /// Where the conversation came from and how it is set up.
