@@ -593,6 +593,16 @@ pub enum TurnOrderError {
         /// The offending message.
         message: Message,
     },
+    /// A turn that isn't the user's holds a [`ToolResult`], which the API takes
+    /// in user turns only. No model writes one, but another server's reply could
+    /// have it: with that in the prompt, every later request would be refused.
+    ///
+    /// [`ToolResult`]: crate::prompt::message::Block::ToolResult
+    #[error("only a user turn may have tool_result blocks, but a {} turn has one", .message.role)]
+    MisplacedToolResult {
+        /// The offending message.
+        message: Message,
+    },
     /// An [`Assistant`] turn emitted client [`ToolUse`] blocks the immediately
     /// following user turn does not answer: each client `tool_use` must have a
     /// matching leading [`ToolResult`] (by [`tool_use_id`]) in the next
@@ -1118,8 +1128,14 @@ impl Prompt {
 
     /// A turn's [`ToolResult`](message::Block::ToolResult) blocks must lead
     /// (the within-message half of #102; the pairwise half lives in
-    /// [`Message::may_precede`]), and no toolset's call can be running.
+    /// [`Message::may_precede`]), in a user turn, and no toolset's call can be
+    /// running.
     fn check_results(message: &Message) -> Result<(), TurnOrderError> {
+        if !message.role.is_user() && message.tool_results().next().is_some() {
+            return Err(TurnOrderError::MisplacedToolResult {
+                message: message.clone(),
+            });
+        }
         if !message.results_lead() {
             return Err(TurnOrderError::ToolResultNotLeading {
                 message: message.clone(),
@@ -1405,6 +1421,7 @@ impl Prompt {
         let message: Message = message.into();
         message.check_assembled()?;
         message.check_depth()?;
+        Self::check_results(&message)?;
 
         // Operator content never seats onto the user channel: buffer it, and
         // seat it the instant the tail allows.
@@ -1424,7 +1441,6 @@ impl Prompt {
         let merges =
             self.messages.last().is_some_and(|m| m.role == message.role);
         if merges {
-            Self::check_results(&message)?;
             self.check_waiting_calls(&message)?;
             self.check_late_results(&message)?;
         }
@@ -1726,6 +1742,7 @@ impl Prompt {
         if !response.inner.content.is_empty() {
             let blocks: Message = response.inner.clone().into();
             blocks.check_depth()?;
+            Self::check_results(&blocks)?;
             match self.messages.last_mut() {
                 Some(last) if last.role.is_assistant() => {
                     Self::merge_into(last, blocks)?;
@@ -3106,6 +3123,19 @@ impl Prompt {
         if depth > crate::utils::MAX_DEPTH {
             cold_path();
             return Err(ApplyEventError::TooDeep { event, depth });
+        }
+        // Nor a tool result, which is for user turns only.
+        let turn: Option<Message> = match &event {
+            Event::Message { message } => Some(message.inner.clone().into()),
+            Event::ContentBlockStart { content_block, .. }
+                if content_block.is_tool_result() =>
+            {
+                Some((message::Role::Assistant, [content_block.clone()]).into())
+            }
+            _ => None,
+        };
+        if let Some(turn) = turn {
+            Self::check_results(&turn)?;
         }
 
         // Every other event applies to the turn `message_start` pushed.
@@ -4812,6 +4842,54 @@ mod tests {
             .add_message((Role::Assistant, "hello again"))
             .unwrap_err();
         assert!(matches!(err, TurnOrderError::BadTransition { .. }));
+    }
+
+    /// A server's odd reply, with a tool result in the assistant's turn, is
+    /// refused where it would come in: the API takes no request with it, so
+    /// the conversation would be over. Found by fuzzing: seated twice, a running
+    /// one was even out of order by our own rules.
+    #[test]
+    fn a_tool_result_is_for_user_turns_only() {
+        const REPLY: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"Started.","status":"running"}],"stop_reason":"end_turn","stop_sequence":null,"stop_details":{"type":"max_tokens","resumption":{"type":"available","token":"t"}},"usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let reply: crate::response::Message =
+            serde_json::from_str(REPLY).unwrap();
+        let prompt = Prompt::user("Hi!");
+        let refused =
+            |by: &dyn Fn(&mut Prompt) -> Result<(), TurnOrderError>| {
+                let mut after = prompt.clone();
+                let error = by(&mut after).unwrap_err();
+                assert!(
+                    matches!(error, TurnOrderError::MisplacedToolResult { .. }),
+                    "{error}"
+                );
+                assert_eq!(after.messages, prompt.messages);
+            };
+        refused(&|p| p.seat(reply.clone()).map(drop));
+        refused(&|p| p.push_message(reply.clone()).map(drop));
+        refused(&|p| p.push_messages([Message::from(reply.clone())]).map(drop));
+        refused(&|p| p.resume(&reply).map(drop));
+        let mut paused = Prompt::user("Hi!");
+        paused.seat((Role::Assistant, "Well,")).unwrap();
+        assert!(paused.resume(&reply).is_err());
+        assert!(paused.seat(reply.clone()).is_err());
+
+        // Nor from a stream, block by block or whole.
+        let block = reply.inner.content[0].clone();
+        for event in [
+            stream::Event::ContentBlockStart {
+                index: 1,
+                content_block: block.clone(),
+            },
+            stream::Event::Message { message: reply },
+        ] {
+            let error = paused.handle_stream_event(event).unwrap_err();
+            assert!(error.to_string().contains("only a user turn"), "{error}");
+        }
+        assert_eq!(paused.messages.len(), 2);
+        paused.check_turn_order().unwrap();
+        // One that is in the prompt already is said.
+        paused.messages.push((Role::Assistant, [block]).into());
+        assert!(paused.check_turn_order().is_err());
     }
 
     #[test]
