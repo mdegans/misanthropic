@@ -334,6 +334,13 @@ them is about, one thing differs on the wire: a `User-Agent` header.
 
 ### Fixed
 
+- **A tool result in an assistant turn no longer ends the conversation.** The
+  API takes one in user turns only, so a server's reply that has one, once
+  seated, had every later request refused. It is now refused where it would come
+  in, with the new `TurnOrderError::MisplacedToolResult`: by `seat`,
+  `push_message`, `resume` and `handle_stream_event`. `check_turn_order` finds
+  one that is there already.
+
 Thoughts, rendering and counts:
 
 - **`cot` no longer panics or hangs on tags of your own.** An end tag that
